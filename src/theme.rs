@@ -1,0 +1,551 @@
+use eframe::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Pos2,
+    Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2,
+};
+use std::sync::Arc;
+
+const DISPLAY_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/Syne-Bold.ttf");
+const UI_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/SpaceGrotesk-Regular.ttf");
+const MONO_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/RobotoMono-Regular.ttf");
+
+/// Custom display font family used for "UNIVERSAL FILE OPENER", "OPEN ANYTHING", "SYSTEM", and "METADATA".
+pub fn display_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("display".into()))
+}
+
+/// Install UFO-Neo fonts + Phosphor icons into the egui context.
+/// If `assets/fonts/ZenDots-Regular.ttf` is present on disk, it is automatically loaded as the display font.
+pub fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+
+    // Allow drop-in ZenDots-Regular.ttf override from assets/fonts/ or next to executable
+    let zen_bytes = std::fs::read("assets/fonts/ZenDots-Regular.ttf").ok().or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("assets/fonts/ZenDots-Regular.ttf")))
+            .and_then(|p| std::fs::read(p).ok())
+    });
+
+    let display_data = match zen_bytes {
+        Some(b) => Arc::new(FontData::from_owned(b)),
+        None => Arc::new(FontData::from_static(DISPLAY_FONT_BYTES)),
+    };
+
+    fonts.font_data.insert("ufo_display".to_owned(), display_data);
+    fonts.font_data.insert(
+        "ufo_ui".to_owned(),
+        Arc::new(FontData::from_static(UI_FONT_BYTES)),
+    );
+    fonts.font_data.insert(
+        "ufo_mono".to_owned(),
+        Arc::new(FontData::from_static(MONO_FONT_BYTES)),
+    );
+
+    // Register Phosphor Regular icons first so icon glyphs resolve cleanly across proportional/display text
+    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+
+    // Put our UI & Mono fonts at highest priority (with Phosphor right behind for icon glyphs)
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "ufo_ui".to_owned());
+
+    fonts
+        .families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .insert(0, "ufo_mono".to_owned());
+
+    fonts.families.insert(
+        FontFamily::Name("display".into()),
+        vec![
+            "ufo_display".to_owned(),
+            "ufo_ui".to_owned(),
+            "phosphor".to_owned(),
+        ],
+    );
+
+    ctx.set_fonts(fonts);
+}
+
+/// Default electric lime accent color defining the UFO-Neo visual language.
+pub const DEFAULT_DARK_ACCENT: Color32 = Color32::from_rgb(0xC8, 0xFD, 0x01);
+pub const DEFAULT_LIGHT_ACCENT: Color32 = Color32::from_rgb(0xC8, 0xFD, 0x01);
+pub const INK_BLACK: Color32 = Color32::from_rgb(0x09, 0x09, 0x09);
+
+pub const ACCENT_PRESETS: &[(&str, Color32)] = &[
+    ("UFO Lime", Color32::from_rgb(0xC8, 0xFD, 0x01)),
+    ("Cyber Cyan", Color32::from_rgb(0x00, 0xE5, 0xFF)),
+    ("Plasma Orange", Color32::from_rgb(0xFF, 0x6B, 0x00)),
+    ("Neon Magenta", Color32::from_rgb(0xFF, 0x2E, 0x93)),
+    ("Mint Signal", Color32::from_rgb(0x00, 0xE6, 0x99)),
+    ("Solar Gold", Color32::from_rgb(0xFF, 0xD6, 0x0A)),
+    ("Ultraviolet", Color32::from_rgb(0x9D, 0x4E, 0xDD)),
+    ("Crimson", Color32::from_rgb(0xFF, 0x3B, 0x30)),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeMode {
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ThemeConfig {
+    pub mode: ThemeMode,
+    pub dark_accent: Color32,
+    pub light_accent: Color32,
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self {
+            mode: ThemeMode::Dark,
+            dark_accent: DEFAULT_DARK_ACCENT,
+            light_accent: DEFAULT_LIGHT_ACCENT,
+        }
+    }
+}
+
+impl ThemeConfig {
+    pub fn active_accent(&self) -> Color32 {
+        match self.mode {
+            ThemeMode::Dark => self.dark_accent,
+            ThemeMode::Light => self.light_accent,
+        }
+    }
+
+    pub fn active_accent_mut(&mut self) -> &mut Color32 {
+        match self.mode {
+            ThemeMode::Dark => &mut self.dark_accent,
+            ThemeMode::Light => &mut self.light_accent,
+        }
+    }
+}
+
+/// Compute high-contrast ink (black or white) for any chosen accent color.
+pub fn contrast_ink(bg: Color32) -> Color32 {
+    let r = bg.r() as f32 / 255.0;
+    let g = bg.g() as f32 / 255.0;
+    let b = bg.b() as f32 / 255.0;
+    let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if luminance > 0.45 {
+        INK_BLACK
+    } else {
+        Color32::from_rgb(0xFA, 0xFA, 0xFA)
+    }
+}
+
+/// Darken a bright accent slightly when used as text on a white/light canvas.
+pub fn readable_accent_on_light(c: Color32) -> Color32 {
+    let r = c.r() as f32 / 255.0;
+    let g = c.g() as f32 / 255.0;
+    let b = c.b() as f32 / 255.0;
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if lum > 0.52 {
+        Color32::from_rgb(
+            (c.r() as f32 * 0.45) as u8,
+            (c.g() as f32 * 0.45) as u8,
+            (c.b() as f32 * 0.45) as u8,
+        )
+    } else {
+        c
+    }
+}
+
+pub fn color_to_hex(c: Color32) -> String {
+    format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b())
+}
+
+pub fn parse_hex_color(s: &str) -> Option<Color32> {
+    let clean = s.trim().trim_start_matches('#');
+    if clean.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&clean[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&clean[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&clean[4..6], 16).ok()?;
+    Some(Color32::from_rgb(r, g, b))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    pub bg_canvas: Color32,
+    pub bg_surface: Color32,
+    pub bg_surface_alt: Color32,
+    pub border_subtle: Color32,
+    pub border_strong: Color32,
+    pub text_primary: Color32,
+    pub text_secondary: Color32,
+    pub text_muted: Color32,
+    pub accent: Color32,
+    pub accent_text: Color32,
+    pub on_accent: Color32,
+    pub sidebar_bg: Color32,
+    pub sidebar_fg: Color32,
+    pub sidebar_muted: Color32,
+    pub sidebar_rule: Color32,
+    pub sidebar_subrule: Color32,
+    pub code_bg: Color32,
+    pub syntax_keyword: Color32,
+    pub syntax_string: Color32,
+    pub syntax_comment: Color32,
+    pub syntax_number: Color32,
+    pub syntax_type: Color32,
+    pub status_error: Color32,
+    pub status_warn: Color32,
+    pub status_info: Color32,
+    pub status_ok: Color32,
+}
+
+impl Palette {
+    pub fn from_config(cfg: &ThemeConfig) -> Self {
+        let accent = cfg.active_accent();
+        let on_accent = contrast_ink(accent);
+        let sidebar_muted = if on_accent == INK_BLACK {
+            Color32::from_rgba_unmultiplied(0x10, 0x10, 0x10, 175)
+        } else {
+            Color32::from_rgba_unmultiplied(0xF0, 0xF0, 0xF0, 185)
+        };
+        let sidebar_rule = if on_accent == INK_BLACK {
+            Color32::from_rgba_unmultiplied(0x09, 0x09, 0x09, 220)
+        } else {
+            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 200)
+        };
+        let sidebar_subrule = if on_accent == INK_BLACK {
+            Color32::from_rgba_unmultiplied(0x09, 0x09, 0x09, 95)
+        } else {
+            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 90)
+        };
+
+        match cfg.mode {
+            ThemeMode::Dark => Self {
+                bg_canvas: Color32::from_rgb(0x06, 0x06, 0x06),
+                bg_surface: Color32::from_rgb(0x12, 0x12, 0x12),
+                bg_surface_alt: Color32::from_rgb(0x1A, 0x1A, 0x1A),
+                border_subtle: Color32::from_rgb(0x28, 0x28, 0x28),
+                border_strong: Color32::from_rgb(0x45, 0x45, 0x45),
+                text_primary: Color32::from_rgb(0xF2, 0xF2, 0xF2),
+                text_secondary: Color32::from_rgb(0xB8, 0xB8, 0xB8),
+                text_muted: Color32::from_rgb(0x70, 0x70, 0x70),
+                accent,
+                accent_text: accent,
+                on_accent,
+                sidebar_bg: accent,
+                sidebar_fg: on_accent,
+                sidebar_muted,
+                sidebar_rule,
+                sidebar_subrule,
+                code_bg: Color32::from_rgb(0x0E, 0x0E, 0x0E),
+                syntax_keyword: accent,
+                syntax_string: Color32::from_rgb(0xA6, 0xE2, 0x2E),
+                syntax_comment: Color32::from_rgb(0x6E, 0x76, 0x81),
+                syntax_number: Color32::from_rgb(0xFF, 0xB8, 0x6C),
+                syntax_type: Color32::from_rgb(0x79, 0xDC, 0xEE),
+                status_error: Color32::from_rgb(0xFF, 0x55, 0x55),
+                status_warn: Color32::from_rgb(0xFF, 0xC1, 0x07),
+                status_info: Color32::from_rgb(0x64, 0xD2, 0xFF),
+                status_ok: accent,
+            },
+            ThemeMode::Light => {
+                let accent_text = readable_accent_on_light(accent);
+                Self {
+                    bg_canvas: Color32::from_rgb(0xF6, 0xF7, 0xF4),
+                    bg_surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+                    bg_surface_alt: Color32::from_rgb(0xEC, 0xEE, 0xE8),
+                    border_subtle: Color32::from_rgb(0xD4, 0xD8, 0xCE),
+                    border_strong: Color32::from_rgb(0x9A, 0xA0, 0x92),
+                    text_primary: Color32::from_rgb(0x11, 0x12, 0x10),
+                    text_secondary: Color32::from_rgb(0x45, 0x4A, 0x40),
+                    text_muted: Color32::from_rgb(0x78, 0x80, 0x72),
+                    accent,
+                    accent_text,
+                    on_accent,
+                    sidebar_bg: accent,
+                    sidebar_fg: on_accent,
+                    sidebar_muted,
+                    sidebar_rule,
+                    sidebar_subrule,
+                    code_bg: Color32::from_rgb(0xEE, 0xF0, 0xEA),
+                    syntax_keyword: accent_text,
+                    syntax_string: Color32::from_rgb(0x1E, 0x7A, 0x3C),
+                    syntax_comment: Color32::from_rgb(0x78, 0x80, 0x72),
+                    syntax_number: Color32::from_rgb(0xB8, 0x5B, 0x00),
+                    syntax_type: Color32::from_rgb(0x00, 0x64, 0x94),
+                    status_error: Color32::from_rgb(0xD3, 0x2F, 0x2F),
+                    status_warn: Color32::from_rgb(0xB2, 0x6A, 0x00),
+                    status_info: Color32::from_rgb(0x02, 0x77, 0xBD),
+                    status_ok: accent_text,
+                }
+            }
+        }
+    }
+}
+
+pub fn apply_theme(ctx: &egui::Context, cfg: &ThemeConfig) {
+    let p = Palette::from_config(cfg);
+    let mut visuals = match cfg.mode {
+        ThemeMode::Dark => egui::Visuals::dark(),
+        ThemeMode::Light => egui::Visuals::light(),
+    };
+
+    visuals.panel_fill = p.bg_canvas;
+    visuals.window_fill = p.bg_surface;
+    visuals.extreme_bg_color = p.code_bg;
+    visuals.faint_bg_color = p.bg_surface_alt;
+    visuals.override_text_color = Some(p.text_primary);
+    visuals.selection.bg_fill = p.accent.gamma_multiply(0.32);
+    visuals.selection.stroke = Stroke::new(1.0, p.accent);
+
+    visuals.widgets.noninteractive.bg_fill = p.bg_surface;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border_subtle);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text_primary);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+
+    visuals.widgets.inactive.bg_fill = p.bg_surface;
+    visuals.widgets.inactive.weak_bg_fill = p.bg_surface;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border_subtle);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text_primary);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(16);
+
+    visuals.widgets.hovered.bg_fill = p.bg_surface_alt;
+    visuals.widgets.hovered.weak_bg_fill = p.bg_surface_alt;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text_primary);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(16);
+
+    visuals.widgets.active.bg_fill = p.accent;
+    visuals.widgets.active.weak_bg_fill = p.accent;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, p.on_accent);
+    visuals.widgets.active.corner_radius = CornerRadius::same(16);
+
+    visuals.window_stroke = Stroke::new(1.0, p.border_strong);
+    visuals.window_corner_radius = CornerRadius::same(10);
+
+    let mut style = (*ctx.style()).clone();
+    style.visuals = visuals;
+    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    style.spacing.button_padding = Vec2::new(12.0, 6.0);
+    style.spacing.window_margin = Margin::same(12);
+    ctx.set_style(style);
+}
+
+/// Draw a sleek pill button (solid accent when active, outlined dark/surface when inactive).
+pub fn pill_button(ui: &mut Ui, text: &str, active: bool, p: &Palette) -> Response {
+    let (fill, fg, stroke) = if active {
+        (p.accent, p.on_accent, Stroke::new(1.0, p.accent))
+    } else {
+        (p.bg_surface, p.text_primary, Stroke::new(1.0, p.border_strong))
+    };
+
+    let btn = egui::Button::new(
+        egui::RichText::new(text)
+            .color(fg)
+            .size(11.5)
+            .strong(),
+    )
+    .fill(fill)
+    .stroke(stroke)
+    .corner_radius(CornerRadius::same(16))
+    .min_size(Vec2::new(0.0, 28.0));
+
+    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Draw an inline pill toggle switch.
+pub fn pill_toggle(ui: &mut Ui, label: &str, on: &mut bool, p: &Palette) -> Response {
+    let desired = Vec2::new(84.0, 26.0);
+    let (rect, mut response) = ui.allocate_exact_size(desired, Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let radius = (rect.height() * 0.5) as u8;
+        let (bg, fg, knob_col, border) = if *on {
+            (p.accent, p.on_accent, p.on_accent, p.accent)
+        } else {
+            (p.bg_surface, p.text_secondary, p.text_muted, p.border_strong)
+        };
+
+        painter.rect(
+            rect,
+            CornerRadius::same(radius),
+            bg,
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+
+        let knob_r = rect.height() * 0.34;
+        let knob_x = if *on {
+            rect.right() - rect.height() * 0.5
+        } else {
+            rect.left() + rect.height() * 0.5
+        };
+        painter.circle_filled(Pos2::new(knob_x, rect.center().y), knob_r, knob_col);
+
+        let text_x = if *on {
+            rect.left() + 10.0
+        } else {
+            rect.left() + rect.height() + 4.0
+        };
+        painter.text(
+            Pos2::new(text_x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(11.0),
+            fg,
+        );
+    }
+
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Draw a small status/metadata badge pill.
+pub fn badge_pill(ui: &mut Ui, text: &str, p: &Palette) {
+    egui::Frame::new()
+        .fill(p.bg_surface)
+        .stroke(Stroke::new(1.0, p.border_strong))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(text)
+                    .size(11.0)
+                    .color(p.text_secondary)
+                    .monospace(),
+            );
+        });
+}
+
+/// Draw a subtle chamfered-corner outline around a rect (for sidebar status/minimap card).
+pub fn paint_chamfered_frame(painter: &egui::Painter, rect: Rect, cut: f32, fill: Color32, stroke: Stroke) {
+    let pts = vec![
+        Pos2::new(rect.left() + cut, rect.top()),
+        Pos2::new(rect.right(), rect.top()),
+        Pos2::new(rect.right(), rect.bottom() - cut),
+        Pos2::new(rect.right() - cut, rect.bottom()),
+        Pos2::new(rect.left(), rect.bottom()),
+        Pos2::new(rect.left(), rect.top() + cut),
+    ];
+    painter.add(egui::Shape::convex_polygon(pts, fill, stroke));
+}
+
+/// Render native-working window controls ALWAYS ordered left-to-right: Minimize, Maximize/Restore, Close.
+pub fn render_window_controls(ui: &mut Ui, fg: Color32, hover_bg: Color32) {
+    let ctx = ui.ctx().clone();
+    let (is_maximized, is_fullscreen) = ctx.input(|i| {
+        (
+            i.viewport().maximized.unwrap_or(false),
+            i.viewport().fullscreen.unwrap_or(false),
+        )
+    });
+
+    // Allocate a fixed box so even inside a right_to_left parent, buttons stay strictly [ - ][ □ ][ × ].
+    ui.allocate_ui(Vec2::new(92.0, 24.0), |ui| {
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+
+            let win_btn = |ui: &mut Ui, icon: &str, tip: &str, close_hover: bool| -> bool {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 24.0), Sense::click());
+                if resp.hovered() {
+                    let bg = if close_hover {
+                        Color32::from_rgb(0xE8, 0x11, 0x23)
+                    } else {
+                        hover_bg
+                    };
+                    ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+                }
+                let icon_col = if resp.hovered() && close_hover {
+                    Color32::WHITE
+                } else {
+                    fg
+                };
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    icon,
+                    FontId::proportional(15.0),
+                    icon_col,
+                );
+                resp.on_hover_text(tip)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+            };
+
+            // 1. Minimize (left)
+            if win_btn(ui, egui_phosphor::regular::MINUS, "Minimize", false) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+
+            // 2. Maximize / Restore (middle) — exits fullscreen cleanly if fullscreen is active
+            let max_icon = if is_maximized || is_fullscreen {
+                egui_phosphor::regular::CORNERS_IN
+            } else {
+                egui_phosphor::regular::SQUARE
+            };
+            let max_tip = if is_fullscreen {
+                "Exit Fullscreen"
+            } else if is_maximized {
+                "Restore"
+            } else {
+                "Maximize"
+            };
+            if win_btn(ui, max_icon, max_tip, false) {
+                if is_fullscreen {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                }
+            }
+
+            // 3. Close (far right)
+            if win_btn(ui, egui_phosphor::regular::X, "Close", true) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+    });
+}
+
+/// Clean, generously padded single-line text input with rounded corners and accent focus ring.
+pub fn styled_text_input(
+    ui: &mut Ui,
+    value: &mut String,
+    hint: &str,
+    width: f32,
+    monospace: bool,
+    p: &Palette,
+) -> egui::Response {
+    let mut inner_resp: Option<egui::Response> = None;
+    let frame_resp = egui::Frame::new()
+        .fill(p.bg_surface)
+        .stroke(Stroke::new(1.0, p.border_strong))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            let mut te = egui::TextEdit::singleline(value)
+                .frame(false)
+                .hint_text(egui::RichText::new(hint).color(p.text_muted))
+                .vertical_align(egui::Align::Center)
+                .desired_width((width - 24.0).max(40.0));
+            if monospace {
+                te = te.font(egui::TextStyle::Monospace);
+            }
+            inner_resp = Some(ui.add(te));
+        });
+
+    let resp = inner_resp.unwrap();
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            frame_resp.response.rect,
+            CornerRadius::same(10),
+            Stroke::new(1.5, p.accent),
+            StrokeKind::Inside,
+        );
+    }
+    resp
+}

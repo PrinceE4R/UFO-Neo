@@ -1,0 +1,7 @@
+== UFO-Neo Wiki Markup ==
+'''UFO-Neo''' supports ''Wiki'' syntax out of the box.
+
+=== Supported Elements ===
+* Headings (`== ... ==`)
+* '''Bold''' and ''italic'' inline text
+* [[Internal Links]] and lists

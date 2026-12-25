@@ -1,0 +1,6 @@
+Universal File Opener (UFO) - Neo
+Plain Text Sample (.txt)
+
+1. Fast native egui rendering with zero webview overhead.
+2. Automatic UTF-8 / UTF-16 / Windows-1252 encoding detection.
+3. Live search (Ctrl+F), word wrap toggle, font zoom (A-/A+), and SHA-256 metadata inspector.

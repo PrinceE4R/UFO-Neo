@@ -1,0 +1,7 @@
+2026-12-25 22:30:01.102 [INFO]  ufo::core: Starting Universal File Opener Neo v0.1.0
+2026-12-25 22:30:01.115 [DEBUG] ufo::theme: Loaded electric lime palette (#C8FD01)
+2026-12-25 22:30:01.140 [INFO]  ufo::detector: Registered 19 Phase-1 text & markup handlers
+2026-12-25 22:30:02.412 [WARN]  ufo::encoding: No UTF-8 BOM found; auto-detected UTF-8
+2026-12-25 22:30:03.005 [ERROR] ufo::io: Failed to read /tmp/missing_file.dat (ENOENT)
+2026-12-25 22:30:03.890 [INFO]  ufo::viewer: Rendered sample.md in 0.42 ms
+2026-12-25 22:30:04.220 [DEBUG] ufo::sidebar: Computed SHA-256 checksum

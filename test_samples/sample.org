@@ -1,0 +1,17 @@
+#+TITLE: UFO-Neo Development Roadmap
+#+AUTHOR: UFO-Neo
+
+* DONE Phase 1: Text Formats :phase1:core:
+- [X] Markdown & MDX renderer
+- [X] RTF native parser
+- [X] Log viewer with level filter
+- [X] EML, MBOX, VCF, ICS, FB2
+
+* TODO Phase 2: Binary Documents & Images :phase2:
+- [ ] PDF, DOCX, EPUB
+- [ ] PNG, JPEG, WebP, SVG, PSD
+
+| Phase | Focus | Target |
+|-------+-------+--------|
+| 1 | Text & Markup | Complete |
+| 2 | Docs & Images | Next |

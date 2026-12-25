@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FictionBook>
+  <description>
+    <title-info>
+      <author><first-name>Jules</first-name><last-name>Verne</last-name></author>
+      <book-title>UFO-Neo Sample FictionBook</book-title>
+    </title-info>
+  </description>
+  <body>
+    <section>
+      <title><p>Chapter 1: Opening Anything</p></title>
+      <p>The native FictionBook XML reader extracts book metadata, chapters, and clean readable paragraphs.</p>
+      <p>Switch to SOURCE mode in the bottom bar whenever you want to inspect the underlying XML.</p>
+    </section>
+  </body>
+</FictionBook>

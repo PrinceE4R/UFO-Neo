@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>UFO-Neo Native HTML Renderer Test</title>
+</head>
+<body>
+  <h1>Universal File Opener — HTML Preview</h1>
+  <p>This HTML document is rendered natively inside UFO-Neo with local images, tables, lists, and code blocks.</p>
+  <img src="../assets/Logo.png" alt="UFO-Neo Emblem (loaded from ../assets/Logo.png)" />
+  <h2>Connected Files</h2>
+  <p>Jump straight to another local document:</p>
+  <a href="sample.md">Open sample.md in a new tab</a>
+  <h2>Format Matrix</h2>
+  <table>
+    <tr><th>Format</th><th>Mode</th><th>Local Images</th></tr>
+    <tr><td>.html / .htm</td><td>Rendered + Source + Open in Browser</td><td>Supported</td></tr>
+    <tr><td>.md / .mdx</td><td>Rendered + Source</td><td>Supported</td></tr>
+    <tr><td>.rst / .adoc / .org</td><td>Rendered + Source</td><td>Supported</td></tr>
+  </table>
+  <blockquote>Toggle between RENDERED and SOURCE in the bottom toolbar at any time.</blockquote>
+  <pre>fn render_html() -> &'static str { "Native egui HTML reader" }</pre>
+</body>
+</html>

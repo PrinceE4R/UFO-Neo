@@ -1,0 +1,147 @@
+pub mod html;
+pub mod log_viewer;
+pub mod markdown;
+pub mod markup;
+pub mod rtf;
+pub mod structured;
+pub mod text_common;
+
+use crate::detector::{FileFormat, TextKind};
+use crate::image_cache::ImageCache;
+use crate::theme::Palette;
+use crate::viewers::text_common::{render_source_lines, TextViewOptions};
+use eframe::egui::{self, CornerRadius, Margin, Stroke, Ui};
+use std::path::{Path, PathBuf};
+
+#[derive(Default)]
+pub struct ViewerAction {
+    pub open_file: Option<PathBuf>,
+}
+
+/// Render the active tab's file content according to its detected format and view options.
+pub fn render_document_body(
+    ui: &mut Ui,
+    full_path: &Path,
+    format: &FileFormat,
+    text_content: Option<&str>,
+    lines: &[String],
+    image_cache: &mut ImageCache,
+    opts: &mut TextViewOptions,
+    p: &Palette,
+) -> ViewerAction {
+    let base_dir = full_path.parent().unwrap_or_else(|| Path::new("."));
+
+    match format {
+        FileFormat::Text { kind, language } => {
+            let text = text_content.unwrap_or("");
+            if opts.show_raw_source || !kind.has_rich_view() {
+                let syntax = matches!(
+                    kind,
+                    TextKind::SourceCode
+                        | TextKind::Markdown
+                        | TextKind::Mdx
+                        | TextKind::Html
+                        | TextKind::Latex
+                        | TextKind::Typst
+                        | TextKind::Rtf
+                        | TextKind::FictionBook
+                );
+                render_source_lines(ui, lines, language, opts, p, syntax);
+                return ViewerAction::default();
+            }
+
+            match kind {
+                TextKind::Markdown => {
+                    markdown::render_markdown(ui, text, false, base_dir, image_cache, opts, p)
+                }
+                TextKind::Mdx => {
+                    markdown::render_markdown(ui, text, true, base_dir, image_cache, opts, p)
+                }
+                TextKind::Html => {
+                    html::render_html(ui, text, full_path, base_dir, image_cache, opts, p)
+                }
+                TextKind::Rst
+                | TextKind::AsciiDoc
+                | TextKind::OrgMode
+                | TextKind::Wiki
+                | TextKind::Latex
+                | TextKind::Typst => {
+                    markup::render_markup(ui, text, *kind, base_dir, image_cache, opts, p);
+                    ViewerAction::default()
+                }
+                TextKind::Rtf => {
+                    rtf::render_rtf(ui, text, opts, p);
+                    ViewerAction::default()
+                }
+                TextKind::Log => {
+                    log_viewer::render_log_viewer(ui, lines, opts, p);
+                    ViewerAction::default()
+                }
+                TextKind::Email
+                | TextKind::Mailbox
+                | TextKind::VCard
+                | TextKind::Calendar
+                | TextKind::FictionBook
+                | TextKind::WebArchive => {
+                    structured::render_structured(ui, text, *kind, opts, p);
+                    ViewerAction::default()
+                }
+                TextKind::PlainText | TextKind::Nfo | TextKind::SourceCode => {
+                    let syntax = *kind == TextKind::SourceCode;
+                    render_source_lines(ui, lines, language, opts, p, syntax);
+                    ViewerAction::default()
+                }
+            }
+        }
+        FileFormat::UnsupportedPhase {
+            category,
+            format_name,
+            planned_phase,
+        } => {
+            ui.centered_and_justified(|ui| {
+                egui::Frame::new()
+                    .fill(p.bg_surface)
+                    .stroke(Stroke::new(1.0, p.border_strong))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(28))
+                    .show(ui, |ui| {
+                        ui.set_max_width(480.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(" {} DETECTED ", category.to_uppercase()))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(p.on_accent)
+                                    .background_color(p.accent)
+                                    .strong(),
+                            );
+                            ui.add_space(12.0);
+                            ui.label(
+                                egui::RichText::new(format_name)
+                                    .size(20.0)
+                                    .color(p.text_primary)
+                                    .strong(),
+                            );
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "UFO-Neo identified this file accurately via header & extension inspection. Full rendering is scheduled for {}.",
+                                    planned_phase
+                                ))
+                                .size(13.5)
+                                .color(p.text_secondary),
+                            );
+                            ui.add_space(12.0);
+                            ui.label(
+                                egui::RichText::new("Phase 1 Active Engine: All Text, HTML, Markup, Log, NFO, RTF, EML, MBOX, VCF, ICS, FB2, MHTML & Source Formats.")
+                                    .size(11.5)
+                                    .monospace()
+                                    .color(p.text_muted),
+                            );
+                        });
+                    });
+            });
+            ViewerAction::default()
+        }
+    }
+}

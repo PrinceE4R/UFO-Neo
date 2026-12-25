@@ -1,0 +1,18 @@
+= UFO-Neo AsciiDoc Reference
+
+== Overview
+
+AsciiDoc documents are parsed cleanly into headings, callouts, tables, and code listings.
+
+NOTE: Toggle between RENDERED and SOURCE in the bottom toolbar at any time.
+
+|===
+| Format | Handler | Status
+| .adoc | AsciiDoc | Active
+| .org | Org-Mode | Active
+|===
+
+[source,rust]
+----
+let engine = "UFO-Neo";
+----
