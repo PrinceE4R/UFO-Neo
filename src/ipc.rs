@@ -1,0 +1,174 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Directory storing lightweight loopback discovery files for running UFO-Neo instances.
+fn instances_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join("ufo-neo-instances");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+struct InstanceEntry {
+    file: PathBuf,
+    timestamp_ms: u128,
+    port: u16,
+    is_primary: bool,
+}
+
+fn list_instances() -> Vec<InstanceEntry> {
+    let dir = instances_dir();
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("inst") {
+            continue;
+        }
+        let fname = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let ts = fname
+            .split('_')
+            .next()
+            .and_then(|s| s.parse::<u128>().ok())
+            .unwrap_or(u128::MAX);
+        if let Ok(content) = fs::read_to_string(&p) {
+            let mut lines = content.lines();
+            if let Some(port) = lines.next().and_then(|s| s.trim().parse::<u16>().ok()) {
+                let role = lines.next().unwrap_or("secondary").trim();
+                entries.push(InstanceEntry {
+                    file: p,
+                    timestamp_ms: ts,
+                    port,
+                    is_primary: role == "primary",
+                });
+            }
+        }
+    }
+    // Sort: primary first, then oldest (lowest timestamp_ms) first
+    entries.sort_by(|a, b| {
+        b.is_primary
+            .cmp(&a.is_primary)
+            .then_with(|| a.timestamp_ms.cmp(&b.timestamp_ms))
+    });
+    entries
+}
+
+/// Try to forward `files` to the default (primary) instance, or if it was closed,
+/// to the oldest still-running instance. Returns `true` if successfully handed off.
+pub fn try_forward_to_existing_instance(files: &[PathBuf]) -> bool {
+    if files.is_empty() {
+        return false;
+    }
+    let entries = list_instances();
+    for inst in entries {
+        let addr = format!("127.0.0.1:{}", inst.port);
+        if let Ok(mut stream) = TcpStream::connect_timeout(
+            &addr.parse().unwrap(),
+            Duration::from_millis(160),
+        ) {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+            let mut ok = true;
+            for f in files {
+                let abs = fs::canonicalize(f).unwrap_or_else(|_| f.clone());
+                let line = format!("OPEN\t{}\n", abs.display());
+                if stream.write_all(line.as_bytes()).is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            let _ = stream.flush();
+            if ok {
+                return true;
+            }
+        } else {
+            // Stale instance file from a crashed/closed process — prune it
+            let _ = fs::remove_file(&inst.file);
+        }
+    }
+    false
+}
+
+/// Active loopback IPC server + automatic cleanup guard for a running UFO-Neo window.
+pub struct InstanceServer {
+    pub rx: Receiver<PathBuf>,
+    inst_file: Option<PathBuf>,
+}
+
+impl InstanceServer {
+    /// Start listening for incoming `"Open With"` file requests on localhost.
+    /// `force_secondary` is true when spawned by tearing off a tab into a new window.
+    pub fn start(force_secondary: bool) -> Self {
+        let (tx, rx) = mpsc::channel::<PathBuf>();
+
+        let existing = list_instances();
+        let has_live_primary = existing.iter().any(|e| {
+            e.is_primary
+                && TcpStream::connect_timeout(
+                    &format!("127.0.0.1:{}", e.port).parse().unwrap(),
+                    Duration::from_millis(80),
+                )
+                .is_ok()
+        });
+        let is_primary = !force_secondary && !has_live_primary;
+
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+            return Self {
+                rx,
+                inst_file: None,
+            };
+        };
+        let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        let role = if is_primary { "primary" } else { "secondary" };
+        let inst_file = instances_dir().join(format!("{:020}_{}_{}.inst", ts, pid, role));
+        let _ = fs::write(&inst_file, format!("{}\n{}\n", port, role));
+
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let reader = BufReader::new(stream);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(raw_path) = line.strip_prefix("OPEN\t") {
+                        let p = PathBuf::from(raw_path.trim());
+                        if !p.as_os_str().is_empty() {
+                            let _ = tx.send(p);
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            rx,
+            inst_file: Some(inst_file),
+        }
+    }
+}
+
+impl Drop for InstanceServer {
+    fn drop(&mut self) {
+        if let Some(ref f) = self.inst_file {
+            let _ = fs::remove_file(f);
+        }
+    }
+}
+
+/// Spawn a detached new UFO-Neo window opening `file_path` (Chrome-style tab tear-off).
+pub fn spawn_new_window_with_file(file_path: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Cannot locate executable: {}", e))?;
+    std::process::Command::new(exe)
+        .arg("--new-window")
+        .arg(file_path)
+        .spawn()
+        .map_err(|e| format!("Failed to spawn new window: {}", e))?;
+    Ok(())
+}

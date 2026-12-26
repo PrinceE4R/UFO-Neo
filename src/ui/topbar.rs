@@ -9,6 +9,8 @@ use crate::theme::{
 };
 use crate::viewers::image_decode::LoadedImage;
 use crate::viewers::image_viewer::{ImageScaleMode, ImageViewOptions};
+use crate::viewers::model3d_decode::LoadedModel3D;
+use crate::viewers::model3d_viewer::{Model3DViewOptions, ShadingMode};
 use crate::viewers::pdf_viewer::{LoadedPdf, PdfColorFilter, PdfScaleMode, PdfViewOptions};
 use crate::viewers::text_common::{count_search_matches, TextViewOptions};
 use eframe::egui::{
@@ -16,9 +18,20 @@ use eframe::egui::{
     TextureHandle, Ui, Vec2,
 };
 
+#[derive(Clone, Copy)]
+struct TabDragState {
+    idx: usize,
+    start_pos: Pos2,
+    cur_pos: Pos2,
+}
+
 pub struct TopBarActions {
     pub select_tab: Option<usize>,
     pub close_tab: Option<usize>,
+    pub toggle_split_tab: Option<usize>,
+    pub reorder_tab: Option<(usize, usize)>,
+    pub tear_off_tab: Option<usize>,
+    pub ungroup_all: bool,
     pub open_new_file: bool,
     pub go_home: bool,
     pub toggle_theme: bool,
@@ -29,6 +42,7 @@ pub struct TopBarActions {
 pub struct TabDescriptor<'a> {
     pub title: &'a str,
     pub active: bool,
+    pub in_split_group: bool,
 }
 
 /// Top frameless header bar with draggable title region, UFO icon + "UNIVERSAL FILE OPENER" display text,
@@ -46,6 +60,10 @@ pub fn render_topbar(
     let mut actions = TopBarActions {
         select_tab: None,
         close_tab: None,
+        toggle_split_tab: None,
+        reorder_tab: None,
+        tear_off_tab: None,
+        ungroup_all: false,
         open_new_file: false,
         go_home: false,
         toggle_theme: false,
@@ -80,8 +98,8 @@ pub fn render_topbar(
                     })
                     .response
                     .interact(Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Return to Home");
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                track_tooltip(&brand_resp, "RETURN TO HOME");
 
                 if brand_resp.clicked() {
                     actions.go_home = true;
@@ -90,13 +108,13 @@ pub fn render_topbar(
                 if let Some(path) = active_path {
                     ui.add_space(10.0);
                     let display_path = truncate_path(path, 44);
-                    ui.label(
+                    let path_resp = ui.label(
                         egui::RichText::new(format!("//  {}", display_path.to_uppercase()))
                             .monospace()
                             .size(11.0)
                             .color(p.text_secondary),
-                    )
-                    .on_hover_text(path);
+                    );
+                    track_tooltip(&path_resp, path);
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -166,64 +184,363 @@ pub fn render_topbar(
             });
             let _ = row_resp;
 
-            // Row 2: Pill Tab Strip (shown when at least one file is open)
+            // Row 2: Single-row Horizontally Scrollable Pill Tab Strip (never cut off!) + Pinned Controls
             if !tabs.is_empty() {
+                let split_count = tabs.iter().filter(|t| t.in_split_group).count();
                 ui.add_space(10.0);
-                ui.horizontal_wrapped(|ui| {
-                    for (idx, tab) in tabs.iter().enumerate() {
-                        let (fill, fg, stroke) = if tab.active {
-                            (p.accent, p.on_accent, Stroke::new(1.0, p.accent))
-                        } else {
-                            (p.bg_surface, p.text_primary, Stroke::new(1.0, p.border_strong))
-                        };
 
-                        egui::Frame::new()
-                            .fill(fill)
-                            .stroke(stroke)
-                            .corner_radius(CornerRadius::same(16))
-                            .inner_margin(Margin::symmetric(12, 5))
-                            .show(ui, |ui| {
+                // Reserve exact right space for pinned '+' and optional 'UNGROUP (N)' buttons
+                let pinned_w = if split_count >= 2 { 156.0 } else { 42.0 };
+                let total_row_w = ui.available_width();
+                let scroll_w = (total_row_w - pinned_w - 8.0).max(80.0);
+
+                ui.horizontal(|ui| {
+                    // Left/middle: horizontal scrollable strip with mouse-wheel horizontal scroll
+                    let scroll_id = egui::Id::new("ufo_tab_strip_scroll");
+                    let mut scroll_delta_x = 0.0f32;
+
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(scroll_w, 32.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let strip_rect = ui.available_rect_before_wrap();
+                            if ui.rect_contains_pointer(strip_rect) {
+                                let wheel_y = ui.ctx().input(|i| i.smooth_scroll_delta.y);
+                                let wheel_x = ui.ctx().input(|i| i.smooth_scroll_delta.x);
+                                if wheel_x.abs() < 0.1 && wheel_y.abs() > 0.1 {
+                                    scroll_delta_x = wheel_y;
+                                }
+                            }
+
+                            let mut sa = egui::ScrollArea::horizontal()
+                                .id_salt(scroll_id)
+                                .max_width(scroll_w)
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                )
+                                .auto_shrink([false, true]);
+                            if scroll_delta_x.abs() > 0.1 {
+                                let cur_off = ui
+                                    .ctx()
+                                    .data(|d| d.get_temp::<f32>(scroll_id.with("off")))
+                                    .unwrap_or(0.0);
+                                let next_off = (cur_off - scroll_delta_x).max(0.0);
+                                sa = sa.horizontal_scroll_offset(next_off);
+                            }
+
+                            let drag_id = egui::Id::new("ufo_tab_drag_state");
+                            let mut drag_state: Option<TabDragState> =
+                                ui.ctx().data(|d| d.get_temp(drag_id));
+                            let mut tab_rects: Vec<egui::Rect> = Vec::with_capacity(tabs.len());
+                            let mut drag_finished = false;
+
+                            let out = sa.show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    let lbl = ui
-                                        .add(
-                                            egui::Label::new(
-                                                egui::RichText::new(tab.title.to_uppercase())
-                                                    .monospace()
-                                                    .size(11.5)
-                                                    .color(fg)
-                                                    .strong(),
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    for (idx, tab) in tabs.iter().enumerate() {
+                                        let is_dragging_this =
+                                            drag_state.map_or(false, |ds| ds.idx == idx);
+                                        let (fill, fg, stroke) = if tab.active {
+                                            (p.accent, p.on_accent, Stroke::new(1.2, p.accent))
+                                        } else if tab.in_split_group {
+                                            (
+                                                p.bg_surface_alt,
+                                                p.text_primary,
+                                                Stroke::new(1.4, p.accent),
                                             )
-                                            .sense(Sense::click()),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                    if lbl.clicked() {
-                                        actions.select_tab = Some(idx);
-                                    }
+                                        } else {
+                                            (
+                                                p.bg_surface,
+                                                p.text_primary,
+                                                Stroke::new(1.0, p.border_strong),
+                                            )
+                                        };
+                                        let fill = if is_dragging_this {
+                                            fill.gamma_multiply(0.55)
+                                        } else {
+                                            fill
+                                        };
 
-                                    ui.add_space(4.0);
-                                    let close = ui
-                                        .add(
-                                            egui::Label::new(
-                                                egui::RichText::new(egui_phosphor::regular::X)
-                                                    .size(12.0)
-                                                    .color(fg),
-                                            )
-                                            .sense(Sense::click()),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                    if close.clicked() {
-                                        actions.close_tab = Some(idx);
+                                        let short_title = truncate_tab_title(tab.title, 24);
+
+                                        let frame_resp = egui::Frame::new()
+                                            .fill(fill)
+                                            .stroke(stroke)
+                                            .corner_radius(CornerRadius::same(16))
+                                            .inner_margin(Margin::symmetric(11, 5))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    if tab.in_split_group {
+                                                        ui.label(
+                                                            egui::RichText::new(
+                                                                egui_phosphor::regular::COLUMNS,
+                                                            )
+                                                            .size(11.5)
+                                                            .color(if tab.active {
+                                                                fg
+                                                            } else {
+                                                                p.accent_text
+                                                            }),
+                                                        );
+                                                    }
+                                                    let lbl = ui
+                                                        .add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(
+                                                                    short_title.to_uppercase(),
+                                                                )
+                                                                .monospace()
+                                                                .size(11.5)
+                                                                .color(fg)
+                                                                .strong(),
+                                                            )
+                                                            .sense(Sense::click_and_drag()),
+                                                        )
+                                                        .on_hover_cursor(
+                                                            if is_dragging_this {
+                                                                egui::CursorIcon::Grabbing
+                                                            } else {
+                                                                egui::CursorIcon::PointingHand
+                                                            },
+                                                        );
+                                                    track_tooltip(
+                                                        &lbl,
+                                                        &format!(
+                                                            "{} · DRAG TO REORDER OR PULL OUT TO NEW WINDOW",
+                                                            tab.title.to_uppercase()
+                                                        ),
+                                                    );
+                                                    if lbl.clicked() {
+                                                        actions.select_tab = Some(idx);
+                                                    }
+                                                    if lbl.drag_started_by(egui::PointerButton::Primary) {
+                                                        if let Some(pos) = ui.ctx().pointer_interact_pos() {
+                                                            drag_state = Some(TabDragState {
+                                                                idx,
+                                                                start_pos: pos,
+                                                                cur_pos: pos,
+                                                            });
+                                                        }
+                                                    }
+                                                    if lbl.dragged_by(egui::PointerButton::Primary) {
+                                                        if let (Some(ref mut ds), Some(pos)) =
+                                                            (&mut drag_state, ui.ctx().pointer_interact_pos())
+                                                        {
+                                                            ds.cur_pos = pos;
+                                                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                                                            ui.ctx().request_repaint();
+                                                        }
+                                                    }
+                                                    if lbl.drag_stopped_by(egui::PointerButton::Primary) {
+                                                        drag_finished = true;
+                                                    }
+                                                    lbl.context_menu(|ui| {
+                                                        if ui
+                                                            .button(format!(
+                                                                "{} Open in New Window",
+                                                                egui_phosphor::regular::ARROW_SQUARE_OUT
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            actions.tear_off_tab = Some(idx);
+                                                            ui.close_menu();
+                                                        }
+                                                        if tabs.len() >= 2
+                                                            && ui
+                                                                .button(format!(
+                                                                    "{} {}",
+                                                                    egui_phosphor::regular::COLUMNS,
+                                                                    if tab.in_split_group {
+                                                                        "Ungroup from Split View"
+                                                                    } else {
+                                                                        "Add to Split View"
+                                                                    }
+                                                                ))
+                                                                .clicked()
+                                                        {
+                                                            actions.toggle_split_tab = Some(idx);
+                                                            ui.close_menu();
+                                                        }
+                                                        if ui
+                                                            .button(format!(
+                                                                "{} Close Tab",
+                                                                egui_phosphor::regular::X
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            actions.close_tab = Some(idx);
+                                                            ui.close_menu();
+                                                        }
+                                                    });
+
+                                                    if tabs.len() >= 2 {
+                                                        let split_icon = if tab.in_split_group {
+                                                            egui_phosphor::regular::LINK_BREAK
+                                                        } else {
+                                                            egui_phosphor::regular::COLUMNS
+                                                        };
+                                                        let split_resp = ui
+                                                            .add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(split_icon)
+                                                                        .size(12.0)
+                                                                        .color(if tab.active {
+                                                                            fg
+                                                                        } else if tab.in_split_group
+                                                                        {
+                                                                            p.accent_text
+                                                                        } else {
+                                                                            p.text_muted
+                                                                        }),
+                                                                )
+                                                                .sense(Sense::click()),
+                                                            )
+                                                            .on_hover_cursor(
+                                                                egui::CursorIcon::PointingHand,
+                                                            );
+                                                        track_tooltip(
+                                                            &split_resp,
+                                                            if tab.in_split_group {
+                                                                "UNGROUP TAB FROM SPLIT VIEW"
+                                                            } else {
+                                                                "GROUP INTO SIDE-BY-SIDE SPLIT VIEW"
+                                                            },
+                                                        );
+                                                        if split_resp.clicked() {
+                                                            actions.toggle_split_tab = Some(idx);
+                                                        }
+                                                    }
+
+                                                    let close = ui
+                                                        .add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(
+                                                                    egui_phosphor::regular::X,
+                                                                )
+                                                                .size(12.0)
+                                                                .color(fg),
+                                                            )
+                                                            .sense(Sense::click()),
+                                                        )
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
+                                                    track_tooltip(&close, "CLOSE TAB");
+                                                    if close.clicked() {
+                                                        actions.close_tab = Some(idx);
+                                                    }
+                                                });
+                                            });
+                                        tab_rects.push(frame_resp.response.rect);
                                     }
                                 });
                             });
-                    }
 
-                    if pill_button(ui, egui_phosphor::regular::PLUS, false, p)
-                        .on_hover_text("Open another file (Ctrl+O)")
-                        .clicked()
-                    {
-                        actions.open_new_file = true;
-                    }
+                            // Visual feedback & drop handling for tab reorder / Chrome-style tear-off
+                            if let Some(ds) = drag_state {
+                                let dy = (ds.cur_pos.y - ds.start_pos.y).abs();
+                                let dx = (ds.cur_pos.x - ds.start_pos.x).abs();
+                                let will_tear_off = dy > 42.0;
+
+                                if drag_finished || !ui.ctx().input(|i| i.pointer.primary_down()) {
+                                    if will_tear_off && ds.idx < tabs.len() {
+                                        actions.tear_off_tab = Some(ds.idx);
+                                    } else if dx > 14.0 && !tab_rects.is_empty() && ds.idx < tabs.len() {
+                                        let mut target = tabs.len() - 1;
+                                        for (ri, r) in tab_rects.iter().enumerate() {
+                                            if ds.cur_pos.x < r.center().x {
+                                                target = ri;
+                                                break;
+                                            }
+                                        }
+                                        if target != ds.idx {
+                                            actions.reorder_tab = Some((ds.idx, target));
+                                        }
+                                    }
+                                    ui.ctx().data_mut(|d| d.remove::<TabDragState>(drag_id));
+                                } else {
+                                    ui.ctx().data_mut(|d| d.insert_temp(drag_id, ds));
+                                    let fg_painter = ui.ctx().layer_painter(egui::LayerId::new(
+                                        egui::Order::Tooltip,
+                                        egui::Id::new("ufo_tab_drag_ghost"),
+                                    ));
+                                    if will_tear_off {
+                                        let title = tabs
+                                            .get(ds.idx)
+                                            .map(|t| truncate_tab_title(t.title, 22))
+                                            .unwrap_or_default();
+                                        let ghost_text = format!(
+                                            "{} NEW WINDOW // {}",
+                                            egui_phosphor::regular::ARROW_SQUARE_OUT,
+                                            title.to_uppercase()
+                                        );
+                                        let ghost_rect = egui::Rect::from_center_size(
+                                            ds.cur_pos + Vec2::new(0.0, -18.0),
+                                            Vec2::new(240.0, 30.0),
+                                        );
+                                        fg_painter.rect(
+                                            ghost_rect,
+                                            CornerRadius::same(15),
+                                            p.accent,
+                                            Stroke::new(1.5, p.on_accent),
+                                            StrokeKind::Inside,
+                                        );
+                                        fg_painter.text(
+                                            ghost_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            ghost_text,
+                                            egui::FontId::proportional(11.5),
+                                            p.on_accent,
+                                        );
+                                    } else if dx > 8.0 && !tab_rects.is_empty() {
+                                        // Draw crisp vertical insertion bar between tabs
+                                        let mut bar_x = tab_rects.last().unwrap().right() + 3.0;
+                                        let mut bar_top = tab_rects[0].top();
+                                        let mut bar_bot = tab_rects[0].bottom();
+                                        for r in &tab_rects {
+                                            if ds.cur_pos.x < r.center().x {
+                                                bar_x = r.left() - 3.0;
+                                                bar_top = r.top();
+                                                bar_bot = r.bottom();
+                                                break;
+                                            }
+                                        }
+                                        fg_painter.line_segment(
+                                            [Pos2::new(bar_x, bar_top), Pos2::new(bar_x, bar_bot)],
+                                            Stroke::new(2.5, p.accent),
+                                        );
+                                    }
+                                }
+                            }
+
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(scroll_id.with("off"), out.state.offset.x);
+                            });
+                        },
+                    );
+
+                    // Right-pinned controls: always visible regardless of tab count or sidebar state
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if split_count >= 2 {
+                            let ungroup_lbl = format!(
+                                "{} UNGROUP ({})",
+                                egui_phosphor::regular::LINK_BREAK,
+                                split_count
+                            );
+                            let ug_resp = pill_button(ui, &ungroup_lbl, true, p);
+                            track_tooltip(&ug_resp, "SEPARATE ALL SPLIT TABS INTO SINGLE VIEW");
+                            if ug_resp.clicked() {
+                                actions.ungroup_all = true;
+                            }
+                        }
+
+                        let plus_resp = pill_button(ui, egui_phosphor::regular::PLUS, false, p);
+                        track_tooltip(&plus_resp, "OPEN FILE (CTRL+O)");
+                        if plus_resp.clicked() {
+                            actions.open_new_file = true;
+                        }
+                    });
                 });
             }
         });
@@ -512,10 +829,9 @@ pub fn render_bottom_bar(
                     } else {
                         format!("{} RE-SAVE", egui_phosphor::regular::FLOPPY_DISK)
                     };
-                    if pill_button(ui, &save_label, saved_feedback > 0.0, p)
-                        .on_hover_text("Re-save / Export file (Ctrl+S)")
-                        .clicked()
-                    {
+                    let r = pill_button(ui, &save_label, saved_feedback > 0.0, p);
+                    track_tooltip(&r, "RE-SAVE / EXPORT FILE (CTRL+S)");
+                    if r.clicked() {
                         resave_clicked = true;
                     }
 
@@ -524,7 +840,9 @@ pub fn render_bottom_bar(
                     } else {
                         format!("{} COPY", egui_phosphor::regular::COPY)
                     };
-                    if pill_button(ui, &copy_label, *copied_feedback > 0.0, p).clicked() {
+                    let r = pill_button(ui, &copy_label, *copied_feedback > 0.0, p);
+                    track_tooltip(&r, "COPY ALL TEXT TO CLIPBOARD");
+                    if r.clicked() {
                         if let Some(txt) = text_content {
                             ui.ctx().copy_text(txt.to_string());
                             *copied_feedback = 1.6;
@@ -532,24 +850,28 @@ pub fn render_bottom_bar(
                     }
 
                     let find_label = format!("{} FIND", egui_phosphor::regular::MAGNIFYING_GLASS);
-                    if pill_button(ui, &find_label, *search_open, p)
-                        .on_hover_text("Search in file (Ctrl+F)")
-                        .clicked()
-                    {
+                    let r = pill_button(ui, &find_label, *search_open, p);
+                    track_tooltip(&r, "SEARCH IN FILE (CTRL+F)");
+                    if r.clicked() {
                         *search_open = !*search_open;
                         if *search_open {
                             *focus_search = true;
                         }
                     }
 
-                    if pill_button(ui, "A+", false, p).clicked() {
+                    let r_up = pill_button(ui, "A+", false, p);
+                    track_tooltip(&r_up, "INCREASE FONT SIZE");
+                    if r_up.clicked() {
                         opts.font_size = (opts.font_size + 1.5).min(28.0);
                     }
-                    if pill_button(ui, "A-", false, p).clicked() {
+                    let r_dn = pill_button(ui, "A-", false, p);
+                    track_tooltip(&r_dn, "DECREASE FONT SIZE");
+                    if r_dn.clicked() {
                         opts.font_size = (opts.font_size - 1.5).max(10.0);
                     }
 
-                    pill_toggle(ui, "WRAP", &mut opts.wrap, p);
+                    let wrap_resp = pill_toggle(ui, "WRAP", &mut opts.wrap, p);
+                    track_tooltip(&wrap_resp, if opts.wrap { "WORD WRAP: ON" } else { "WORD WRAP: OFF" });
 
                     if let FileFormat::Text { kind, .. } = format {
                         if kind.has_rich_view() {
@@ -558,10 +880,9 @@ pub fn render_bottom_bar(
                             } else {
                                 format!("{} RENDERED", egui_phosphor::regular::EYE)
                             };
-                            if pill_button(ui, &label, !opts.show_raw_source, p)
-                                .on_hover_text("Toggle between Rendered view and Raw Source")
-                                .clicked()
-                            {
+                            let r = pill_button(ui, &label, !opts.show_raw_source, p);
+                            track_tooltip(&r, "SWITCH RENDERED / RAW SOURCE");
+                            if r.clicked() {
                                 opts.show_raw_source = !opts.show_raw_source;
                             }
                         }
@@ -636,16 +957,14 @@ pub fn render_image_bottom_bar(
                     } else {
                         egui_phosphor::regular::PLAY
                     };
-                    if pill_button(ui, play_icon, opts.playing, p)
-                        .on_hover_text(if opts.playing { "Pause" } else { "Play" })
-                        .clicked()
-                    {
+                    let r = pill_button(ui, play_icon, opts.playing, p);
+                    track_tooltip(&r, if opts.playing { "PAUSE ANIMATION" } else { "PLAY ANIMATION" });
+                    if r.clicked() {
                         opts.playing = !opts.playing;
                     }
-                    if pill_button(ui, egui_phosphor::regular::SKIP_BACK, false, p)
-                        .on_hover_text("Previous frame")
-                        .clicked()
-                    {
+                    let r = pill_button(ui, egui_phosphor::regular::SKIP_BACK, false, p);
+                    track_tooltip(&r, "PREVIOUS FRAME");
+                    if r.clicked() {
                         opts.playing = false;
                         opts.current_frame = if opts.current_frame == 0 {
                             img.frames.len() - 1
@@ -654,10 +973,9 @@ pub fn render_image_bottom_bar(
                         };
                         opts.texture_dirty = true;
                     }
-                    if pill_button(ui, egui_phosphor::regular::SKIP_FORWARD, false, p)
-                        .on_hover_text("Next frame")
-                        .clicked()
-                    {
+                    let r = pill_button(ui, egui_phosphor::regular::SKIP_FORWARD, false, p);
+                    track_tooltip(&r, "NEXT FRAME");
+                    if r.clicked() {
                         opts.playing = false;
                         opts.current_frame = (opts.current_frame + 1) % img.frames.len();
                         opts.texture_dirty = true;
@@ -675,18 +993,16 @@ pub fn render_image_bottom_bar(
                     } else {
                         format!("{} RE-SAVE", egui_phosphor::regular::FLOPPY_DISK)
                     };
-                    if pill_button(ui, &save_label, saved_feedback > 0.0, p)
-                        .on_hover_text("Re-save / Convert image to PNG, JPG, WebP, BMP, TIFF, TGA, ICO (Ctrl+S)")
-                        .clicked()
-                    {
+                    let r = pill_button(ui, &save_label, saved_feedback > 0.0, p);
+                    track_tooltip(&r, "RE-SAVE / CONVERT IMAGE (CTRL+S)");
+                    if r.clicked() {
                         resave_clicked = true;
                     }
 
                     let view3d_label = format!("{} 3D", egui_phosphor::regular::GLOBE);
-                    if pill_button(ui, &view3d_label, opts.is_3d_view, p)
-                        .on_hover_text("Toggle 3D Equirectangular Sphere View")
-                        .clicked()
-                    {
+                    let r = pill_button(ui, &view3d_label, opts.is_3d_view, p);
+                    track_tooltip(&r, "3D EQUIRECTANGULAR SPHERE VIEW");
+                    if r.clicked() {
                         opts.is_3d_view = !opts.is_3d_view;
                         if opts.is_3d_view {
                             opts.sphere_dirty = true;
@@ -694,32 +1010,36 @@ pub fn render_image_bottom_bar(
                     }
 
                     if !opts.is_3d_view {
-                        if pill_button(ui, egui_phosphor::regular::ARROW_CLOCKWISE, false, p)
-                            .on_hover_text("Rotate 90° clockwise")
-                            .clicked()
-                        {
+                        let r = pill_button(ui, egui_phosphor::regular::ARROW_CLOCKWISE, false, p);
+                        track_tooltip(&r, "ROTATE 90° CLOCKWISE");
+                        if r.clicked() {
                             opts.rotation_steps = (opts.rotation_steps + 1) % 4;
                             opts.texture_dirty = true;
                         }
 
                         if img.has_alpha {
-                            pill_toggle(ui, "GRID", &mut opts.checkerboard, p);
+                            let gr = pill_toggle(ui, "GRID", &mut opts.checkerboard, p);
+                            track_tooltip(&gr, if opts.checkerboard { "TRANSPARENCY GRID: ON" } else { "TRANSPARENCY GRID: OFF" });
                         }
 
-                        if pill_button(ui, "+", false, p).clicked() {
+                        let zp = pill_button(ui, "+", false, p);
+                        track_tooltip(&zp, "ZOOM IN");
+                        if zp.clicked() {
                             opts.set_zoom_target(opts.zoom_spring.target * 1.25);
                         }
-                        if pill_button(ui, "-", false, p).clicked() {
+                        let zm = pill_button(ui, "-", false, p);
+                        track_tooltip(&zm, "ZOOM OUT");
+                        if zm.clicked() {
                             opts.set_zoom_target(opts.zoom_spring.target / 1.25);
                         }
-                        if pill_button(
+                        let z100 = pill_button(
                             ui,
                             "100%",
                             opts.scale_mode == ImageScaleMode::Free && (opts.zoom - 1.0).abs() < 0.02,
                             p,
-                        )
-                        .clicked()
-                        {
+                        );
+                        track_tooltip(&z100, "ACTUAL SIZE (100%)");
+                        if z100.clicked() {
                             opts.set_zoom_target(1.0);
                             opts.pan_spring.set_target(Vec2::ZERO);
                         }
@@ -774,19 +1094,15 @@ pub fn render_pdf_bottom_bar(
                 }
 
                 ui.add_space(6.0);
-                if pill_button(ui, egui_phosphor::regular::CARET_LEFT, false, p)
-                    .on_hover_text("Previous page (Left Arrow)")
-                    .clicked()
-                    && opts.current_page > 0
-                {
+                let prev_r = pill_button(ui, egui_phosphor::regular::CARET_LEFT, false, p);
+                track_tooltip(&prev_r, "PREVIOUS PAGE (LEFT ARROW)");
+                if prev_r.clicked() && opts.current_page > 0 {
                     opts.current_page -= 1;
                     opts.page_dirty = true;
                 }
-                if pill_button(ui, egui_phosphor::regular::CARET_RIGHT, false, p)
-                    .on_hover_text("Next page (Right Arrow)")
-                    .clicked()
-                    && opts.current_page + 1 < doc.page_count
-                {
+                let next_r = pill_button(ui, egui_phosphor::regular::CARET_RIGHT, false, p);
+                track_tooltip(&next_r, "NEXT PAGE (RIGHT ARROW)");
+                if next_r.clicked() && opts.current_page + 1 < doc.page_count {
                     opts.current_page += 1;
                     opts.page_dirty = true;
                 }
@@ -797,19 +1113,17 @@ pub fn render_pdf_bottom_bar(
                     } else {
                         format!("{} RE-SAVE", egui_phosphor::regular::FLOPPY_DISK)
                     };
-                    if pill_button(ui, &save_label, saved_feedback > 0.0, p)
-                        .on_hover_text("Export current page as PNG/JPG/WebP or save PDF copy (Ctrl+S)")
-                        .clicked()
-                    {
+                    let r = pill_button(ui, &save_label, saved_feedback > 0.0, p);
+                    track_tooltip(&r, "RE-SAVE / EXPORT PAGE OR PDF (CTRL+S)");
+                    if r.clicked() {
                         resave_clicked = true;
                     }
 
                     // Themed color filter toggle pills (DUOTONE / THEMED / ORIGINAL)
                     let duotone_lbl = format!("{} DUOTONE", egui_phosphor::regular::SWATCHES);
-                    if pill_button(ui, &duotone_lbl, opts.filter == PdfColorFilter::Duotone, p)
-                        .on_hover_text("Monochrome theme-accent duotone filter")
-                        .clicked()
-                    {
+                    let r = pill_button(ui, &duotone_lbl, opts.filter == PdfColorFilter::Duotone, p);
+                    track_tooltip(&r, "MONOCHROME DUOTONE THEME FILTER");
+                    if r.clicked() {
                         opts.filter = if opts.filter == PdfColorFilter::Duotone {
                             PdfColorFilter::Original
                         } else {
@@ -819,10 +1133,9 @@ pub fn render_pdf_bottom_bar(
                     }
 
                     let themed_lbl = format!("{} THEMED", egui_phosphor::regular::PALETTE);
-                    if pill_button(ui, &themed_lbl, opts.filter == PdfColorFilter::Themed, p)
-                        .on_hover_text("Recolor colorful PDFs to match your active UFO-Neo theme & accent")
-                        .clicked()
-                    {
+                    let r = pill_button(ui, &themed_lbl, opts.filter == PdfColorFilter::Themed, p);
+                    track_tooltip(&r, "ADAPTIVE THEME COLOR FILTER");
+                    if r.clicked() {
                         opts.filter = if opts.filter == PdfColorFilter::Themed {
                             PdfColorFilter::Original
                         } else {
@@ -831,20 +1144,24 @@ pub fn render_pdf_bottom_bar(
                         opts.filter_dirty = true;
                     }
 
-                    if pill_button(ui, "+", false, p).clicked() {
+                    let zp = pill_button(ui, "+", false, p);
+                    track_tooltip(&zp, "ZOOM IN");
+                    if zp.clicked() {
                         opts.set_zoom_target(opts.zoom_spring.target * 1.25);
                     }
-                    if pill_button(ui, "-", false, p).clicked() {
+                    let zm = pill_button(ui, "-", false, p);
+                    track_tooltip(&zm, "ZOOM OUT");
+                    if zm.clicked() {
                         opts.set_zoom_target(opts.zoom_spring.target / 1.25);
                     }
-                    if pill_button(
+                    let z100 = pill_button(
                         ui,
                         "100%",
                         opts.scale_mode == PdfScaleMode::Free && (opts.zoom - 1.0).abs() < 0.02,
                         p,
-                    )
-                    .clicked()
-                    {
+                    );
+                    track_tooltip(&z100, "ACTUAL SIZE (100%)");
+                    if z100.clicked() {
                         opts.set_zoom_target(1.0);
                         opts.pan_spring.set_target(Vec2::ZERO);
                     }
@@ -873,4 +1190,134 @@ fn truncate_path(path: &str, max_chars: usize) -> String {
     let keep = max_chars.saturating_sub(3);
     let tail: String = path.chars().skip(count - keep).collect();
     format!("...{}", tail)
+}
+
+
+fn truncate_tab_title(title: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = title.chars().collect();
+    if chars.len() <= max_chars {
+        title.to_string()
+    } else {
+        let mut s: String = chars[..max_chars.saturating_sub(1)].iter().collect();
+        s.push('…');
+        s
+    }
+}
+
+pub struct Model3DBottomBarActions {
+    pub resave_file: bool,
+}
+
+/// Bottom status & control bar for 3D Models, Animations, and Full-Color Gaussian Splats.
+pub fn render_model3d_bottom_bar(
+    ui: &mut Ui,
+    model: &LoadedModel3D,
+    opts: &mut Model3DViewOptions,
+    p: &Palette,
+) -> Model3DBottomBarActions {
+    let mut actions = Model3DBottomBarActions { resave_file: false };
+
+    let (line_rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter()
+        .rect_filled(line_rect, CornerRadius::ZERO, p.border_subtle);
+
+    egui::Frame::new()
+        .fill(p.bg_canvas)
+        .inner_margin(Margin::symmetric(20, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if model.is_gaussian_splat() {
+                    badge_pill(
+                        ui,
+                        &format!("{} SPLATS", format_number(model.splats.len())),
+                        p,
+                    );
+                } else {
+                    badge_pill(
+                        ui,
+                        &format!("{} VERTS", format_number(model.total_vertices())),
+                        p,
+                    );
+                    badge_pill(
+                        ui,
+                        &format!("{} TRIS", format_number(model.total_triangles())),
+                        p,
+                    );
+                }
+                if model.has_skeleton() {
+                    badge_pill(ui, &format!("{} BONES", model.bone_count()), p);
+                }
+                if !model.animations.is_empty() {
+                    badge_pill(ui, &format!("{} ANIMS", model.animations.len()), p);
+                }
+                badge_pill(ui, model.kind.short_badge(), p);
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let save_lbl = format!("{} RE-SAVE", egui_phosphor::regular::FLOPPY_DISK);
+                    let save_resp = pill_button(ui, &save_lbl, false, p);
+                    track_tooltip(&save_resp, "RE-SAVE / EXPORT FILE");
+                    if save_resp.clicked() {
+                        actions.resave_file = true;
+                    }
+
+                    let rst_resp = pill_button(ui, "RESET", false, p);
+                    track_tooltip(&rst_resp, "RESET 3D CAMERA");
+                    if rst_resp.clicked() {
+                        opts.reset_view();
+                        ui.ctx().request_repaint();
+                    }
+
+                    let proj_resp = pill_button(
+                        ui,
+                        if opts.orthographic { "ORTHO" } else { "PERSP" },
+                        opts.orthographic,
+                        p,
+                    );
+                    track_tooltip(&proj_resp, "TOGGLE ORTHOGRAPHIC / PERSPECTIVE");
+                    if proj_resp.clicked() {
+                        opts.orthographic = !opts.orthographic;
+                        opts.dirty = true;
+                        ui.ctx().request_repaint();
+                    }
+
+                    let grid_resp = pill_toggle(ui, "GRID", &mut opts.show_grid, p);
+                    track_tooltip(&grid_resp, "TOGGLE 3D FLOOR GRID");
+                    if grid_resp.changed() {
+                        opts.dirty = true;
+                        ui.ctx().request_repaint();
+                    }
+
+                    if !model.animations.is_empty() {
+                        let play_lbl = if opts.anim_playing {
+                            format!("{} PAUSE", egui_phosphor::regular::PAUSE)
+                        } else {
+                            format!("{} PLAY", egui_phosphor::regular::PLAY)
+                        };
+                        let play_resp = pill_button(ui, &play_lbl, opts.anim_playing, p);
+                        track_tooltip(&play_resp, "PLAY / PAUSE ACTIVE ANIMATION");
+                        if play_resp.clicked() {
+                            opts.anim_playing = !opts.anim_playing;
+                            ui.ctx().request_repaint();
+                        }
+                    }
+
+                    // Quick shading cycle pill
+                    let sh_lbl = format!("{} {}", egui_phosphor::regular::CUBE, opts.shading.label());
+                    let sh_resp = pill_button(ui, &sh_lbl, false, p);
+                    track_tooltip(&sh_resp, "CYCLE SHADING MODE (TEXTURED / SOLID / WIRE / X-RAY / POINTS / SKELETON)");
+                    if sh_resp.clicked() {
+                        let cur = ShadingMode::ALL
+                            .iter()
+                            .position(|&s| s == opts.shading)
+                            .unwrap_or(0);
+                        opts.shading = ShadingMode::ALL[(cur + 1) % ShadingMode::ALL.len()];
+                        opts.dirty = true;
+                        ui.ctx().request_repaint();
+                    }
+                });
+            });
+        });
+
+    actions
 }

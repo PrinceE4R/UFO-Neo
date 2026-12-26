@@ -21,13 +21,29 @@ pub fn render_markdown(
 ) -> ViewerAction {
     let mut action = ViewerAction::default();
 
-    ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
+    let viewport_w = (ui.available_width() - 56.0).max(160.0);
+    let scroll = if opts.wrap {
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .drag_to_scroll(false)
+    } else {
+        ScrollArea::both()
+            .auto_shrink([false, false])
+            .drag_to_scroll(false)
+    };
+    scroll.show(ui, |ui| {
+            crate::viewers::text_common::handle_middle_or_alt_pan(ui);
+            ui.style_mut().wrap_mode = Some(if opts.wrap {
+                egui::TextWrapMode::Wrap
+            } else {
+                egui::TextWrapMode::Extend
+            });
             egui::Frame::new()
                 .inner_margin(Margin::symmetric(28, 18))
                 .show(ui, |ui| {
-                    ui.set_max_width(880.0);
+                    if opts.wrap {
+                        ui.set_max_width(viewport_w.min(880.0));
+                    }
 
                     let mut md_opts = Options::empty();
                     md_opts.insert(Options::ENABLE_TABLES);
@@ -70,7 +86,13 @@ pub fn render_markdown(
                         if job.is_empty() && task.is_none() {
                             return;
                         }
-                        let taken = std::mem::take(job);
+                        let mut taken = std::mem::take(job);
+                        if opts.wrap {
+                            taken.wrap.max_width = ui.available_width().max(120.0);
+                            taken.wrap.break_anywhere = true;
+                        } else {
+                            taken.wrap.max_width = f32::INFINITY;
+                        }
                         if blockquote {
                             egui::Frame::new()
                                 .fill(p.bg_surface)
@@ -610,17 +632,40 @@ pub fn render_code_card(
                 });
                 ui.add_space(4.0);
             }
-            for line in code.lines() {
-                let job = build_highlighted_line(
-                    line,
-                    lang,
-                    opts.font_size * 0.92,
-                    &opts.search_query,
-                    p,
-                    true,
-                    true,
-                );
-                ui.label(job);
+            let card_w = ui.available_width().max(100.0);
+            if opts.wrap {
+                for line in code.lines() {
+                    let mut job = build_highlighted_line(
+                        line,
+                        lang,
+                        opts.font_size * 0.92,
+                        &opts.search_query,
+                        p,
+                        true,
+                        true,
+                    );
+                    job.wrap.max_width = card_w;
+                    job.wrap.break_anywhere = true;
+                    ui.label(job);
+                }
+            } else {
+                ScrollArea::horizontal()
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for line in code.lines() {
+                            let mut job = build_highlighted_line(
+                                line,
+                                lang,
+                                opts.font_size * 0.92,
+                                &opts.search_query,
+                                p,
+                                true,
+                                false,
+                            );
+                            job.wrap.max_width = f32::INFINITY;
+                            ui.label(job);
+                        }
+                    });
             }
         });
     ui.add_space(8.0);
@@ -665,30 +710,44 @@ pub fn render_table(ui: &mut Ui, rows: &[Vec<String>], opts: &TextViewOptions, p
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
-            egui::Grid::new(ui.next_auto_id())
-                .striped(true)
-                .spacing([18.0, 8.0])
-                .show(ui, |ui| {
-                    for (r_idx, row) in rows.iter().enumerate() {
-                        for cell in row {
-                            if r_idx == 0 {
-                                ui.label(
+            let col_count = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+            let col_w = ((ui.available_width() - 28.0) / col_count as f32).clamp(72.0, 280.0);
+            let render_grid = |ui: &mut Ui| {
+                egui::Grid::new(ui.next_auto_id())
+                    .striped(true)
+                    .spacing([14.0, 8.0])
+                    .max_col_width(if opts.wrap { col_w } else { f32::INFINITY })
+                    .show(ui, |ui| {
+                        for (r_idx, row) in rows.iter().enumerate() {
+                            for cell in row {
+                                let rt = if r_idx == 0 {
                                     egui::RichText::new(cell)
                                         .size(opts.font_size * 0.95)
                                         .color(p.accent_text)
-                                        .strong(),
-                                );
-                            } else {
-                                ui.label(
+                                        .strong()
+                                } else {
                                     egui::RichText::new(cell)
                                         .size(opts.font_size * 0.95)
-                                        .color(p.text_primary),
-                                );
+                                        .color(p.text_primary)
+                                };
+                                let lbl = if opts.wrap {
+                                    egui::Label::new(rt).wrap()
+                                } else {
+                                    egui::Label::new(rt).extend()
+                                };
+                                ui.add(lbl);
                             }
+                            ui.end_row();
                         }
-                        ui.end_row();
-                    }
-                });
+                    });
+            };
+            if opts.wrap {
+                render_grid(ui);
+            } else {
+                ScrollArea::horizontal()
+                    .auto_shrink([false, true])
+                    .show(ui, render_grid);
+            }
         });
     ui.add_space(10.0);
 }

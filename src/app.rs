@@ -11,11 +11,13 @@ use crate::theme::{
 use crate::ui::landing::render_landing;
 use crate::ui::sidebar::{render_chamfered_toggle_tab, render_sidebar};
 use crate::ui::topbar::{
-    render_bottom_bar, render_color_picker_window, render_image_bottom_bar, render_pdf_bottom_bar,
-    render_topbar, TabDescriptor,
+    render_bottom_bar, render_color_picker_window, render_image_bottom_bar,
+    render_model3d_bottom_bar, render_pdf_bottom_bar, render_topbar, TabDescriptor,
 };
 use crate::viewers::image_decode::{decode_image_file, save_image_to_path, LoadedImage};
 use crate::viewers::image_viewer::{render_image_viewer, ImageScaleMode, ImageViewOptions};
+use crate::viewers::model3d_decode::{decode_model3d_file, LoadedModel3D};
+use crate::viewers::model3d_viewer::{render_model3d_viewer, Model3DViewOptions};
 use crate::viewers::pdf_viewer::{render_pdf_viewer, LoadedPdf, PdfScaleMode, PdfViewOptions};
 use crate::viewers::render_document_body;
 use crate::viewers::text_common::TextViewOptions;
@@ -41,12 +43,19 @@ pub struct OpenTab {
     pub pdf_data: Option<LoadedPdf>,
     pub pdf_options: PdfViewOptions,
     pub pdf_tex: Option<TextureHandle>,
+    pub model3d_data: Option<LoadedModel3D>,
+    pub model3d_options: Model3DViewOptions,
+    pub model3d_tex: Option<TextureHandle>,
 }
 
 pub struct UfoApp {
     tabs: Vec<OpenTab>,
     active_tab: Option<usize>,
+    split_group: Vec<usize>,
+    split_weights: Vec<f32>,
     recent_files: Vec<PathBuf>,
+    instance_server: crate::ipc::InstanceServer,
+    os_reg_status: Option<String>,
     theme_cfg: ThemeConfig,
     color_slot: ColorSlot,
     color_picker_open: bool,
@@ -72,7 +81,11 @@ pub struct UfoApp {
 }
 
 impl UfoApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial_files: Vec<PathBuf>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        initial_files: Vec<PathBuf>,
+        instance_server: crate::ipc::InstanceServer,
+    ) -> Self {
         setup_fonts(&cc.egui_ctx);
         let logo_texture = load_logo_texture(&cc.egui_ctx);
         let theme_cfg = ThemeConfig::load_saved();
@@ -81,7 +94,11 @@ impl UfoApp {
         let mut app = Self {
             tabs: Vec::new(),
             active_tab: None,
+            split_group: Vec::new(),
+            split_weights: Vec::new(),
             recent_files: Vec::new(),
+            instance_server,
+            os_reg_status: None,
             hex_input: color_to_hex(theme_cfg.active_major()),
             theme_cfg,
             color_slot: ColorSlot::Major,
@@ -132,6 +149,7 @@ impl UfoApp {
         let format = detect_format(path, &bytes);
         let mut image_data: Option<LoadedImage> = None;
         let mut pdf_data: Option<LoadedPdf> = None;
+        let mut model3d_data: Option<LoadedModel3D> = None;
         let (text_content, lines, enc, le) = match &format {
             FileFormat::Text { kind, .. } => {
                 let decoded = decode_bytes(&bytes, *kind);
@@ -151,7 +169,7 @@ impl UfoApp {
                 Ok(img) => {
                     let info = format!("{}x{} {}", img.width, img.height, img.color_info);
                     image_data = Some(img);
-                    (None, Vec::new(), Some(info), Some("RASTER".to_string()))
+                    (None, Vec::new(), Some(info), Some(if kind.is_vector() { "VECTOR".to_string() } else { "RASTER".to_string() }))
                 }
                 Err(e) => {
                     self.error_banner = Some(e);
@@ -163,6 +181,21 @@ impl UfoApp {
                     let info = format!("{} PAGES", doc.page_count);
                     pdf_data = Some(doc);
                     (None, Vec::new(), Some(info), Some("PDF".to_string()))
+                }
+                Err(e) => {
+                    self.error_banner = Some(e);
+                    return;
+                }
+            },
+            FileFormat::Model3D { kind, .. } => match decode_model3d_file(path, &bytes, *kind) {
+                Ok(m3d) => {
+                    let info = if m3d.is_gaussian_splat() {
+                        format!("{} SPLATS", m3d.splats.len())
+                    } else {
+                        format!("{} VERTS / {} TRIS", m3d.total_vertices(), m3d.total_triangles())
+                    };
+                    model3d_data = Some(m3d);
+                    (None, Vec::new(), Some(info), Some("3D SCENE".to_string()))
                 }
                 Err(e) => {
                     self.error_banner = Some(e);
@@ -182,7 +215,7 @@ impl UfoApp {
 
         let mut options = TextViewOptions::default();
         if let FileFormat::Text { kind, .. } = &format {
-            options.wrap = matches!(kind, crate::detector::TextKind::PlainText);
+            options.wrap = !matches!(kind, crate::detector::TextKind::SourceCode | crate::detector::TextKind::Log | crate::detector::TextKind::Nfo);
         }
 
         self.tabs.push(OpenTab {
@@ -198,6 +231,12 @@ impl UfoApp {
             pdf_data,
             pdf_options: PdfViewOptions::default(),
             pdf_tex: None,
+            model3d_options: model3d_data
+                .as_ref()
+                .map(Model3DViewOptions::for_model)
+                .unwrap_or_default(),
+            model3d_data,
+            model3d_tex: None,
         });
         self.active_tab = Some(self.tabs.len() - 1);
 
@@ -215,11 +254,125 @@ impl UfoApp {
         }
     }
 
+    fn toggle_tab_in_split(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if let Some(pos) = self.split_group.iter().position(|&i| i == idx) {
+            self.split_group.remove(pos);
+            if self.split_group.len() < 2 {
+                self.split_group.clear();
+            }
+        } else {
+            if self.split_group.is_empty() {
+                if let Some(active) = self.active_tab {
+                    if active != idx && active < self.tabs.len() {
+                        self.split_group.push(active);
+                    }
+                }
+            }
+            if self.split_group.len() < 4 && !self.split_group.contains(&idx) {
+                self.split_group.push(idx);
+            }
+            self.active_tab = Some(idx);
+        }
+    }
+
+    fn sync_split_weights(&mut self, count: usize) {
+        if count == 0 {
+            self.split_weights.clear();
+            return;
+        }
+        let sum: f32 = self.split_weights.iter().sum();
+        if self.split_weights.len() != count || !sum.is_finite() || sum <= 0.01 {
+            self.split_weights = vec![1.0 / count as f32; count];
+        } else {
+            for w in &mut self.split_weights {
+                *w /= sum;
+            }
+        }
+    }
+
+    fn ungroup_split(&mut self) {
+        self.split_group.clear();
+        self.split_weights.clear();
+    }
+
+    fn reorder_tab(&mut self, from: usize, to: usize) {
+        let len = self.tabs.len();
+        if from >= len || to >= len || from == to {
+            return;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+
+        let remap = |idx: usize| -> usize {
+            if idx == from {
+                to
+            } else if from < to {
+                if idx > from && idx <= to {
+                    idx - 1
+                } else {
+                    idx
+                }
+            } else if idx >= to && idx < from {
+                idx + 1
+            } else {
+                idx
+            }
+        };
+
+        if let Some(a) = self.active_tab {
+            self.active_tab = Some(remap(a));
+        }
+        for s_idx in &mut self.split_group {
+            *s_idx = remap(*s_idx);
+        }
+    }
+
+    fn tear_off_tab(&mut self, idx: usize) {
+        let Some(path) = self.tabs.get(idx).map(|t| t.metadata.full_path.clone()) else {
+            return;
+        };
+        match crate::ipc::spawn_new_window_with_file(&path) {
+            Ok(()) => {
+                self.close_tab(idx);
+            }
+            Err(e) => {
+                self.error_banner = Some(format!("FAILED TO OPEN NEW WINDOW: {}", e));
+            }
+        }
+    }
+
+    fn poll_ipc_files(&mut self, ctx: &egui::Context) {
+        let mut received_any = false;
+        while let Ok(path) = self.instance_server.rx.try_recv() {
+            self.open_file(&path);
+            received_any = true;
+        }
+        if received_any {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
+        // Lightweight 250ms poll so OS "Open With" files appear immediately even when idle
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+
     fn close_tab(&mut self, idx: usize) {
         if idx >= self.tabs.len() {
             return;
         }
         self.tabs.remove(idx);
+        self.split_group.retain(|&i| i != idx);
+        for i in &mut self.split_group {
+            if *i > idx {
+                *i -= 1;
+            }
+        }
+        if self.split_group.len() < 2 {
+            self.split_group.clear();
+        }
         if self.tabs.is_empty() {
             self.active_tab = None;
             self.search_open = false;
@@ -422,6 +575,22 @@ impl UfoApp {
                 }
             }
         }
+        // Native touchpad pinch-to-zoom font scaling for text, markdown, HTML, code & structured docs
+        let pinch_zoom = ctx.input(|i| i.zoom_delta());
+        if (pinch_zoom - 1.0).abs() > 0.002 {
+            if let Some(idx) = self.active_tab {
+                if let Some(tab) = self.tabs.get_mut(idx) {
+                    if tab.pdf_data.is_none()
+                        && tab.image_data.is_none()
+                        && tab.model3d_data.is_none()
+                    {
+                        tab.options.font_size =
+                            (tab.options.font_size * pinch_zoom).clamp(9.0, 32.0);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
         if escape {
             let had_popup = self.search_open || self.paste_mode || self.color_picker_open;
             self.search_open = false;
@@ -484,34 +653,33 @@ impl UfoApp {
         }
     }
 
-    /// Chrome-style distraction-free Fullscreen top-edge HUD with fast Apple-style spring drop-in:
-    /// `[ FIT ]   ( CORNERS_IN )   [ FILL ]`
+    /// Chrome-style distraction-free Fullscreen HUD:
+    /// - Smooth critically-damped top-edge `[ FIT ] ( CORNERS_IN ) [ FILL ]` with premultiplied alpha fade (zero white flash)
+    /// - Bottom-center PDF Page Navigation `[ < ] PAGE X / Y [ > ]` + arrow/PgUp/PgDn shortcuts
     fn render_fullscreen_exit_overlay(&mut self, ctx: &egui::Context, p: &Palette) {
         let screen = ctx.screen_rect();
-        let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.05);
-        let pointer_y = ctx.input(|i| i.pointer.hover_pos().map(|pos| pos.y - screen.top()));
+        let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+        let pointer_y = pointer_pos.map(|pos| pos.y - screen.top());
 
         match pointer_y {
-            Some(y) if y <= 8.0 => {
+            Some(y) if y <= 10.0 => {
                 self.fs_exit_revealed = true;
             }
-            Some(y) if y <= 88.0 && self.fs_exit_revealed => {}
+            Some(y) if y <= 96.0 && self.fs_exit_revealed => {}
             _ => {
                 self.fs_exit_revealed = false;
             }
         }
 
-        self.fs_hud_spring.target = if self.fs_exit_revealed { 1.0 } else { 0.0 };
-        if self.fs_hud_spring.step(dt) {
-            ctx.request_repaint();
-        }
+        // Smooth non-overshooting eased animation (0.18s) — eliminates bouncy/laggy return
+        let raw_t = ctx.animate_bool_with_time(
+            egui::Id::new("ufo_fs_top_hud_smooth"),
+            self.fs_exit_revealed,
+            0.18,
+        );
+        let anim = raw_t * raw_t * (3.0 - 2.0 * raw_t); // smoothstep
 
-        let anim = self.fs_hud_spring.value;
-        if anim <= 0.01 {
-            return;
-        }
-
-        // Determine current Fit/Fill state for active tab
+        // Determine Fit/Fill state for focused tab
         let (is_fit_active, is_fill_active) = self
             .active_tab
             .and_then(|i| self.tabs.get(i))
@@ -526,86 +694,108 @@ impl UfoApp {
                         tab.pdf_options.scale_mode == PdfScaleMode::Fit,
                         tab.pdf_options.scale_mode == PdfScaleMode::Fill,
                     )
+                } else if tab.model3d_data.is_some() {
+                    (tab.model3d_options.orthographic, !tab.model3d_options.orthographic)
                 } else {
                     (tab.options.wrap, !tab.options.wrap)
                 }
             })
             .unwrap_or((false, false));
 
-        let pill_w = 68.0;
-        let pill_h = 34.0;
-        let center_d = 46.0;
-        let gap = 12.0;
-        let total_w = pill_w + gap + center_d + gap + pill_w;
-        let center_x = screen.center().x;
-        let top_y = screen.top() - center_d - 10.0 + (center_d + 28.0) * anim;
-        let hud_pos = Pos2::new(center_x - total_w * 0.5, top_y);
-        let alpha = (anim.clamp(0.0, 1.0) * 238.0) as u8;
-
         let mut click_fit = false;
         let mut click_exit = false;
         let mut click_fill = false;
 
-        egui::Area::new(egui::Id::new("ufo_fs_chrome_hud"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(hud_pos)
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
+        if anim > 0.005 {
+            let pill_w = 68.0;
+            let pill_h = 34.0;
+            let center_d = 46.0;
+            let gap = 12.0;
+            let total_w = pill_w + gap + center_d + gap + pill_w;
+            let center_x = screen.center().x;
+            let top_y = screen.top() - center_d - 8.0 + (center_d + 26.0) * anim;
+            let hud_pos = Pos2::new(center_x - total_w * 0.5, top_y);
 
-                    // 1. Left: FIT pill
-                    let (fit_rect, fit_resp) =
-                        ui.allocate_exact_size(Vec2::new(pill_w, pill_h), Sense::click());
-                    paint_fs_pill(ui.painter(), fit_rect, "FIT", is_fit_active, fit_resp.hovered(), alpha, p);
-                    let fit_resp = fit_resp.on_hover_cursor(CursorIcon::PointingHand);
-                    track_tooltip(&fit_resp, "FIT CONTENT TO SCREEN");
-                    if fit_resp.clicked() {
-                        click_fit = true;
-                    }
+            egui::Area::new(egui::Id::new("ufo_fs_chrome_hud"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(hud_pos)
+                .show(ctx, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
 
-                    // 2. Center: Circular Exit Fullscreen button (CORNERS_IN)
-                    let (exit_rect, exit_resp) =
-                        ui.allocate_exact_size(Vec2::splat(center_d), Sense::click());
-                    let hovered = exit_resp.hovered();
-                    let bg = if hovered {
-                        p.accent
-                    } else {
-                        Color32::from_rgba_unmultiplied(p.bg_canvas.r(), p.bg_canvas.g(), p.bg_canvas.b(), alpha)
-                    };
-                    let icon_col = if hovered { p.on_accent } else { p.accent };
-                    let ring_col = Color32::from_rgba_unmultiplied(
-                        p.accent.r(),
-                        p.accent.g(),
-                        p.accent.b(),
-                        alpha,
-                    );
-                    let painter = ui.painter();
-                    painter.circle_filled(exit_rect.center(), center_d * 0.5, bg);
-                    painter.circle_stroke(exit_rect.center(), center_d * 0.5, Stroke::new(1.6, ring_col));
-                    painter.text(
-                        exit_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        egui_phosphor::regular::CORNERS_IN,
-                        FontId::proportional(21.0),
-                        icon_col,
-                    );
-                    let exit_resp = exit_resp.on_hover_cursor(CursorIcon::PointingHand);
-                    track_tooltip(&exit_resp, "EXIT FULLSCREEN (F11 / ESC)");
-                    if exit_resp.clicked() {
-                        click_exit = true;
-                    }
+                        // 1. Left: FIT pill
+                        let (fit_rect, fit_resp) =
+                            ui.allocate_exact_size(Vec2::new(pill_w, pill_h), Sense::click());
+                        paint_fs_pill(
+                            ui.painter(),
+                            fit_rect,
+                            "FIT",
+                            is_fit_active,
+                            fit_resp.hovered(),
+                            anim,
+                            p,
+                        );
+                        let fit_resp = fit_resp.on_hover_cursor(CursorIcon::PointingHand);
+                        track_tooltip(&fit_resp, "FIT CONTENT TO SCREEN");
+                        if fit_resp.clicked() {
+                            click_fit = true;
+                        }
 
-                    // 3. Right: FILL pill
-                    let (fill_rect, fill_resp) =
-                        ui.allocate_exact_size(Vec2::new(pill_w, pill_h), Sense::click());
-                    paint_fs_pill(ui.painter(), fill_rect, "FILL", is_fill_active, fill_resp.hovered(), alpha, p);
-                    let fill_resp = fill_resp.on_hover_cursor(CursorIcon::PointingHand);
-                    track_tooltip(&fill_resp, "FILL SCREEN EDGE-TO-EDGE");
-                    if fill_resp.clicked() {
-                        click_fill = true;
-                    }
+                        // 2. Center: Circular Exit Fullscreen button (CORNERS_IN)
+                        let (exit_rect, exit_resp) =
+                            ui.allocate_exact_size(Vec2::splat(center_d), Sense::click());
+                        let hovered = exit_resp.hovered();
+                        let bg = if hovered {
+                            p.accent.gamma_multiply(anim)
+                        } else {
+                            p.bg_canvas.gamma_multiply(0.94 * anim)
+                        };
+                        let icon_col = if hovered {
+                            p.on_accent.gamma_multiply(anim)
+                        } else {
+                            p.accent.gamma_multiply(anim)
+                        };
+                        let ring_col = p.accent.gamma_multiply(anim);
+                        let painter = ui.painter();
+                        painter.circle_filled(exit_rect.center(), center_d * 0.5, bg);
+                        painter.circle_stroke(
+                            exit_rect.center(),
+                            center_d * 0.5,
+                            Stroke::new(1.6, ring_col),
+                        );
+                        painter.text(
+                            exit_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            egui_phosphor::regular::CORNERS_IN,
+                            FontId::proportional(21.0),
+                            icon_col,
+                        );
+                        let exit_resp = exit_resp.on_hover_cursor(CursorIcon::PointingHand);
+                        track_tooltip(&exit_resp, "EXIT FULLSCREEN (F11 / ESC)");
+                        if exit_resp.clicked() {
+                            click_exit = true;
+                        }
+
+                        // 3. Right: FILL pill
+                        let (fill_rect, fill_resp) =
+                            ui.allocate_exact_size(Vec2::new(pill_w, pill_h), Sense::click());
+                        paint_fs_pill(
+                            ui.painter(),
+                            fill_rect,
+                            "FILL",
+                            is_fill_active,
+                            fill_resp.hovered(),
+                            anim,
+                            p,
+                        );
+                        let fill_resp = fill_resp.on_hover_cursor(CursorIcon::PointingHand);
+                        track_tooltip(&fill_resp, "FILL SCREEN EDGE-TO-EDGE");
+                        if fill_resp.clicked() {
+                            click_fill = true;
+                        }
+                    });
                 });
-            });
+        }
 
         if click_fit {
             if let Some(idx) = self.active_tab {
@@ -614,6 +804,8 @@ impl UfoApp {
                         tab.image_options.set_fit();
                     } else if tab.pdf_data.is_some() {
                         tab.pdf_options.set_fit();
+                    } else if tab.model3d_data.is_some() {
+                        tab.model3d_options.reset_view();
                     } else {
                         tab.options.wrap = true;
                     }
@@ -628,6 +820,9 @@ impl UfoApp {
                         tab.image_options.set_fill();
                     } else if tab.pdf_data.is_some() {
                         tab.pdf_options.set_fill();
+                    } else if tab.model3d_data.is_some() {
+                        tab.model3d_options.dist_spring.target = 1.65;
+                        tab.model3d_options.dirty = true;
                     } else {
                         tab.options.wrap = false;
                     }
@@ -637,6 +832,133 @@ impl UfoApp {
         }
         if click_exit {
             self.trigger_fullscreen_toggle(ctx);
+        }
+
+        // Fullscreen PDF Page Change Floating Pill (bottom-center) + Keyboard Prev/Next
+        let pdf_nav_info = self.active_tab.and_then(|idx| {
+            let tab = self.tabs.get(idx)?;
+            let doc = tab.pdf_data.as_ref()?;
+            if doc.page_count > 1 {
+                Some((idx, tab.pdf_options.current_page, doc.page_count))
+            } else {
+                None
+            }
+        });
+
+        if let Some((tab_idx, cur_page, total_pages)) = pdf_nav_info {
+            let mut page_delta: i32 = 0;
+            ctx.input(|i| {
+                if i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::PageUp) {
+                    page_delta = -1;
+                } else if i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::PageDown) {
+                    page_delta = 1;
+                }
+            });
+
+            let pill_w = 186.0;
+            let pill_h = 36.0;
+            let nav_pos = Pos2::new(
+                screen.center().x - pill_w * 0.5,
+                screen.bottom() - pill_h - 18.0,
+            );
+            let near_bottom = pointer_pos.map_or(false, |pos| {
+                (pos.x - screen.center().x).abs() < 150.0 && (screen.bottom() - pos.y) < 110.0
+            });
+            let nav_vis = ctx.animate_bool_with_time(
+                egui::Id::new("ufo_fs_pdf_nav_hover"),
+                near_bottom,
+                0.15,
+            );
+            let opacity = 0.52 + 0.44 * nav_vis;
+
+            egui::Area::new(egui::Id::new("ufo_fs_pdf_page_nav"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(nav_pos)
+                .show(ctx, |ui| {
+                    let (bar_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(pill_w, pill_h), Sense::hover());
+                    let painter = ui.painter();
+                    painter.rect(
+                        bar_rect,
+                        CornerRadius::same(18),
+                        p.bg_canvas.gamma_multiply(opacity),
+                        Stroke::new(1.2, p.accent.gamma_multiply(opacity)),
+                        StrokeKind::Inside,
+                    );
+
+                    let prev_rect = Rect::from_min_size(
+                        Pos2::new(bar_rect.left() + 4.0, bar_rect.top() + 3.0),
+                        Vec2::new(34.0, pill_h - 6.0),
+                    );
+                    let next_rect = Rect::from_min_size(
+                        Pos2::new(bar_rect.right() - 38.0, bar_rect.top() + 3.0),
+                        Vec2::new(34.0, pill_h - 6.0),
+                    );
+
+                    let prev_resp = ui
+                        .interact(prev_rect, egui::Id::new("ufo_fs_pdf_prev"), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    let next_resp = ui
+                        .interact(next_rect, egui::Id::new("ufo_fs_pdf_next"), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+
+                    if prev_resp.hovered() {
+                        painter.rect_filled(prev_rect, CornerRadius::same(14), p.accent.gamma_multiply(opacity));
+                    }
+                    if next_resp.hovered() {
+                        painter.rect_filled(next_rect, CornerRadius::same(14), p.accent.gamma_multiply(opacity));
+                    }
+
+                    painter.text(
+                        prev_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        egui_phosphor::regular::CARET_LEFT,
+                        FontId::proportional(16.0),
+                        if prev_resp.hovered() {
+                            p.on_accent.gamma_multiply(opacity)
+                        } else {
+                            p.accent.gamma_multiply(opacity)
+                        },
+                    );
+                    painter.text(
+                        bar_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        format!("{} / {}", cur_page + 1, total_pages),
+                        FontId::monospace(12.0),
+                        p.text_primary.gamma_multiply(opacity),
+                    );
+                    painter.text(
+                        next_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        egui_phosphor::regular::CARET_RIGHT,
+                        FontId::proportional(16.0),
+                        if next_resp.hovered() {
+                            p.on_accent.gamma_multiply(opacity)
+                        } else {
+                            p.accent.gamma_multiply(opacity)
+                        },
+                    );
+
+                    track_tooltip(&prev_resp, "PREVIOUS PDF PAGE (LEFT ARROW)");
+                    track_tooltip(&next_resp, "NEXT PDF PAGE (RIGHT ARROW)");
+                    if prev_resp.clicked() {
+                        page_delta = -1;
+                    }
+                    if next_resp.clicked() {
+                        page_delta = 1;
+                    }
+                });
+
+            if page_delta != 0 {
+                if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                    let next = (cur_page as i32 + page_delta).clamp(0, (total_pages - 1) as i32) as usize;
+                    if next != tab.pdf_options.current_page {
+                        tab.pdf_options.current_page = next;
+                        tab.pdf_options.page_dirty = true;
+                        ctx.request_repaint();
+                    }
+                }
+            }
         }
     }
 
@@ -660,16 +982,21 @@ fn paint_fs_pill(
     label: &str,
     active: bool,
     hovered: bool,
-    alpha: u8,
+    opacity: f32,
     p: &Palette,
 ) {
+    let t = opacity.clamp(0.0, 1.0);
     let (bg, fg, stroke_col) = if active || hovered {
-        (p.accent, p.on_accent, p.accent)
+        (
+            p.accent.gamma_multiply(t),
+            p.on_accent.gamma_multiply(t),
+            p.accent.gamma_multiply(t),
+        )
     } else {
         (
-            Color32::from_rgba_unmultiplied(p.bg_canvas.r(), p.bg_canvas.g(), p.bg_canvas.b(), alpha),
-            p.accent,
-            Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), alpha),
+            p.bg_canvas.gamma_multiply(0.94 * t),
+            p.accent.gamma_multiply(t),
+            p.accent.gamma_multiply(t),
         )
     };
     painter.rect_filled(rect, CornerRadius::same(17), bg);
@@ -692,7 +1019,7 @@ impl eframe::App for UfoApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         begin_tooltip_frame(ctx);
 
-        let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.05);
+        let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.033);
 
         if self.theme_dirty {
             apply_theme(ctx, &self.theme_cfg);
@@ -709,6 +1036,7 @@ impl eframe::App for UfoApp {
             ctx.request_repaint();
         }
 
+        self.poll_ipc_files(ctx);
         self.process_pending_viewport_transitions(ctx);
         self.handle_shortcuts(ctx);
         self.handle_dropped_files(ctx);
@@ -750,7 +1078,10 @@ impl eframe::App for UfoApp {
                                 tab.pdf_data.as_ref(),
                                 Some(&mut tab.pdf_options),
                                 tab.pdf_tex.as_ref(),
+                                tab.model3d_data.as_mut(),
+                                Some(&mut tab.model3d_options),
                                 &self.recent_files,
+                                self.os_reg_status.as_deref(),
                                 &p,
                             )
                         } else {
@@ -765,7 +1096,10 @@ impl eframe::App for UfoApp {
                                 None,
                                 None,
                                 None,
+                                None,
+                                None,
                                 &self.recent_files,
+                                self.os_reg_status.as_deref(),
                                 &p,
                             )
                         }
@@ -781,12 +1115,27 @@ impl eframe::App for UfoApp {
                             None,
                             None,
                             None,
+                            None,
+                            None,
                             &self.recent_files,
+                            self.os_reg_status.as_deref(),
                             &p,
                         )
                     };
                     if let Some(path) = sidebar_actions.open_recent {
                         self.open_file(&path);
+                    }
+                    if sidebar_actions.register_open_with {
+                        self.os_reg_status = Some(match crate::os_integration::register_open_with() {
+                            Ok(msg) => format!("OK // {}", msg),
+                            Err(e) => format!("ERR // {}", e),
+                        });
+                    }
+                    if sidebar_actions.unregister_open_with {
+                        self.os_reg_status = Some(match crate::os_integration::unregister_open_with() {
+                            Ok(msg) => format!("OK // {}", msg),
+                            Err(e) => format!("ERR // {}", e),
+                        });
                     }
                 });
             sidebar_left_x = panel_resp.response.rect.left();
@@ -809,6 +1158,7 @@ impl eframe::App for UfoApp {
                         .map(|(i, t)| TabDescriptor {
                             title: &t.metadata.file_name,
                             active: self.active_tab == Some(i),
+                            in_split_group: self.split_group.contains(&i),
                         })
                         .collect();
 
@@ -828,6 +1178,18 @@ impl eframe::App for UfoApp {
                     }
                     if let Some(idx) = top_actions.close_tab {
                         self.close_tab(idx);
+                    }
+                    if let Some(idx) = top_actions.toggle_split_tab {
+                        self.toggle_tab_in_split(idx);
+                    }
+                    if top_actions.ungroup_all {
+                        self.ungroup_split();
+                    }
+                    if let Some((from, to)) = top_actions.reorder_tab {
+                        self.reorder_tab(from, to);
+                    }
+                    if let Some(idx) = top_actions.tear_off_tab {
+                        self.tear_off_tab(idx);
                     }
                     if top_actions.open_new_file {
                         self.pick_files_dialog();
@@ -891,6 +1253,16 @@ impl eframe::App for UfoApp {
                                 ) {
                                     request_resave = true;
                                 }
+                            } else if let Some(ref model) = tab.model3d_data {
+                                let act = render_model3d_bottom_bar(
+                                    ui,
+                                    model,
+                                    &mut tab.model3d_options,
+                                    &p,
+                                );
+                                if act.resave_file {
+                                    request_resave = true;
+                                }
                             } else if render_bottom_bar(
                                 ui,
                                 &tab.metadata,
@@ -937,10 +1309,415 @@ impl eframe::App for UfoApp {
         } else {
             Margin::symmetric(16, 12)
         };
+        let mut pending_focus_tab: Option<usize> = None;
+        let mut pending_detach_tab: Option<usize> = None;
+        let in_split_mode = self.split_group.len() >= 2
+            && self
+                .active_tab
+                .map_or(false, |a| self.split_group.contains(&a));
+
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(p.bg_canvas).inner_margin(Margin::same(0)))
             .show(ctx, |ui| {
-                if let Some(idx) = self.active_tab {
+                if in_split_mode {
+                    let group_indices: Vec<usize> = self
+                        .split_group
+                        .iter()
+                        .copied()
+                        .filter(|&i| i < self.tabs.len())
+                        .collect();
+                    let pane_count = group_indices.len().max(1);
+                    self.sync_split_weights(pane_count);
+
+                    let split_margin = if is_fullscreen {
+                        Margin::same(0)
+                    } else {
+                        Margin::symmetric(12, 10)
+                    };
+                    egui::Frame::new()
+                        .inner_margin(split_margin)
+                        .show(ui, |ui| {
+                            let avail = ui.available_rect_before_wrap();
+                            let divider_w = if is_fullscreen { 6.0f32 } else { 8.0f32 };
+                            let usable_w = (avail.width()
+                                - divider_w * (pane_count.saturating_sub(1)) as f32)
+                                .max(160.0 * pane_count as f32);
+                            let pane_h = avail.height().max(120.0);
+                            let ptr_pos = ui.ctx().input(|i| i.pointer.interact_pos());
+                            let any_pressed = ui.ctx().input(|i| i.pointer.any_pressed());
+                            let screen = ui.ctx().screen_rect();
+
+                            // Guard fullscreen floating HUD & PDF nav pill so clicking FIT/FILL/EXIT never steals split-pane focus
+                            let over_fs_overlay = is_fullscreen
+                                && ptr_pos.map_or(false, |pos| {
+                                    let over_top_hud = self.fs_hud_spring.value > 0.05
+                                        && pos.y < screen.top() + 96.0
+                                        && (pos.x - screen.center().x).abs() < 165.0;
+                                    let over_pdf_nav = (screen.bottom() - pos.y) < 76.0
+                                        && (pos.x - screen.center().x).abs() < 120.0;
+                                    over_top_hud || over_pdf_nav
+                                });
+
+                            let mut x_cursor = avail.left();
+                            let mut pane_rects: Vec<Rect> = Vec::with_capacity(pane_count);
+                            let mut divider_rects: Vec<Rect> =
+                                Vec::with_capacity(pane_count.saturating_sub(1));
+
+                            for p_i in 0..pane_count {
+                                let w = (self.split_weights[p_i] * usable_w).max(120.0);
+                                let rect = Rect::from_min_size(
+                                    Pos2::new(x_cursor, avail.top()),
+                                    Vec2::new(w, pane_h),
+                                );
+                                pane_rects.push(rect);
+                                x_cursor += w;
+                                if p_i + 1 < pane_count {
+                                    let div_rect = Rect::from_min_size(
+                                        Pos2::new(x_cursor, avail.top()),
+                                        Vec2::new(divider_w, pane_h),
+                                    );
+                                    divider_rects.push(div_rect);
+                                    x_cursor += divider_w;
+                                }
+                            }
+
+                            let over_any_divider = ptr_pos.map_or(false, |pos| {
+                                divider_rects.iter().any(|r| r.expand(2.0).contains(pos))
+                            });
+
+                            // Handle draggable vertical split dividers (double-click resets equal widths)
+                            let mut reset_equal = false;
+                            for (d_i, div_rect) in divider_rects.iter().copied().enumerate() {
+                                let div_resp = ui
+                                    .interact(
+                                        div_rect,
+                                        egui::Id::new(("ufo_split_divider", d_i)),
+                                        Sense::click_and_drag(),
+                                    )
+                                    .on_hover_cursor(CursorIcon::ResizeHorizontal);
+                                track_tooltip(
+                                    &div_resp,
+                                    "DRAG TO RESIZE SPLIT PANES // DOUBLE-CLICK TO RESET",
+                                );
+
+                                if div_resp.double_clicked() {
+                                    reset_equal = true;
+                                } else if div_resp.dragged() {
+                                    let dx = div_resp.drag_delta().x;
+                                    if dx.abs() > 0.0 && usable_w > 1.0 {
+                                        let delta_w = dx / usable_w;
+                                        let min_w = 0.12f32;
+                                        let combined =
+                                            self.split_weights[d_i] + self.split_weights[d_i + 1];
+                                        let new_left = (self.split_weights[d_i] + delta_w)
+                                            .clamp(min_w, (combined - min_w).max(min_w));
+                                        self.split_weights[d_i] = new_left;
+                                        self.split_weights[d_i + 1] =
+                                            (combined - new_left).max(min_w);
+                                        ui.ctx().request_repaint();
+                                    }
+                                }
+
+                                let active_div = div_resp.hovered() || div_resp.dragged();
+                                let grip_h = if active_div { 54.0 } else { 32.0 };
+                                let grip_w = if active_div { 3.5 } else { 2.0 };
+                                let grip_rect = Rect::from_center_size(
+                                    div_rect.center(),
+                                    Vec2::new(grip_w, grip_h),
+                                );
+                                ui.painter().rect_filled(
+                                    grip_rect,
+                                    CornerRadius::same(2),
+                                    if active_div {
+                                        p.accent
+                                    } else {
+                                        p.border_subtle
+                                    },
+                                );
+                            }
+                            if reset_equal {
+                                self.split_weights = vec![1.0 / pane_count as f32; pane_count];
+                                ui.ctx().request_repaint();
+                            }
+
+                            for (p_i, tab_idx) in group_indices.iter().copied().enumerate() {
+                                let pane_rect = pane_rects[p_i];
+                                let is_focused = self.active_tab == Some(tab_idx);
+
+                                if any_pressed && !over_fs_overlay && !over_any_divider {
+                                    if let Some(pos) = ptr_pos {
+                                        if pane_rect.contains(pos) {
+                                            pending_focus_tab = Some(tab_idx);
+                                        }
+                                    }
+                                }
+
+                                // Outer pane frame with accent border on focused pane
+                                let corner = if is_fullscreen {
+                                    CornerRadius::ZERO
+                                } else {
+                                    CornerRadius::same(8)
+                                };
+                                let stroke = if is_focused {
+                                    Stroke::new(1.5, p.accent)
+                                } else {
+                                    Stroke::new(1.0, p.border_subtle)
+                                };
+                                ui.painter().rect(
+                                    pane_rect,
+                                    corner,
+                                    p.bg_canvas,
+                                    stroke,
+                                    StrokeKind::Inside,
+                                );
+
+                                // Subtle 2px top accent indicator in fullscreen so selected pane is unmistakable
+                                if is_fullscreen && is_focused {
+                                    let bar = Rect::from_min_size(
+                                        pane_rect.min,
+                                        Vec2::new(pane_rect.width(), 2.5),
+                                    );
+                                    ui.painter().rect_filled(bar, CornerRadius::ZERO, p.accent);
+                                }
+
+                                // Mini pane header (28px in windowed, 0px distraction-free in fullscreen)
+                                let header_h = if is_fullscreen { 0.0 } else { 28.0 };
+                                let header_rect = Rect::from_min_size(
+                                    pane_rect.min,
+                                    Vec2::new(pane_rect.width(), header_h),
+                                );
+                                if !is_fullscreen {
+                                    ui.painter().rect_filled(
+                                        header_rect,
+                                        CornerRadius {
+                                            nw: 8,
+                                            ne: 8,
+                                            sw: 0,
+                                            se: 0,
+                                        },
+                                        if is_focused {
+                                            p.bg_surface_alt
+                                        } else {
+                                            p.bg_surface
+                                        },
+                                    );
+                                }
+
+                                if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                                    if !is_fullscreen {
+                                        let mut hdr_ui = ui.new_child(
+                                            egui::UiBuilder::new()
+                                                .max_rect(
+                                                    header_rect.shrink2(Vec2::new(10.0, 2.0)),
+                                                )
+                                                .layout(egui::Layout::left_to_right(
+                                                    egui::Align::Center,
+                                                )),
+                                        );
+                                        hdr_ui.push_id(("split_hdr", tab_idx), |ui| {
+                                            let dot_col =
+                                                if is_focused { p.accent } else { p.text_muted };
+                                            let (d_rect, _) = ui.allocate_exact_size(
+                                                Vec2::new(8.0, 8.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().circle_filled(
+                                                d_rect.center(),
+                                                3.5,
+                                                dot_col,
+                                            );
+                                            ui.add_space(4.0);
+                                            let title_resp = ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(
+                                                        tab.metadata.file_name.to_uppercase(),
+                                                    )
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(if is_focused {
+                                                        p.accent_text
+                                                    } else {
+                                                        p.text_secondary
+                                                    })
+                                                    .strong(),
+                                                )
+                                                .truncate()
+                                                .sense(Sense::click()),
+                                            );
+                                            if title_resp.clicked() {
+                                                pending_focus_tab = Some(tab_idx);
+                                            }
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    let detach = ui
+                                                        .add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(
+                                                                    egui_phosphor::regular::LINK_BREAK,
+                                                                )
+                                                                .size(12.5)
+                                                                .color(p.text_secondary),
+                                                            )
+                                                            .sense(Sense::click()),
+                                                        )
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
+                                                    track_tooltip(&detach, "UNGROUP THIS PANE");
+                                                    if detach.clicked() {
+                                                        pending_detach_tab = Some(tab_idx);
+                                                    }
+
+                                                    // Per-pane quick FILL & FIT mini buttons for Image & PDF panes
+                                                    let supports_fit_fill =
+                                                        tab.image_data.is_some()
+                                                            || tab.pdf_data.is_some();
+                                                    if supports_fit_fill {
+                                                        let is_fill = tab.image_data.is_some()
+                                                            && tab.image_options.scale_mode
+                                                                == ImageScaleMode::Fill
+                                                            || tab.pdf_data.is_some()
+                                                                && tab.pdf_options.scale_mode
+                                                                    == PdfScaleMode::Fill;
+                                                        let is_fit = tab.image_data.is_some()
+                                                            && tab.image_options.scale_mode
+                                                                == ImageScaleMode::Fit
+                                                            || tab.pdf_data.is_some()
+                                                                && tab.pdf_options.scale_mode
+                                                                    == PdfScaleMode::Fit;
+
+                                                        let fill_lbl = ui
+                                                            .add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new("FILL")
+                                                                        .monospace()
+                                                                        .size(9.5)
+                                                                        .strong()
+                                                                        .color(if is_fill {
+                                                                            p.accent_text
+                                                                        } else {
+                                                                            p.text_muted
+                                                                        }),
+                                                                )
+                                                                .sense(Sense::click()),
+                                                            )
+                                                            .on_hover_cursor(
+                                                                CursorIcon::PointingHand,
+                                                            );
+                                                        track_tooltip(
+                                                            &fill_lbl,
+                                                            "FILL THIS SPLIT PANE",
+                                                        );
+                                                        if fill_lbl.clicked() {
+                                                            pending_focus_tab = Some(tab_idx);
+                                                            if tab.image_data.is_some() {
+                                                                tab.image_options.set_fill();
+                                                            } else if tab.pdf_data.is_some() {
+                                                                tab.pdf_options.set_fill();
+                                                            }
+                                                            ui.ctx().request_repaint();
+                                                        }
+
+                                                        let fit_lbl = ui
+                                                            .add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new("FIT")
+                                                                        .monospace()
+                                                                        .size(9.5)
+                                                                        .strong()
+                                                                        .color(if is_fit {
+                                                                            p.accent_text
+                                                                        } else {
+                                                                            p.text_muted
+                                                                        }),
+                                                                )
+                                                                .sense(Sense::click()),
+                                                            )
+                                                            .on_hover_cursor(
+                                                                CursorIcon::PointingHand,
+                                                            );
+                                                        track_tooltip(
+                                                            &fit_lbl,
+                                                            "FIT CONTENT TO THIS SPLIT PANE",
+                                                        );
+                                                        if fit_lbl.clicked() {
+                                                            pending_focus_tab = Some(tab_idx);
+                                                            if tab.image_data.is_some() {
+                                                                tab.image_options.set_fit();
+                                                            } else if tab.pdf_data.is_some() {
+                                                                tab.pdf_options.set_fit();
+                                                            }
+                                                            ui.ctx().request_repaint();
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    }
+                                    // Pane body below mini header
+                                    let pad = if is_fullscreen { 2.0 } else { 4.0 };
+                                    let body_rect = Rect::from_min_max(
+                                        Pos2::new(pane_rect.left() + pad, header_rect.bottom() + pad),
+                                        Pos2::new(pane_rect.right() - pad, pane_rect.bottom() - pad),
+                                    );
+                                    let mut body_ui = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .max_rect(body_rect)
+                                            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                                    );
+                                    body_ui.set_clip_rect(body_rect);
+                                    body_ui.push_id(("split_body", tab_idx), |ui| {
+                                        if let Some(ref mut img) = tab.image_data {
+                                            render_image_viewer(
+                                                ui,
+                                                img,
+                                                &mut tab.image_options,
+                                                &mut tab.image_tex_2d,
+                                                &mut tab.image_tex_3d,
+                                                is_fullscreen,
+                                                &p,
+                                            );
+                                        } else if let Some(ref mut doc) = tab.pdf_data {
+                                            render_pdf_viewer(
+                                                ui,
+                                                doc,
+                                                &mut tab.pdf_options,
+                                                &mut tab.pdf_tex,
+                                                &self.theme_cfg,
+                                                is_fullscreen,
+                                                &p,
+                                            );
+                                        } else if let Some(ref mut model) = tab.model3d_data {
+                                            render_model3d_viewer(
+                                                ui,
+                                                model,
+                                                &mut tab.model3d_options,
+                                                &mut tab.model3d_tex,
+                                                is_fullscreen,
+                                                &p,
+                                            );
+                                        } else {
+                                            let act = render_document_body(
+                                                ui,
+                                                &tab.metadata.full_path,
+                                                &tab.format,
+                                                tab.text_content.as_deref(),
+                                                &tab.lines,
+                                                &mut self.image_cache,
+                                                &mut tab.options,
+                                                &p,
+                                            );
+                                            if act.open_file.is_some() {
+                                                pending_open_link = act.open_file;
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        });
+                } else if let Some(idx) = self.active_tab {
                     if let Some(tab) = self.tabs.get_mut(idx) {
                         egui::Frame::new()
                             .inner_margin(canvas_margin)
@@ -962,6 +1739,15 @@ impl eframe::App for UfoApp {
                                         &mut tab.pdf_options,
                                         &mut tab.pdf_tex,
                                         &self.theme_cfg,
+                                        is_fullscreen,
+                                        &p,
+                                    );
+                                } else if let Some(ref mut model) = tab.model3d_data {
+                                    render_model3d_viewer(
+                                        ui,
+                                        model,
+                                        &mut tab.model3d_options,
+                                        &mut tab.model3d_tex,
                                         is_fullscreen,
                                         &p,
                                     );
@@ -999,6 +1785,12 @@ impl eframe::App for UfoApp {
                 }
             });
 
+        if let Some(f_idx) = pending_focus_tab {
+            self.active_tab = Some(f_idx);
+        }
+        if let Some(d_idx) = pending_detach_tab {
+            self.toggle_tab_in_split(d_idx);
+        }
         if let Some(linked_path) = pending_open_link {
             self.open_file(&linked_path);
         }

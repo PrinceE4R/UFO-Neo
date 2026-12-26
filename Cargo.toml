@@ -1,6 +1,6 @@
 [package]
 name = "ufo-neo"
-version = "0.3.0"
+version = "0.6.0"
 edition = "2021"
 description = "Universal File Opener (UFO) - Neo: Fast native WGPU universal file viewer built with egui"
 
@@ -12,6 +12,7 @@ sha2 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "pnm", "exr", "hdr", "dds", "qoi"] }
 psd = "0.2"
+flate2 = "1"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 zenavif = "0.2"
 zenpixels-convert = { version = "0.6", features = ["rgb"] }
@@ -19,12 +20,14 @@ jxl-oxide = { version = "0.12", features = ["image"] }
 jpeg2k = "0.11"
 texture2ddecoder = "0.1"
 hayro = { version = "0.9", features = ["embed-fonts"] }
+resvg = "0.47"
+gltf = { version = "1.4", features = ["allow_empty_texture", "extensions", "extras", "names", "utils", "import", "guess_mime_type", "KHR_lights_punctual", "KHR_materials_pbrSpecularGlossiness", "KHR_materials_unlit", "KHR_texture_transform", "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_variants", "KHR_materials_volume", "KHR_materials_specular", "KHR_materials_emissive_strength"] }
 encoding_rs = "0.8"
 pulldown-cmark = "0.12"
 quick-xml = "0.37"
 base64 = "0.22"
 
-# Keep PDF rasterization snappy even in debug builds
+# Keep PDF, Vector & 3D loading snappy even in debug builds
 [profile.dev.package.hayro]
 opt-level = 2
 [profile.dev.package.hayro-interpret]
@@ -32,6 +35,12 @@ opt-level = 2
 [profile.dev.package.hayro-syntax]
 opt-level = 2
 [profile.dev.package.vello_cpu]
+opt-level = 2
+[profile.dev.package.resvg]
+opt-level = 2
+[profile.dev.package.tiny-skia]
+opt-level = 2
+[profile.dev.package.gltf]
 opt-level = 2
 
 [profile.release]

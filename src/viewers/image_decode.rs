@@ -80,8 +80,16 @@ pub struct LoadedImage {
     pub frames: Vec<ImageFrame>,
     /// Layer stack for PSD / ORA / KRA (ordered top-to-bottom for UI display).
     pub layers: Vec<ImageLayer>,
+    /// Fast downsampled linear float RGB preview (max 1024px) for 120fps live EV/Gamma/ToneMap dragging.
+    pub hdr_preview_rgb: Option<(u32, u32, Vec<[f32; 3]>)>,
     /// Original PSD bytes kept for instant `flatten_layers_rgba` re-compositing.
     pub raw_psd_bytes: Option<Vec<u8>>,
+    /// Parsed SVG tree kept alive for infinite-resolution viewport vector re-rasterization on zoom.
+    pub svg_tree: Option<std::sync::Arc<resvg::usvg::Tree>>,
+    /// Logical SVG viewBox dimensions (width, height).
+    pub svg_viewbox: Option<(f32, f32)>,
+    /// Parsed Figma project document (Projects > Pages > Layers) for live page/layer switching.
+    pub figma_doc: Option<crate::viewers::figma_decode::FigmaDocument>,
     /// Optional container/codec notes (for Camera RAW, GPU textures, etc.).
     pub extra_notes: Vec<(String, String)>,
     /// Warning/info banner if decoded via embedded preview or header-only fallback.
@@ -109,9 +117,36 @@ impl LoadedImage {
         Some(&self.frames[idx].rgba)
     }
 
-    /// Re-composite visible layers for PSD or ORA into `frames[0].rgba`.
+    /// Switch active page in a Figma `.fig` document and rebuild layer list + rendered canvas.
+    pub fn switch_figma_page(&mut self, page_idx: usize) {
+        if let Some(ref mut fdoc) = self.figma_doc {
+            if page_idx < fdoc.pages.len() {
+                fdoc.active_page = page_idx;
+                let (w, h, rgba) = fdoc.render_active_page();
+                self.width = w;
+                self.height = h;
+                self.layers = fdoc.build_ui_layers();
+                if let Some(f0) = self.frames.first_mut() {
+                    f0.rgba = rgba;
+                } else {
+                    self.frames.push(ImageFrame { rgba, delay_ms: 0 });
+                }
+            }
+        }
+    }
+
+    /// Re-composite visible layers for PSD, ORA, or Figma `.fig` into `frames[0].rgba`.
     pub fn recomposite_layers(&mut self) {
         if !self.has_layers() {
+            return;
+        }
+        if let Some(ref mut fdoc) = self.figma_doc {
+            let (w, h, rgba) = fdoc.render_active_page_with_visibility(&self.layers);
+            self.width = w;
+            self.height = h;
+            if let Some(f0) = self.frames.first_mut() {
+                f0.rgba = rgba;
+            }
             return;
         }
         if let Some(ref psd_bytes) = self.raw_psd_bytes {
@@ -221,10 +256,13 @@ fn blend_layer_over(
 
 /// Decode any Section 2 raster image format into a `LoadedImage`.
 pub fn decode_image_file(
-    _path: &Path,
+    path: &Path,
     bytes: &[u8],
     kind: ImageKind,
 ) -> Result<LoadedImage, String> {
+    if kind.is_vector() {
+        return crate::viewers::vector_decode::decode_vector_file(path, bytes, kind);
+    }
     match kind {
         ImageKind::Gif => decode_gif(bytes),
         ImageKind::Webp => decode_webp(bytes),
@@ -284,6 +322,10 @@ fn decode_avif(bytes: &[u8]) -> Result<LoadedImage, String> {
                 frames,
                 layers: Vec::new(),
                 raw_psd_bytes: None,
+        hdr_preview_rgb: None,
+        svg_tree: None,
+        svg_viewbox: None,
+        figma_doc: None,
                 extra_notes: Vec::new(),
                 decode_notice: None,
             });
@@ -315,6 +357,10 @@ fn decode_avif(bytes: &[u8]) -> Result<LoadedImage, String> {
         }],
         layers: Vec::new(),
         raw_psd_bytes: None,
+        hdr_preview_rgb: None,
+        svg_tree: None,
+        svg_viewbox: None,
+        figma_doc: None,
         extra_notes: Vec::new(),
         decode_notice: None,
     })
@@ -381,6 +427,10 @@ fn decode_astc_file(bytes: &[u8]) -> Result<LoadedImage, String> {
         }],
         layers: Vec::new(),
         raw_psd_bytes: None,
+        hdr_preview_rgb: None,
+        svg_tree: None,
+        svg_viewbox: None,
+        figma_doc: None,
         extra_notes: Vec::new(),
         decode_notice: None,
     })
@@ -453,6 +503,10 @@ fn decode_pvr_file(bytes: &[u8]) -> Result<LoadedImage, String> {
         }],
         layers: Vec::new(),
         raw_psd_bytes: None,
+        hdr_preview_rgb: None,
+        svg_tree: None,
+        svg_viewbox: None,
+        figma_doc: None,
         extra_notes: Vec::new(),
         decode_notice: None,
     })
@@ -511,6 +565,10 @@ fn decode_dds_with_dx10(bytes: &[u8]) -> Result<LoadedImage, String> {
             }],
             layers: Vec::new(),
             raw_psd_bytes: None,
+        hdr_preview_rgb: None,
+        svg_tree: None,
+        svg_viewbox: None,
+        figma_doc: None,
             extra_notes: Vec::new(),
             decode_notice: None,
         });
@@ -547,6 +605,10 @@ fn loaded_from_dynamic(
         frames: vec![ImageFrame { rgba, delay_ms: 0 }],
         layers: Vec::new(),
         raw_psd_bytes: None,
+        hdr_preview_rgb: None,
+        svg_tree: None,
+        svg_viewbox: None,
+        figma_doc: None,
         extra_notes,
         decode_notice: notice,
     }
@@ -587,6 +649,10 @@ fn decode_gif(bytes: &[u8]) -> Result<LoadedImage, String> {
         frames,
         layers: Vec::new(),
         raw_psd_bytes: None,
+        hdr_preview_rgb: None,
+        svg_tree: None,
+        svg_viewbox: None,
+        figma_doc: None,
         extra_notes: Vec::new(),
         decode_notice: None,
     })
@@ -623,6 +689,10 @@ fn decode_webp(bytes: &[u8]) -> Result<LoadedImage, String> {
                     frames,
                     layers: Vec::new(),
                     raw_psd_bytes: None,
+        hdr_preview_rgb: None,
+        svg_tree: None,
+        svg_viewbox: None,
+        figma_doc: None,
                     extra_notes: Vec::new(),
                     decode_notice: None,
                 });
@@ -670,10 +740,14 @@ fn decode_hdr_image(bytes: &[u8], kind: ImageKind) -> Result<LoadedImage, String
         color_info: "LINEAR RGB32F HDR".into(),
         bit_depth: "96-BIT FLOAT".into(),
         has_alpha: false,
+        hdr_preview_rgb: build_hdr_preview(&hdr_rgb, w, h, 1024),
         hdr_rgb: Some(hdr_rgb),
         frames: vec![ImageFrame { rgba, delay_ms: 0 }],
         layers: Vec::new(),
         raw_psd_bytes: None,
+        svg_tree: None,
+        svg_viewbox: None,
+        figma_doc: None,
         extra_notes,
         decode_notice: None,
     })
@@ -728,6 +802,10 @@ fn decode_psd(bytes: &[u8]) -> Result<LoadedImage, String> {
                 frames: vec![ImageFrame { rgba, delay_ms: 0 }],
                 layers,
                 raw_psd_bytes: Some(bytes.to_vec()),
+        hdr_preview_rgb: None,
+        svg_tree: None,
+        svg_viewbox: None,
+        figma_doc: None,
                 extra_notes: Vec::new(),
                 decode_notice: None,
             })
@@ -872,6 +950,10 @@ fn decode_ora(bytes: &[u8]) -> Result<LoadedImage, String> {
         }],
         layers,
         raw_psd_bytes: None,
+        hdr_preview_rgb: None,
+        svg_tree: None,
+        svg_viewbox: None,
+        figma_doc: None,
         extra_notes: Vec::new(),
         decode_notice: None,
     };
@@ -1053,6 +1135,10 @@ fn decode_pcx(bytes: &[u8]) -> Result<LoadedImage, String> {
         frames: vec![ImageFrame { rgba, delay_ms: 0 }],
         layers: Vec::new(),
         raw_psd_bytes: None,
+        hdr_preview_rgb: None,
+        svg_tree: None,
+        svg_viewbox: None,
+        figma_doc: None,
         extra_notes: Vec::new(),
         decode_notice: None,
     })
@@ -1088,6 +1174,10 @@ fn decode_ktx(bytes: &[u8]) -> Result<LoadedImage, String> {
                     frames: vec![ImageFrame { rgba, delay_ms: 0 }],
                     layers: Vec::new(),
                     raw_psd_bytes: None,
+        hdr_preview_rgb: None,
+        svg_tree: None,
+        svg_viewbox: None,
+        figma_doc: None,
                     extra_notes: Vec::new(),
                     decode_notice: None,
                 });
@@ -1107,6 +1197,10 @@ fn decode_ktx(bytes: &[u8]) -> Result<LoadedImage, String> {
                     frames: vec![ImageFrame { rgba, delay_ms: 0 }],
                     layers: Vec::new(),
                     raw_psd_bytes: None,
+        hdr_preview_rgb: None,
+        svg_tree: None,
+        svg_viewbox: None,
+        figma_doc: None,
                     extra_notes: Vec::new(),
                     decode_notice: None,
                 });
@@ -1139,6 +1233,10 @@ fn decode_ktx(bytes: &[u8]) -> Result<LoadedImage, String> {
                     frames: vec![ImageFrame { rgba: bgra32_to_rgba8(&bgra), delay_ms: 0 }],
                     layers: Vec::new(),
                     raw_psd_bytes: None,
+        hdr_preview_rgb: None,
+        svg_tree: None,
+        svg_viewbox: None,
+        figma_doc: None,
                     extra_notes: Vec::new(),
                     decode_notice: None,
                 });
@@ -1250,6 +1348,27 @@ fn extract_largest_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Tone-map linear HDR float RGB data into RGBA8 using Exposure EV, Gamma, ToneMapMode, and ChannelView.
+fn build_hdr_preview(hdr: &[[f32; 3]], w: u32, h: u32, max_dim: u32) -> Option<(u32, u32, Vec<[f32; 3]>)> {
+    if w <= max_dim && h <= max_dim {
+        return None;
+    }
+    let scale = (max_dim as f32) / (w.max(h) as f32);
+    let pw = ((w as f32 * scale).round() as u32).max(1);
+    let ph = ((h as f32 * scale).round() as u32).max(1);
+    let mut prev = Vec::with_capacity((pw * ph) as usize);
+    let sw = w as usize;
+    let sh = h as usize;
+    for y in 0..ph as usize {
+        let sy = (y * sh / ph as usize).min(sh - 1);
+        for x in 0..pw as usize {
+            let sx = (x * sw / pw as usize).min(sw - 1);
+            prev.push(hdr[sy * sw + sx]);
+        }
+    }
+    Some((pw, ph, prev))
+}
+
+/// Blazing-fast LUT-accelerated HDR tonemapper (zero per-pixel powf calls -> 120–240fps live sliders).
 pub fn tonemap_hdr_rgba(
     hdr: &[[f32; 3]],
     exposure_ev: f32,
@@ -1259,32 +1378,52 @@ pub fn tonemap_hdr_rgba(
 ) -> Vec<u8> {
     let gain = 2.0f32.powf(exposure_ev);
     let inv_gamma = 1.0 / gamma.max(0.1);
-    let mut out = Vec::with_capacity(hdr.len() * 4);
 
-    for &[r0, g0, b0] in hdr {
-        let mut r = apply_tonemap(r0 * gain, mode);
-        let mut g = apply_tonemap(g0 * gain, mode);
-        let mut b = apply_tonemap(b0 * gain, mode);
+    // Precompute 4096-entry gamma LUT once per frame (<0.02ms)
+    let mut lut = [0u8; 4096];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let x = i as f32 / 4095.0;
+        *slot = (x.powf(inv_gamma) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    }
 
-        r = r.clamp(0.0, 1.0).powf(inv_gamma);
-        g = g.clamp(0.0, 1.0).powf(inv_gamma);
-        b = b.clamp(0.0, 1.0).powf(inv_gamma);
+    let mut out = vec![255u8; hdr.len() * 4];
+    for (&[r0, g0, b0], dst) in hdr.iter().zip(out.chunks_exact_mut(4)) {
+        let r = apply_tonemap(r0 * gain, mode);
+        let g = apply_tonemap(g0 * gain, mode);
+        let b = apply_tonemap(b0 * gain, mode);
 
-        let (fr, fg, fb) = match channel {
-            ChannelView::Rgb => (r, g, b),
-            ChannelView::Red => (r, r, r),
-            ChannelView::Green => (g, g, g),
-            ChannelView::Blue => (b, b, b),
-            ChannelView::Luma => {
-                let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                (l, l, l)
+        let ri = lut[((r * 4095.0) as usize).min(4095)];
+        let gi = lut[((g * 4095.0) as usize).min(4095)];
+        let bi = lut[((b * 4095.0) as usize).min(4095)];
+
+        match channel {
+            ChannelView::Rgb => {
+                dst[0] = ri;
+                dst[1] = gi;
+                dst[2] = bi;
             }
-        };
-
-        out.push((fr * 255.0).clamp(0.0, 255.0) as u8);
-        out.push((fg * 255.0).clamp(0.0, 255.0) as u8);
-        out.push((fb * 255.0).clamp(0.0, 255.0) as u8);
-        out.push(255);
+            ChannelView::Red => {
+                dst[0] = ri;
+                dst[1] = ri;
+                dst[2] = ri;
+            }
+            ChannelView::Green => {
+                dst[0] = gi;
+                dst[1] = gi;
+                dst[2] = gi;
+            }
+            ChannelView::Blue => {
+                dst[0] = bi;
+                dst[1] = bi;
+                dst[2] = bi;
+            }
+            ChannelView::Luma => {
+                let l = ((0.2126 * ri as f32 + 0.7152 * gi as f32 + 0.0722 * bi as f32) as u8);
+                dst[0] = l;
+                dst[1] = l;
+                dst[2] = l;
+            }
+        }
     }
     out
 }

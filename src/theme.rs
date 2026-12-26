@@ -522,14 +522,16 @@ pub fn pill_toggle(ui: &mut Ui, label: &str, on: &mut bool, p: &Palette) -> Resp
         response.mark_changed();
     }
 
+    let raw_t = ui.ctx().animate_bool_with_time(response.id, *on, 0.16);
+    let t = raw_t * raw_t * (3.0 - 2.0 * raw_t);
+
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let radius = (rect.height() * 0.5) as u8;
-        let (bg, fg, knob_col, border) = if *on {
-            (p.accent, p.on_accent, p.on_accent, p.accent)
-        } else {
-            (p.bg_surface, p.text_secondary, p.text_muted, p.border_strong)
-        };
+        let bg = lerp_color32(p.bg_surface, p.accent, t);
+        let fg = lerp_color32(p.text_secondary, p.on_accent, t);
+        let knob_col = lerp_color32(p.text_muted, p.on_accent, t);
+        let border = lerp_color32(p.border_strong, p.accent, t);
 
         painter.rect(
             rect,
@@ -540,18 +542,14 @@ pub fn pill_toggle(ui: &mut Ui, label: &str, on: &mut bool, p: &Palette) -> Resp
         );
 
         let knob_r = rect.height() * 0.34;
-        let knob_x = if *on {
-            rect.right() - rect.height() * 0.5
-        } else {
-            rect.left() + rect.height() * 0.5
-        };
+        let left_x = rect.left() + rect.height() * 0.5;
+        let right_x = rect.right() - rect.height() * 0.5;
+        let knob_x = left_x + (right_x - left_x) * t;
         painter.circle_filled(Pos2::new(knob_x, rect.center().y), knob_r, knob_col);
 
-        let text_x = if *on {
-            rect.left() + 10.0
-        } else {
-            rect.left() + rect.height() + 4.0
-        };
+        let text_x_off = rect.left() + rect.height() + 4.0;
+        let text_x_on = rect.left() + 10.0;
+        let text_x = text_x_off + (text_x_on - text_x_off) * t;
         painter.text(
             Pos2::new(text_x, rect.center().y),
             egui::Align2::LEFT_CENTER,
@@ -562,6 +560,17 @@ pub fn pill_toggle(ui: &mut Ui, label: &str, on: &mut bool, p: &Palette) -> Resp
     }
 
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+
+fn lerp_color32(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    Color32::from_rgba_unmultiplied(
+        (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t).round() as u8,
+        (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t).round() as u8,
+        (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t).round() as u8,
+        (a.a() as f32 + (b.a() as f32 - a.a() as f32) * t).round() as u8,
+    )
 }
 
 /// Draw a small status/metadata badge pill.
@@ -631,9 +640,9 @@ pub fn render_window_controls(ui: &mut Ui, fg: Color32, hover_bg: Color32) {
                     FontId::proportional(15.0),
                     icon_col,
                 );
-                resp.on_hover_text(tip)
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                crate::spring::track_tooltip(&resp, &tip.to_uppercase());
+                resp.clicked()
             };
 
             // 1. Minimize (left)

@@ -17,7 +17,7 @@ pub struct TextViewOptions {
 impl Default for TextViewOptions {
     fn default() -> Self {
         Self {
-            wrap: false,
+            wrap: true,
             font_size: 14.0,
             show_line_numbers: true,
             search_query: String::new(),
@@ -49,6 +49,29 @@ impl LogLevelFilter {
     }
 }
 
+/// Universal Middle-Click (scroll wheel hold) or Alt + Left-Click drag panning
+/// for any `ScrollArea` without interfering with normal Left-Click text selection.
+pub fn handle_middle_or_alt_pan(ui: &mut Ui) {
+    let clip = ui.clip_rect();
+    let (panning, delta) = ui.ctx().input(|i| {
+        let mid = i.pointer.button_down(egui::PointerButton::Middle);
+        let alt_left = i.modifiers.alt && i.pointer.button_down(egui::PointerButton::Primary);
+        let in_rect = i
+            .pointer
+            .interact_pos()
+            .or_else(|| i.pointer.hover_pos())
+            .map_or(false, |pos| clip.contains(pos));
+        (in_rect && (mid || alt_left), i.pointer.delta())
+    });
+    if panning {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        if delta != egui::Vec2::ZERO {
+            ui.scroll_with_delta(delta);
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
 /// Count case-insensitive occurrences of `query` in `text`.
 pub fn count_search_matches(text: &str, query: &str) -> usize {
     if query.is_empty() {
@@ -72,75 +95,148 @@ pub fn render_source_lines(
     let gutter_digits = total_lines.to_string().len().max(2);
     let gutter_width = (gutter_digits as f32 * opts.font_size * 0.65) + 18.0;
     let row_height = opts.font_size * 1.48;
+    // Capture exact viewport width BEFORE entering ScrollArea so word wrap strictly fits even narrow split panes
+    let viewport_w = ui.available_width().max(180.0);
+    let code_w = (viewport_w
+        - if opts.show_line_numbers {
+            gutter_width + 28.0
+        } else {
+            20.0
+        })
+    .max(120.0);
 
     let scroll = if opts.wrap {
-        ScrollArea::vertical().auto_shrink([false, false])
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .drag_to_scroll(false)
     } else {
-        ScrollArea::both().auto_shrink([false, false])
+        ScrollArea::both()
+            .auto_shrink([false, false])
+            .drag_to_scroll(false)
     };
 
-    if !opts.wrap {
-        scroll.show_rows(ui, row_height, lines.len(), |ui, row_range| {
-            for idx in row_range {
-                let line = &lines[idx];
-                ui.horizontal(|ui| {
-                    if opts.show_line_numbers {
-                        ui.add_sized(
-                            [gutter_width, row_height],
-                            egui::Label::new(
-                                egui::RichText::new(format!("{:>width$}", idx + 1, width = gutter_digits))
-                                    .monospace()
-                                    .size(opts.font_size * 0.88)
-                                    .color(p.text_muted),
-                            )
-                            .selectable(false),
-                        );
-                    }
-                    let job = build_highlighted_line(
-                        line,
-                        language,
-                        opts.font_size,
-                        &opts.search_query,
-                        p,
-                        syntax_highlight,
-                        false,
-                    );
-                    ui.label(job);
-                });
-            }
-        });
-    } else {
+    // Use a single read-only syntax-highlighted TextEdit for files up to 12,000 lines so multi-line
+    // click-and-drag text selection never loses focus or scrolls unexpectedly!
+    if lines.len() <= 12_000 {
+        let joined = lines.join("\n");
+        let font_size = opts.font_size;
+        let search_q = opts.search_query.clone();
+        let wrap = opts.wrap;
+        let lang = language.to_string();
+        let palette = *p;
+
         scroll.show(ui, |ui| {
-            let max_width = (ui.available_width() - gutter_width - 24.0).max(200.0);
-            for (idx, line) in lines.iter().enumerate() {
-                ui.horizontal_top(|ui| {
-                    if opts.show_line_numbers {
-                        ui.add_sized(
-                            [gutter_width, row_height],
-                            egui::Label::new(
-                                egui::RichText::new(format!("{:>width$}", idx + 1, width = gutter_digits))
-                                    .monospace()
-                                    .size(opts.font_size * 0.88)
-                                    .color(p.text_muted),
-                            )
-                            .selectable(false),
-                        );
-                    }
-                    let mut job = build_highlighted_line(
-                        line,
-                        language,
-                        opts.font_size,
-                        &opts.search_query,
-                        p,
-                        syntax_highlight,
-                        true,
-                    );
-                    job.wrap.max_width = max_width;
-                    ui.label(job);
-                });
+            handle_middle_or_alt_pan(ui);
+            if wrap {
+                ui.set_max_width(viewport_w - 8.0);
             }
+            ui.horizontal_top(|ui| {
+                if opts.show_line_numbers {
+                    let mut gutter = String::with_capacity(lines.len() * (gutter_digits + 1));
+                    for idx in 0..lines.len() {
+                        if idx > 0 {
+                            gutter.push('\n');
+                        }
+                        gutter.push_str(&format!("{:>width$}", idx + 1, width = gutter_digits));
+                    }
+                    ui.add_sized(
+                        [gutter_width, 0.0],
+                        egui::Label::new(
+                            egui::RichText::new(gutter)
+                                .monospace()
+                                .size(font_size)
+                                .color(p.text_muted),
+                        )
+                        .selectable(false),
+                    );
+                }
+
+                let mut layouter = |ui: &Ui, buf: &str, _wrap_width: f32| {
+                    let text = buf;
+                    let mut full_job = LayoutJob::default();
+                    full_job.wrap.max_width = if wrap { code_w } else { f32::INFINITY };
+                    full_job.wrap.break_anywhere = wrap;
+                    for (idx, line) in text.split('\n').enumerate() {
+                        if idx > 0 {
+                            full_job.append(
+                                "\n",
+                                0.0,
+                                TextFormat {
+                                    font_id: FontId::monospace(font_size),
+                                    color: palette.text_primary,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        let line_job = build_highlighted_line(
+                            line,
+                            &lang,
+                            font_size,
+                            &search_q,
+                            &palette,
+                            syntax_highlight,
+                            wrap,
+                        );
+                        for sec in line_job.sections {
+                            let start = full_job.text.len();
+                            let slice = &line_job.text[sec.byte_range];
+                            full_job.text.push_str(slice);
+                            let end = full_job.text.len();
+                            full_job.sections.push(egui::text::LayoutSection {
+                                leading_space: sec.leading_space,
+                                byte_range: start..end,
+                                format: sec.format,
+                            });
+                        }
+                    }
+                    ui.fonts(|f| f.layout_job(full_job))
+                };
+
+                let mut ro_str: &str = joined.as_str();
+                ui.add(
+                    egui::TextEdit::multiline(&mut ro_str)
+                        .frame(false)
+                        .desired_width(if wrap { code_w } else { f32::INFINITY })
+                        .layouter(&mut layouter),
+                );
+            });
         });
+        return;
     }
+
+    // Virtualized fallback for massive files (> 12,000 lines)
+    scroll.show_rows(ui, row_height, lines.len(), |ui, row_range| {
+        handle_middle_or_alt_pan(ui);
+        for idx in row_range {
+            let line = &lines[idx];
+            ui.horizontal(|ui| {
+                if opts.show_line_numbers {
+                    ui.add_sized(
+                        [gutter_width, row_height],
+                        egui::Label::new(
+                            egui::RichText::new(format!("{:>width$}", idx + 1, width = gutter_digits))
+                                .monospace()
+                                .size(opts.font_size * 0.88)
+                                .color(p.text_muted),
+                        )
+                        .selectable(false),
+                    );
+                }
+                let mut job = build_highlighted_line(
+                    line,
+                    language,
+                    opts.font_size,
+                    &opts.search_query,
+                    p,
+                    syntax_highlight,
+                    opts.wrap,
+                );
+                job.wrap.max_width = if opts.wrap { code_w } else { f32::INFINITY };
+                job.wrap.break_anywhere = opts.wrap;
+                ui.label(job);
+            });
+        }
+    });
 }
 
 pub fn build_highlighted_line(

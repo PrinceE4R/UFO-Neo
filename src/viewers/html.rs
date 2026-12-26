@@ -33,13 +33,25 @@ pub fn render_html(
     let mut action = ViewerAction::default();
     let (title, has_scripts, nodes) = parse_html_nodes(source);
 
-    ScrollArea::vertical()
-        .auto_shrink([false, false])
+    let viewport_w = (ui.available_width() - 56.0).max(160.0);
+    (if opts.wrap {
+        ScrollArea::vertical().auto_shrink([false, false]).drag_to_scroll(false)
+    } else {
+        ScrollArea::both().auto_shrink([false, false]).drag_to_scroll(false)
+    })
         .show(ui, |ui| {
+            crate::viewers::text_common::handle_middle_or_alt_pan(ui);
+            ui.style_mut().wrap_mode = Some(if opts.wrap {
+                egui::TextWrapMode::Wrap
+            } else {
+                egui::TextWrapMode::Extend
+            });
             egui::Frame::new()
                 .inner_margin(Margin::symmetric(28, 18))
                 .show(ui, |ui| {
-                    ui.set_max_width(900.0);
+                    if opts.wrap {
+                        ui.set_max_width(viewport_w.min(900.0));
+                    }
 
                     // Header banner for interactive JS/Canvas HTML files
                     if has_scripts {

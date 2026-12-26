@@ -111,6 +111,19 @@ pub enum ImageKind {
     Jpeg2000,
     CameraRaw,
     NextGenImage,
+    // Section 3: Vector Graphics, Drawing & Design (Phase 4)
+    Svg,
+    Illustrator,
+    EpsPs,
+    CorelDraw,
+    Metafile,
+    Fig,
+    Sketch,
+    Affinity,
+    Xpm,
+    Icns,
+    Cur,
+    Ani,
 }
 
 impl ImageKind {
@@ -143,6 +156,18 @@ impl ImageKind {
             Self::Jpeg2000 => "JPEG 2000 Image",
             Self::CameraRaw => "Camera RAW Photo",
             Self::NextGenImage => "HEIF / Next-Gen Image",
+            Self::Svg => "SVG Vector Graphic",
+            Self::Illustrator => "Adobe Illustrator Artwork",
+            Self::EpsPs => "PostScript / EPS Vector",
+            Self::CorelDraw => "CorelDRAW / CMX Vector",
+            Self::Metafile => "Windows Metafile (EMF/WMF)",
+            Self::Fig => "Figma / Xfig Drawing",
+            Self::Sketch => "Sketch Design Document",
+            Self::Affinity => "Affinity Design Document",
+            Self::Xpm => "X PixMap (XPM)",
+            Self::Icns => "Apple Icon Image (ICNS)",
+            Self::Cur => "Windows Cursor (CUR)",
+            Self::Ani => "Animated Windows Cursor (ANI)",
         }
     }
 
@@ -175,6 +200,18 @@ impl ImageKind {
             Self::Jpeg2000 => "JP2",
             Self::CameraRaw => "RAW",
             Self::NextGenImage => "HEIF",
+            Self::Svg => "SVG",
+            Self::Illustrator => "AI",
+            Self::EpsPs => "EPS",
+            Self::CorelDraw => "CDR",
+            Self::Metafile => "EMF",
+            Self::Fig => "FIG",
+            Self::Sketch => "SKETCH",
+            Self::Affinity => "AFFINITY",
+            Self::Xpm => "XPM",
+            Self::Icns => "ICNS",
+            Self::Cur => "CUR",
+            Self::Ani => "ANI",
         }
     }
 
@@ -184,6 +221,106 @@ impl ImageKind {
 
     pub fn is_layered(self) -> bool {
         matches!(self, Self::Psd | Self::Ora | Self::Kra | Self::Xcf)
+    }
+
+    pub fn is_vector(self) -> bool {
+        matches!(
+            self,
+            Self::Svg
+                | Self::Illustrator
+                | Self::EpsPs
+                | Self::CorelDraw
+                | Self::Metafile
+                | Self::Fig
+                | Self::Sketch
+                | Self::Affinity
+                | Self::Xpm
+                | Self::Icns
+                | Self::Cur
+                | Self::Ani
+        )
+    }
+}
+
+/// Specific 3D model, mesh, scene, animation & Gaussian Splat formats implemented in Phase 5 (Section 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Model3DKind {
+    Obj,
+    Mtl,
+    Fbx,
+    Glb,
+    Gltf,
+    Stl,
+    Ply,
+    Splat,
+    Spz,
+    Ksplat,
+    ThreeDs,
+    Collada,
+    Usd,
+    Usdz,
+    Alembic,
+    Blend,
+    Maya,
+    Max,
+    Cinema4d,
+    LightWave,
+    X3d,
+    Vrml,
+    Bvh,
+    Md2,
+    Md3,
+    Md5Mesh,
+    Smd,
+    Vta,
+    Iqm,
+    GenericMesh,
+    SceneFile,
+    PointCache,
+    AnimationData,
+    SkeletonData,
+    TextureAtlas,
+}
+
+impl Model3DKind {
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::Obj => "OBJ",
+            Self::Mtl => "MTL",
+            Self::Fbx => "FBX",
+            Self::Glb => "GLB",
+            Self::Gltf => "GLTF",
+            Self::Stl => "STL",
+            Self::Ply => "PLY",
+            Self::Splat => "SPLAT",
+            Self::Spz => "SPZ",
+            Self::Ksplat => "KSPLAT",
+            Self::ThreeDs => "3DS",
+            Self::Collada => "DAE",
+            Self::Usd => "USD",
+            Self::Usdz => "USDZ",
+            Self::Alembic => "ABC",
+            Self::Blend => "BLEND",
+            Self::Maya => "MAYA",
+            Self::Max => "MAX",
+            Self::Cinema4d => "C4D",
+            Self::LightWave => "LWO",
+            Self::X3d => "X3D",
+            Self::Vrml => "VRML",
+            Self::Bvh => "BVH",
+            Self::Md2 => "MD2",
+            Self::Md3 => "MD3",
+            Self::Md5Mesh => "MD5",
+            Self::Smd => "SMD",
+            Self::Vta => "VTA",
+            Self::Iqm => "IQM",
+            Self::GenericMesh => "MESH",
+            Self::SceneFile => "SCENE",
+            Self::PointCache => "CACHE",
+            Self::AnimationData => "ANIM",
+            Self::SkeletonData => "SKEL",
+            Self::TextureAtlas => "ATLAS",
+        }
     }
 }
 
@@ -199,6 +336,10 @@ pub enum FileFormat {
         format_name: String,
     },
     Pdf,
+    Model3D {
+        kind: Model3DKind,
+        format_name: String,
+    },
     UnsupportedPhase {
         category: &'static str,
         format_name: String,
@@ -217,6 +358,7 @@ impl FileFormat {
             Self::Text { kind, .. } => format!("{}{}", kind.display_name().to_uppercase(), ext_upper),
             Self::Image { format_name, .. } => format!("{}{}", format_name.to_uppercase(), ext_upper),
             Self::Pdf => format!("PDF DOCUMENT{}", ext_upper),
+            Self::Model3D { format_name, .. } => format!("{}{}", format_name.to_uppercase(), ext_upper),
             Self::UnsupportedPhase { format_name, .. } => {
                 format!("{}{}", format_name.to_uppercase(), ext_upper)
             }
@@ -228,6 +370,7 @@ impl FileFormat {
             Self::Text { language, .. } => language.to_uppercase(),
             Self::Image { kind, .. } => kind.short_badge().to_string(),
             Self::Pdf => "PDF".to_string(),
+            Self::Model3D { kind, .. } => kind.short_badge().to_string(),
             Self::UnsupportedPhase { category, .. } => category.to_uppercase(),
         }
     }
@@ -289,9 +432,14 @@ pub fn detect_format(path: &Path, bytes: &[u8]) -> FileFormat {
         return FileFormat::Pdf;
     }
 
-    // 3c. Section 2 raster image & photography formats (Phase 2)
+    // 3c. Section 2 & 3 raster image, photography, vector & design formats (Phases 2 & 4)
     if let Some(img_fmt) = detect_image_extension(&ext) {
         return img_fmt;
+    }
+
+    // 3d. Section 4 3D models, meshes, scenes, animation & Gaussian splats (Phase 5)
+    if let Some(m3d_fmt) = detect_model3d_extension(&ext) {
+        return m3d_fmt;
     }
 
     // 4. Common source code, config, subtitle & structured text formats.
@@ -370,6 +518,56 @@ fn img(kind: ImageKind, name: &str) -> FileFormat {
     }
 }
 
+fn model3d(kind: Model3DKind, format_name: &str) -> FileFormat {
+    FileFormat::Model3D {
+        kind,
+        format_name: format_name.to_string(),
+    }
+}
+
+fn detect_model3d_extension(ext: &str) -> Option<FileFormat> {
+    let f = match ext {
+        "obj" => model3d(Model3DKind::Obj, "Wavefront OBJ 3D Mesh"),
+        "mtl" => model3d(Model3DKind::Mtl, "Wavefront MTL Material"),
+        "fbx" => model3d(Model3DKind::Fbx, "Autodesk FBX 3D Scene"),
+        "glb" => model3d(Model3DKind::Glb, "Binary glTF 2.0 Model"),
+        "gltf" => model3d(Model3DKind::Gltf, "glTF 2.0 3D Scene"),
+        "stl" => model3d(Model3DKind::Stl, "STL Stereolithography Mesh"),
+        "ply" => model3d(Model3DKind::Ply, "PLY Mesh / Point Cloud / 3DGS"),
+        "splat" => model3d(Model3DKind::Splat, "3D Gaussian Splat (.splat)"),
+        "spz" => model3d(Model3DKind::Spz, "Compressed Gaussian Splat (.spz)"),
+        "ksplat" => model3d(Model3DKind::Ksplat, "GaussianSplats3D (.ksplat)"),
+        "3ds" => model3d(Model3DKind::ThreeDs, "3D Studio Mesh (.3ds)"),
+        "dae" => model3d(Model3DKind::Collada, "COLLADA 3D Asset (.dae)"),
+        "usd" | "usda" | "usdc" => model3d(Model3DKind::Usd, "Universal Scene Description"),
+        "usdz" => model3d(Model3DKind::Usdz, "USDZ Universal Scene Archive"),
+        "abc" => model3d(Model3DKind::Alembic, "Alembic 3D Cache (.abc)"),
+        "blend" => model3d(Model3DKind::Blend, "Blender 3D Project (.blend)"),
+        "ma" | "mb" => model3d(Model3DKind::Maya, "Autodesk Maya Scene"),
+        "max" => model3d(Model3DKind::Max, "Autodesk 3ds Max Scene"),
+        "c4d" => model3d(Model3DKind::Cinema4d, "Cinema 4D Project"),
+        "lwo" | "lws" => model3d(Model3DKind::LightWave, "LightWave 3D Object / Scene"),
+        "x3d" => model3d(Model3DKind::X3d, "Extensible 3D (X3D)"),
+        "wrl" | "vrml" => model3d(Model3DKind::Vrml, "VRML 3D World"),
+        "bvh" => model3d(Model3DKind::Bvh, "BVH Motion Capture Skeleton"),
+        "md2" => model3d(Model3DKind::Md2, "Quake II MD2 Animated Model"),
+        "md3" => model3d(Model3DKind::Md3, "Quake III MD3 Model"),
+        "md5mesh" => model3d(Model3DKind::Md5Mesh, "id Tech 4 MD5 Skeletal Mesh"),
+        "smd" => model3d(Model3DKind::Smd, "Source Engine SMD Model / Anim"),
+        "vta" => model3d(Model3DKind::Vta, "Source Engine VTA Vertex Anim"),
+        "iqm" => model3d(Model3DKind::Iqm, "Inter-Quake Model (IQM)"),
+        "mesh" | "msh" => model3d(Model3DKind::GenericMesh, "3D Mesh File"),
+        "model" => model3d(Model3DKind::GenericMesh, "3D Model File"),
+        "scn" | "scene" => model3d(Model3DKind::SceneFile, "3D Scene File"),
+        "mdd" | "cache" => model3d(Model3DKind::PointCache, "3D Point Cache"),
+        "anim" => model3d(Model3DKind::AnimationData, "3D Animation Clip"),
+        "skeleton" => model3d(Model3DKind::SkeletonData, "3D Skeleton Hierarchy"),
+        "atlas" => model3d(Model3DKind::TextureAtlas, "Texture Atlas Definition"),
+        _ => return None,
+    };
+    Some(f)
+}
+
 fn detect_image_extension(ext: &str) -> Option<FileFormat> {
     let res = match ext {
         "png" => img(ImageKind::Png, "PNG Image"),
@@ -411,6 +609,25 @@ fn detect_image_extension(ext: &str) -> Option<FileFormat> {
         "pef" => img(ImageKind::CameraRaw, "Pentax PEF RAW"),
         "srw" => img(ImageKind::CameraRaw, "Samsung SRW RAW"),
         "3fr" => img(ImageKind::CameraRaw, "Hasselblad 3FR RAW"),
+        // Section 3: Vector Graphics, Drawing & Design (Phase 4)
+        "svg" => img(ImageKind::Svg, "SVG Vector Graphic"),
+        "svgz" => img(ImageKind::Svg, "Compressed SVG (SVGZ)"),
+        "ai" => img(ImageKind::Illustrator, "Adobe Illustrator Artwork"),
+        "eps" => img(ImageKind::EpsPs, "Encapsulated PostScript (EPS)"),
+        "ps" => img(ImageKind::EpsPs, "PostScript Document (PS)"),
+        "cdr" => img(ImageKind::CorelDraw, "CorelDRAW Drawing (CDR)"),
+        "cmx" => img(ImageKind::CorelDraw, "Corel Presentation Exchange (CMX)"),
+        "emf" => img(ImageKind::Metafile, "Enhanced Metafile (EMF)"),
+        "wmf" => img(ImageKind::Metafile, "Windows Metafile (WMF)"),
+        "fig" => img(ImageKind::Fig, "Figma / Xfig Drawing"),
+        "sketch" => img(ImageKind::Sketch, "Sketch Design Document"),
+        "afdesign" => img(ImageKind::Affinity, "Affinity Designer Document"),
+        "afphoto" => img(ImageKind::Affinity, "Affinity Photo Document"),
+        "afpub" => img(ImageKind::Affinity, "Affinity Publisher Document"),
+        "xpm" => img(ImageKind::Xpm, "X PixMap (XPM)"),
+        "icns" => img(ImageKind::Icns, "Apple Icon Image (ICNS)"),
+        "cur" => img(ImageKind::Cur, "Windows Cursor (CUR)"),
+        "ani" => img(ImageKind::Ani, "Animated Windows Cursor (ANI)"),
         _ => return None,
     };
     Some(res)
@@ -419,6 +636,34 @@ fn detect_image_extension(ext: &str) -> Option<FileFormat> {
 fn detect_by_magic_bytes(bytes: &[u8], ext: &str) -> Option<FileFormat> {
     if bytes.len() < 4 {
         return None;
+    }
+    // 3D binary magic headers
+    if bytes.starts_with(b"glTF") {
+        return Some(model3d(Model3DKind::Glb, "Binary glTF 2.0 Model"));
+    }
+    if bytes.starts_with(b"Kaydara FBX Binary") {
+        return Some(model3d(Model3DKind::Fbx, "Autodesk FBX 3D Scene"));
+    }
+    if bytes.starts_with(b"BLENDER") {
+        return Some(model3d(Model3DKind::Blend, "Blender 3D Project (.blend)"));
+    }
+    if bytes.starts_with(b"PXR-USDC") {
+        return Some(model3d(Model3DKind::Usd, "Universal Scene Description (Crate)"));
+    }
+    if bytes.starts_with(b"IDP2") && ext == "md2" {
+        return Some(model3d(Model3DKind::Md2, "Quake II MD2 Animated Model"));
+    }
+    if bytes.starts_with(b"IDP3") && ext == "md3" {
+        return Some(model3d(Model3DKind::Md3, "Quake III MD3 Model"));
+    }
+    if bytes.starts_with(b"INTERQUAKEMODEL") {
+        return Some(model3d(Model3DKind::Iqm, "Inter-Quake Model (IQM)"));
+    }
+    if (bytes.starts_with(b"ply\n") || bytes.starts_with(b"ply\r\n")) && (ext.is_empty() || ext == "ply") {
+        return Some(model3d(Model3DKind::Ply, "PLY Mesh / Point Cloud / 3DGS"));
+    }
+    if ext == "spz" && bytes.starts_with(&[0x1F, 0x8B]) {
+        return Some(model3d(Model3DKind::Spz, "Compressed Gaussian Splat (.spz)"));
     }
     if bytes.starts_with(b"%PDF-") {
         return Some(FileFormat::Pdf);
@@ -432,8 +677,43 @@ fn detect_by_magic_bytes(bytes: &[u8], ext: &str) -> Option<FileFormat> {
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
         return Some(img(ImageKind::Gif, "GIF Image"));
     }
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some(img(ImageKind::Webp, "WebP Image"));
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" {
+        let form = &bytes[8..12];
+        if form == b"WEBP" {
+            return Some(img(ImageKind::Webp, "WebP Image"));
+        }
+        if form == b"ACON" {
+            return Some(img(ImageKind::Ani, "Animated Windows Cursor (ANI)"));
+        }
+        if form.starts_with(b"CDR") || form.starts_with(b"CMX") {
+            return Some(img(ImageKind::CorelDraw, "CorelDRAW / CMX Vector"));
+        }
+    }
+    if bytes.starts_with(b"icns") {
+        return Some(img(ImageKind::Icns, "Apple Icon Image (ICNS)"));
+    }
+    if bytes.starts_with(&[0xC5, 0xD0, 0xD3, 0xC6]) || bytes.starts_with(b"%!PS") {
+        if ext == "ai" {
+            return Some(img(ImageKind::Illustrator, "Adobe Illustrator Artwork"));
+        }
+        return Some(img(ImageKind::EpsPs, "PostScript / EPS Vector"));
+    }
+    if bytes.starts_with(&[0xD7, 0xCD, 0xC6, 0x9A])
+        || (bytes.len() >= 44 && bytes[0..4] == [0x01, 0x00, 0x00, 0x00] && &bytes[40..44] == b" EMF")
+    {
+        return Some(img(ImageKind::Metafile, "Windows Metafile (EMF/WMF)"));
+    }
+    if bytes.starts_with(&[0x00, 0x00, 0x02, 0x00]) && ext == "cur" {
+        return Some(img(ImageKind::Cur, "Windows Cursor (CUR)"));
+    }
+    if bytes.starts_with(&[0x1F, 0x8B]) && ext == "svgz" {
+        return Some(img(ImageKind::Svg, "Compressed SVG (SVGZ)"));
+    }
+    if bytes.starts_with(b"/* XPM */") {
+        return Some(img(ImageKind::Xpm, "X PixMap (XPM)"));
+    }
+    if bytes.starts_with(b"#FIG") {
+        return Some(img(ImageKind::Fig, "Xfig Vector Drawing"));
     }
     if bytes.starts_with(b"8BPS") {
         let name = if ext == "psb" || (bytes.len() >= 6 && bytes[5] == 2) {
@@ -484,6 +764,18 @@ fn detect_by_magic_bytes(bytes: &[u8], ext: &str) -> Option<FileFormat> {
         }
         if ext == "kra" {
             return Some(img(ImageKind::Kra, "Krita Project"));
+        }
+        if ext == "sketch" {
+            return Some(img(ImageKind::Sketch, "Sketch Design Document"));
+        }
+        if ext == "fig" {
+            return Some(img(ImageKind::Fig, "Figma Design Document"));
+        }
+        if ext == "cdr" || ext == "cmx" {
+            return Some(img(ImageKind::CorelDraw, "CorelDRAW / CMX Vector"));
+        }
+        if ext == "usdz" {
+            return Some(model3d(Model3DKind::Usdz, "USDZ Universal Scene Archive"));
         }
         let (cat, name, phase) = match ext {
             "docx" | "docm" | "dotx" | "dotm" => ("Document", "Microsoft Word (OOXML)", "Phase 3 (Rich Binary Documents)"),
@@ -582,7 +874,7 @@ fn detect_source_language(ext: &str, filename: &str) -> Option<&'static str> {
         "bat" | "cmd" => "Batch",
         "css" | "scss" | "sass" | "less" => "CSS",
         "json" | "jsonc" | "json5" | "webmanifest" => "JSON",
-        "xml" | "xsl" | "xslt" | "xsd" | "xaml" | "svg" => "XML",
+        "xml" | "xsl" | "xslt" | "xsd" | "xaml" => "XML",
         "yaml" | "yml" => "YAML",
         "toml" => "TOML",
         "ini" | "cfg" | "conf" | "properties" | "env" => "Config",

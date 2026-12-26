@@ -1,11 +1,13 @@
 use crate::detector::FileFormat;
 use crate::spring::track_tooltip;
-use crate::metadata::{format_number, FileMetadata};
+use crate::metadata::{format_bytes, format_number, FileMetadata};
 use crate::theme::{
     display_font, paint_chamfered_frame, render_window_controls, Palette,
 };
 use crate::viewers::image_decode::{ChannelView, LoadedImage, ToneMapMode};
 use crate::viewers::image_viewer::ImageViewOptions;
+use crate::viewers::model3d_decode::LoadedModel3D;
+use crate::viewers::model3d_viewer::{Model3DViewOptions, ShadingMode};
 use crate::viewers::pdf_viewer::{LoadedPdf, PdfColorFilter, PdfViewOptions};
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Margin, Pos2, Rect, ScrollArea, Sense, Stroke,
@@ -15,6 +17,8 @@ use std::path::PathBuf;
 
 pub struct SidebarActions {
     pub open_recent: Option<PathBuf>,
+    pub register_open_with: bool,
+    pub unregister_open_with: bool,
 }
 
 /// Render the signature right-hand UFO-Neo Inspector panel (SYSTEM on Landing, METADATA on active file)
@@ -32,10 +36,17 @@ pub fn render_sidebar(
     active_pdf: Option<&LoadedPdf>,
     pdf_opts: Option<&mut PdfViewOptions>,
     pdf_thumb: Option<&TextureHandle>,
+    active_model3d: Option<&mut LoadedModel3D>,
+    model3d_opts: Option<&mut Model3DViewOptions>,
     recent_files: &[PathBuf],
+    os_reg_status: Option<&str>,
     p: &Palette,
 ) -> SidebarActions {
-    let mut actions = SidebarActions { open_recent: None };
+    let mut actions = SidebarActions {
+        open_recent: None,
+        register_open_with: false,
+        unregister_open_with: false,
+    };
 
     let full_rect = ui.available_rect_before_wrap();
     ui.painter()
@@ -161,11 +172,20 @@ pub fn render_sidebar(
                                 pdf_thumb,
                                 p,
                             );
+                        } else if let (Some(model), Some(mopts)) = (active_model3d, model3d_opts) {
+                            render_model3d_metadata_and_controls(
+                                ui,
+                                meta,
+                                fmt,
+                                model,
+                                mopts,
+                                p,
+                            );
                         } else {
                             render_metadata_fields(ui, meta, fmt, preview_lines, p);
                         }
                     } else {
-                        render_system_fields(ui, recent_files, &mut actions, p);
+                        render_system_fields(ui, recent_files, os_reg_status, &mut actions, p);
                     }
                     ui.add_space(14.0);
                 });
@@ -250,11 +270,12 @@ pub fn render_chamfered_toggle_tab(
 fn render_system_fields(
     ui: &mut Ui,
     recent_files: &[PathBuf],
+    os_reg_status: Option<&str>,
     actions: &mut SidebarActions,
     p: &Palette,
 ) {
     major_block(ui, "STATUS", "IDLE / READY", p);
-    major_block(ui, "ENGINE", "UFO NEO v0.3 // WGPU", p);
+    major_block(ui, "ENGINE", "UFO NEO v0.6.0 // WGPU", p);
 
     ui.label(
         egui::RichText::new("RECENT FILES")
@@ -289,8 +310,8 @@ fn render_system_fields(
                     )
                     .sense(Sense::click()),
                 )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(path.display().to_string());
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            track_tooltip(&resp, &path.display().to_string());
             if resp.clicked() {
                 actions.open_recent = Some(path.clone());
             }
@@ -316,6 +337,8 @@ fn render_system_fields(
         ("20 TEXT & HTML FORMATS", "[P1]"),
         ("RASTER, HDR & 3D VIEW", "[P2]"),
         ("FULL PDF + THEMED FILTER", "[P3]"),
+        ("VECTOR, DESIGN & ICONS", "[P4]"),
+        ("3D PBR, SPLATS & OPEN WITH", "[P6]"),
     ];
     for (idx, (item, tag)) in arch.iter().enumerate() {
         ui.label(
@@ -329,7 +352,72 @@ fn render_system_fields(
         }
     }
 
-    ui.add_space(20.0);
+    ui.add_space(12.0);
+    draw_heavy_rule(ui, p.sidebar_rule);
+    ui.add_space(10.0);
+
+    // OS Integration ("Open With" registration for Windows & Linux)
+    ui.label(
+        egui::RichText::new("OS INTEGRATION // OPEN WITH")
+            .size(10.0)
+            .color(p.sidebar_muted)
+            .strong(),
+    );
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let reg_btn = ui
+            .add(
+                egui::Button::new(
+                    egui::RichText::new(format!(
+                        "{} REGISTER OPEN WITH",
+                        egui_phosphor::regular::APP_WINDOW
+                    ))
+                    .monospace()
+                    .size(10.0)
+                    .color(p.sidebar_bg)
+                    .strong(),
+                )
+                .fill(p.sidebar_fg)
+                .corner_radius(CornerRadius::same(12)),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        track_tooltip(
+            &reg_btn,
+            "ADD UFO NEO TO WINDOWS / LINUX 'OPEN WITH' MENU (NO ADMIN NEEDED)",
+        );
+        if reg_btn.clicked() {
+            actions.register_open_with = true;
+        }
+
+        let unreg_btn = ui
+            .add(
+                egui::Button::new(
+                    egui::RichText::new(egui_phosphor::regular::TRASH)
+                        .size(12.0)
+                        .color(p.sidebar_fg),
+                )
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::new(1.0, p.sidebar_fg))
+                .corner_radius(CornerRadius::same(12)),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        track_tooltip(&unreg_btn, "REMOVE UFO NEO FROM OS 'OPEN WITH' MENU");
+        if unreg_btn.clicked() {
+            actions.unregister_open_with = true;
+        }
+    });
+    if let Some(status) = os_reg_status {
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(status)
+                .monospace()
+                .size(10.0)
+                .color(p.sidebar_fg),
+        );
+    }
+
+    ui.add_space(16.0);
 
     // Chamfered system status card at bottom
     let card_w = ui.available_width();
@@ -387,6 +475,40 @@ fn render_image_metadata_and_controls(
 
     let color_str = format!("{} · {}", img.color_info, img.bit_depth);
     tagged_meta_row(ui, "COLOR / DEPTH", &color_str, "[CLR]", p);
+
+    let (ar_w, ar_h) = simplify_ratio(img.width, img.height);
+    let ar_f = img.width as f32 / img.height.max(1) as f32;
+    let ar_str = format!("{}:{} ({:.2}:1)", ar_w, ar_h, ar_f);
+    tagged_meta_row(ui, "ASPECT RATIO", &ar_str, "[AR]", p);
+
+    let raw_rgba_bytes = (img.width as u64) * (img.height as u64) * 4;
+    let ratio_str = if img.kind.is_vector() {
+        format!("{} RAM · VECTOR", format_bytes(raw_rgba_bytes))
+    } else if meta.size_bytes > 0 {
+        let ratio = raw_rgba_bytes as f64 / meta.size_bytes as f64;
+        format!("{} RAM ({:.1}× COMP)", format_bytes(raw_rgba_bytes), ratio)
+    } else {
+        format_bytes(raw_rgba_bytes)
+    };
+    tagged_meta_row(ui, "BUFFER / RATIO", &ratio_str, "[MEM]", p);
+
+    let alpha_str = if img.is_animated() {
+        format!(
+            "{} · {} FRAMES",
+            if img.has_alpha { "ALPHA" } else { "OPAQUE" },
+            img.frames.len()
+        )
+    } else if img.has_alpha {
+        "ALPHA CHANNEL PRESENT".to_string()
+    } else {
+        "OPAQUE (NO ALPHA)".to_string()
+    };
+    tagged_meta_row(ui, "TRANSPARENCY", &alpha_str, "[ALP]", p);
+
+    if let Some((px, py, [r, g, b, a])) = opts.hover_pixel {
+        let pix_str = format!("({}, {})  #{:02X}{:02X}{:02X}  A:{}", px, py, r, g, b, a);
+        tagged_meta_row(ui, "HOVER PIXEL", &pix_str, "[PX]", p);
+    }
 
     // -----------------------------------------------------------------
     // VIEWPORT MODE (2D FLAT vs 3D SPHERE) & HDR CONTROLS (EXR / HDR)
@@ -460,10 +582,14 @@ fn render_image_metadata_and_controls(
                     .color(p.sidebar_fg)
                     .strong(),
             );
-            if ui
-                .add(egui::Slider::new(&mut opts.exposure_ev, -5.0..=5.0).show_value(false))
-                .changed()
-            {
+            let ev_resp = ui.add(
+                egui::Slider::new(&mut opts.exposure_ev, -5.0..=5.0).show_value(false),
+            );
+            track_tooltip(&ev_resp, "EXPOSURE COMPENSATION (EV)");
+            if ev_resp.dragged() {
+                opts.hdr_dragging = true;
+            }
+            if ev_resp.changed() {
                 opts.hdr_dirty = true;
             }
         });
@@ -476,10 +602,14 @@ fn render_image_metadata_and_controls(
                     .color(p.sidebar_fg)
                     .strong(),
             );
-            if ui
-                .add(egui::Slider::new(&mut opts.gamma, 0.5..=3.5).show_value(false))
-                .changed()
-            {
+            let g_resp = ui.add(
+                egui::Slider::new(&mut opts.gamma, 0.5..=3.5).show_value(false),
+            );
+            track_tooltip(&g_resp, "DISPLAY GAMMA CURVE");
+            if g_resp.dragged() {
+                opts.hdr_dragging = true;
+            }
+            if g_resp.changed() {
                 opts.hdr_dirty = true;
             }
         });
@@ -487,7 +617,13 @@ fn render_image_metadata_and_controls(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             for mode in [ToneMapMode::Aces, ToneMapMode::Reinhard, ToneMapMode::Linear] {
-                if sidebar_toggle_chip(ui, mode.label(), opts.tonemap == mode, p) {
+                if sidebar_toggle_chip_tip(
+                    ui,
+                    mode.label(),
+                    opts.tonemap == mode,
+                    &format!("TONEMAP: {}", mode.label()),
+                    p,
+                ) {
                     opts.tonemap = mode;
                     opts.hdr_dirty = true;
                 }
@@ -503,7 +639,13 @@ fn render_image_metadata_and_controls(
                 ChannelView::Blue,
                 ChannelView::Luma,
             ] {
-                if sidebar_toggle_chip(ui, ch.label(), opts.channel == ch, p) {
+                if sidebar_toggle_chip_tip(
+                    ui,
+                    ch.label(),
+                    opts.channel == ch,
+                    &format!("CHANNEL VIEW: {}", ch.label()),
+                    p,
+                ) {
                     opts.channel = ch;
                     opts.hdr_dirty = true;
                 }
@@ -516,7 +658,53 @@ fn render_image_metadata_and_controls(
     ui.add_space(10.0);
 
     // -----------------------------------------------------------------
-    // INTERACTIVE LAYER VISIBILITY PANEL (PSD / ORA / KRA)
+    // FIGMA PROJECT & PAGE SWITCHER (PROJECTS > PAGES > LAYERS)
+    // -----------------------------------------------------------------
+    let mut switch_fig_page: Option<usize> = None;
+    if let Some(ref fdoc) = img.figma_doc {
+        ui.label(
+            egui::RichText::new(format!("PROJECT // {}", fdoc.project_name.to_uppercase()))
+                .size(10.0)
+                .color(p.sidebar_fg)
+                .strong(),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(format!("PAGES ({})", fdoc.pages.len()))
+                .size(10.0)
+                .color(p.sidebar_muted)
+                .strong(),
+        );
+        ui.add_space(5.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.y = 4.0;
+            for (pidx, pg) in fdoc.pages.iter().enumerate() {
+                let lbl = truncate_end(&pg.name.to_uppercase(), 18);
+                if sidebar_toggle_chip_tip(
+                    ui,
+                    &lbl,
+                    pidx == fdoc.active_page,
+                    &format!("OPEN PAGE: {}", pg.name),
+                    p,
+                ) {
+                    switch_fig_page = Some(pidx);
+                }
+            }
+        });
+        ui.add_space(8.0);
+        draw_heavy_rule(ui, p.sidebar_rule);
+        ui.add_space(10.0);
+    }
+    if let Some(pidx) = switch_fig_page {
+        img.switch_figma_page(pidx);
+        opts.texture_dirty = true;
+        opts.sphere_dirty = true;
+        opts.springs_initialized = false;
+    }
+
+    // -----------------------------------------------------------------
+    // INTERACTIVE LAYER VISIBILITY PANEL (PSD / ORA / KRA / FIGMA)
     // -----------------------------------------------------------------
     if img.has_layers() {
         let mut layers_changed = false;
@@ -581,16 +769,14 @@ fn render_image_metadata_and_controls(
                         p.sidebar_muted
                     },
                 );
-                if layer.toggleable
-                    && btn_resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(if layer.visible {
-                            "Hide layer"
-                        } else {
-                            "Show layer"
-                        })
-                        .clicked()
-                {
+                let btn_resp = btn_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if layer.toggleable {
+                    track_tooltip(
+                        &btn_resp,
+                        if layer.visible { "HIDE LAYER" } else { "SHOW LAYER" },
+                    );
+                }
+                if layer.toggleable && btn_resp.clicked() {
                     layer.visible = !layer.visible;
                     layers_changed = true;
                 }
@@ -641,8 +827,26 @@ fn render_image_metadata_and_controls(
         tagged_meta_row(ui, k, v, "[TX]", p);
     }
 
-    tagged_meta_row(ui, "FILE SIZE", &meta.size_human, "[SZ]", p);
+    tagged_meta_row(
+        ui,
+        "FILE SIZE",
+        &format!("{} ({} B)", meta.size_human, format_number(meta.size_bytes as usize)),
+        "[SZ]",
+        p,
+    );
+    tagged_meta_row(ui, "CREATED", &meta.created, "[CR]", p);
     tagged_meta_row(ui, "MODIFIED", &meta.modified, "[TS]", p);
+    tagged_meta_row(
+        ui,
+        "ACCESS / ENTROPY",
+        &format!(
+            "{} · {:.2} BITS/B",
+            if meta.read_only { "READ-ONLY" } else { "READ-WRITE" },
+            meta.entropy
+        ),
+        "[ST]",
+        p,
+    );
     tagged_meta_row(ui, "DIRECTORY", &meta.directory, "[DIR]", p);
 
     ui.label(
@@ -720,13 +924,23 @@ fn render_pdf_metadata_and_controls(
     let (pt_w, pt_h) = doc.current_page_pt;
     let mm_w = pt_w * 25.4 / 72.0;
     let mm_h = pt_h * 25.4 / 72.0;
+    let paper = detect_paper_format(mm_w, mm_h);
     tagged_meta_row(
         ui,
         "PAGE SIZE",
-        &format!("{:.0} × {:.0} PT ({:.0} × {:.0} MM)", pt_w, pt_h, mm_w, mm_h),
+        &format!("{} · {:.0} × {:.0} MM ({:.1} × {:.1} IN)", paper, mm_w, mm_h, pt_w / 72.0, pt_h / 72.0),
         "[DIM]",
         p,
     );
+    if doc.cached_width > 0 && doc.cached_height > 0 {
+        tagged_meta_row(
+            ui,
+            "RENDER BUFFER",
+            &format!("{} × {} PX ({:.1}× SCALE)", doc.cached_width, doc.cached_height, opts.render_scale),
+            "[PX]",
+            p,
+        );
+    }
 
     // -----------------------------------------------------------------
     // PDF THEME COLOR FILTER
@@ -830,8 +1044,26 @@ fn render_pdf_metadata_and_controls(
     draw_heavy_rule(ui, p.sidebar_rule);
     ui.add_space(10.0);
 
-    tagged_meta_row(ui, "FILE SIZE", &meta.size_human, "[SZ]", p);
+    tagged_meta_row(
+        ui,
+        "FILE SIZE",
+        &format!("{} ({} B)", meta.size_human, format_number(meta.size_bytes as usize)),
+        "[SZ]",
+        p,
+    );
+    tagged_meta_row(ui, "CREATED", &meta.created, "[CR]", p);
     tagged_meta_row(ui, "MODIFIED", &meta.modified, "[TS]", p);
+    tagged_meta_row(
+        ui,
+        "ACCESS / ENTROPY",
+        &format!(
+            "{} · {:.2} BITS/B",
+            if meta.read_only { "READ-ONLY" } else { "READ-WRITE" },
+            meta.entropy
+        ),
+        "[ST]",
+        p,
+    );
     tagged_meta_row(ui, "DIRECTORY", &meta.directory, "[DIR]", p);
 
     ui.label(
@@ -952,9 +1184,43 @@ fn render_metadata_fields(
         );
     });
     draw_tagged_subrule(ui, "[CNT]", p);
+    let read_mins = ((meta.word_count as f32 / 200.0).ceil() as usize).max(1);
+    tagged_meta_row(
+        ui,
+        "WORDS / READ TIME",
+        &format!("{} WORDS (~{} MIN)", format_number(meta.word_count), read_mins),
+        "[WRD]",
+        p,
+    );
+    tagged_meta_row(
+        ui,
+        "NON-EMPTY / MAX LINE",
+        &format!("{} LINES · {} CHARS MAX", format_number(meta.non_empty_lines), meta.max_line_len),
+        "[LEN]",
+        p,
+    );
+    tagged_meta_row(ui, "INDENTATION", &meta.indent_style, "[IND]", p);
 
-    tagged_meta_row(ui, "FILE SIZE", &meta.size_human, "[SZ]", p);
+    tagged_meta_row(
+        ui,
+        "FILE SIZE",
+        &format!("{} ({} B)", meta.size_human, format_number(meta.size_bytes as usize)),
+        "[SZ]",
+        p,
+    );
+    tagged_meta_row(ui, "CREATED", &meta.created, "[CR]", p);
     tagged_meta_row(ui, "MODIFIED", &meta.modified, "[TS]", p);
+    tagged_meta_row(
+        ui,
+        "ACCESS / ENTROPY",
+        &format!(
+            "{} · {:.2} BITS/B",
+            if meta.read_only { "READ-ONLY" } else { "READ-WRITE" },
+            meta.entropy
+        ),
+        "[ST]",
+        p,
+    );
     tagged_meta_row(ui, "DIRECTORY", &meta.directory, "[DIR]", p);
 
     ui.label(
@@ -1098,4 +1364,541 @@ fn truncate_end(s: &str, max_chars: usize) -> String {
         let head: String = s.chars().take(max_chars.saturating_sub(1)).collect();
         format!("{}…", head)
     }
+}
+
+fn sidebar_toggle_chip_tip(
+    ui: &mut Ui,
+    label: &str,
+    active: bool,
+    tip: &str,
+    p: &Palette,
+) -> bool {
+    let (fill, fg) = if active {
+        (p.sidebar_fg, p.sidebar_bg)
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(0x09, 0x09, 0x09, 26),
+            p.sidebar_fg,
+        )
+    };
+    let btn = egui::Button::new(
+        egui::RichText::new(label)
+            .monospace()
+            .size(10.0)
+            .color(fg)
+            .strong(),
+    )
+    .fill(fill)
+    .stroke(Stroke::new(1.0, p.sidebar_fg))
+    .corner_radius(CornerRadius::same(6));
+    let resp = ui
+        .add(btn)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    track_tooltip(&resp, tip);
+    resp.clicked()
+}
+
+fn simplify_ratio(w: u32, h: u32) -> (u32, u32) {
+    if w == 0 || h == 0 {
+        return (0, 0);
+    }
+    let mut a = w;
+    let mut b = h;
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    (w / a, h / a)
+}
+
+fn detect_paper_format(mm_w: f32, mm_h: f32) -> &'static str {
+    let (s, l) = if mm_w <= mm_h { (mm_w, mm_h) } else { (mm_h, mm_w) };
+    if (s - 210.0).abs() < 4.0 && (l - 297.0).abs() < 4.0 {
+        "A4"
+    } else if (s - 215.9).abs() < 4.0 && (l - 279.4).abs() < 4.0 {
+        "US LETTER"
+    } else if (s - 297.0).abs() < 5.0 && (l - 420.0).abs() < 5.0 {
+        "A3"
+    } else if (s - 148.0).abs() < 4.0 && (l - 210.0).abs() < 4.0 {
+        "A5"
+    } else if (l / s.max(1.0) - 16.0 / 9.0).abs() < 0.05 {
+        "16:9 SLIDE"
+    } else {
+        "CUSTOM"
+    }
+}
+
+
+/// Dedicated Inspector view for 3D Models, Scenes, Animations, Skeletons & Full-Color Gaussian Splats.
+#[allow(clippy::too_many_arguments)]
+fn render_model3d_metadata_and_controls(
+    ui: &mut Ui,
+    meta: &FileMetadata,
+    format: &FileFormat,
+    model: &mut LoadedModel3D,
+    opts: &mut Model3DViewOptions,
+    p: &Palette,
+) {
+    // 1. 3D Shading & Render Modes
+    section_label(ui, "3D SHADING MODE", p);
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+        for mode in ShadingMode::ALL {
+            let active = opts.shading == mode;
+            let tip = match mode {
+                ShadingMode::Textured => "LIT TEXTURED / VERTEX COLOR SHADING",
+                ShadingMode::Solid => "STUDIO CLAY SOLID SHADING",
+                ShadingMode::Wireframe => "WIREFRAME EDGE VIEW",
+                ShadingMode::XRay => "TRANSLUCENT X-RAY FRESNEL VIEW",
+                ShadingMode::Points => "VERTEX / SPLAT POINT CLOUD",
+                ShadingMode::SkeletonOnly => "SHOW SKELETON & BONES ONLY",
+            };
+            if sidebar_toggle_chip_tip(ui, mode.label(), active, tip, p) {
+                opts.shading = mode;
+                opts.dirty = true;
+                ui.ctx().request_repaint();
+            }
+        }
+    });
+    ui.add_space(6.0);
+
+    // Projection & Ortho Rotate Controls
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+        if sidebar_toggle_chip_tip(
+            ui,
+            if opts.orthographic { "ORTHOGRAPHIC" } else { "PERSPECTIVE" },
+            opts.orthographic,
+            "TOGGLE ORTHOGRAPHIC / PERSPECTIVE CAMERA",
+            p,
+        ) {
+            opts.orthographic = !opts.orthographic;
+            opts.dirty = true;
+            ui.ctx().request_repaint();
+        }
+        if sidebar_toggle_chip_tip(
+            ui,
+            &format!("{} -90°", egui_phosphor::regular::ARROW_COUNTER_CLOCKWISE),
+            false,
+            "ROTATE VIEW ANTICLOCKWISE 90°",
+            p,
+        ) {
+            opts.rotate_roll_90(false);
+            ui.ctx().request_repaint();
+        }
+        if sidebar_toggle_chip_tip(
+            ui,
+            &format!("{} +90°", egui_phosphor::regular::ARROW_CLOCKWISE),
+            false,
+            "ROTATE VIEW CLOCKWISE 90°",
+            p,
+        ) {
+            opts.rotate_roll_90(true);
+            ui.ctx().request_repaint();
+        }
+    });
+
+    // Anti-Aliasing (2x SSAA) & Auto Angle-Based Smoothing Controls
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+        if sidebar_toggle_chip_tip(
+            ui,
+            if opts.anti_aliasing { "AA 2× SSAA: ON" } else { "AA 2× SSAA: OFF" },
+            opts.anti_aliasing,
+            "TOGGLE 2× SUPERSAMPLED ANTI-ALIASING",
+            p,
+        ) {
+            opts.anti_aliasing = !opts.anti_aliasing;
+            opts.dirty = true;
+            ui.ctx().request_repaint();
+        }
+        if !model.meshes.is_empty() {
+            if sidebar_toggle_chip_tip(
+                ui,
+                if opts.auto_smooth { "AUTO-SMOOTH: ON" } else { "AUTO-SMOOTH: OFF" },
+                opts.auto_smooth,
+                "TOGGLE ANGLE-BASED CREASE SMOOTHING",
+                p,
+            ) {
+                opts.auto_smooth = !opts.auto_smooth;
+                if opts.auto_smooth {
+                    model.apply_auto_smooth(opts.auto_smooth_angle);
+                } else {
+                    model.clear_auto_smooth();
+                }
+                opts.dirty = true;
+                ui.ctx().request_repaint();
+            }
+        }
+    });
+    if opts.auto_smooth && !model.meshes.is_empty() {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("SMOOTH ANGLE  {:.0}°", opts.auto_smooth_angle))
+                    .monospace()
+                    .size(9.5)
+                    .color(p.sidebar_fg)
+                    .strong(),
+            );
+        });
+        let ang_resp = ui.add(
+            egui::Slider::new(&mut opts.auto_smooth_angle, 0.0..=180.0)
+                .show_value(false)
+                .step_by(1.0),
+        );
+        track_tooltip(&ang_resp, "CREASE ANGLE THRESHOLD FOR AUTO-SMOOTH NORMALS");
+        if ang_resp.changed() {
+            model.apply_auto_smooth(opts.auto_smooth_angle);
+            opts.dirty = true;
+            ui.ctx().request_repaint();
+        }
+    }
+
+    if model.is_gaussian_splat() {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("SPLAT SIZE  {:.2}×", opts.splat_size_scale))
+                    .monospace()
+                    .size(9.5)
+                    .color(p.sidebar_fg)
+                    .strong(),
+            );
+        });
+        let resp = ui.add(
+            egui::Slider::new(&mut opts.splat_size_scale, 0.35..=2.5)
+                .show_value(false)
+                .step_by(0.05),
+        );
+        track_tooltip(&resp, "ADJUST GAUSSIAN SPLAT RADIUS");
+        if resp.changed() {
+            opts.dirty = true;
+            ui.ctx().request_repaint();
+        }
+    }
+
+    draw_tagged_rule(ui, "3D", p);
+
+    // 2. Embedded Animations (play one at a time + Skeleton Only quick toggle)
+    if !model.animations.is_empty() {
+        section_label(
+            ui,
+            &format!("EMBEDDED ANIMATIONS ({})", model.animations.len()),
+            p,
+        );
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+            let play_lbl = if opts.anim_playing {
+                format!("{} PAUSE", egui_phosphor::regular::PAUSE)
+            } else {
+                format!("{} PLAY", egui_phosphor::regular::PLAY)
+            };
+            if sidebar_toggle_chip_tip(ui, &play_lbl, opts.anim_playing, "PLAY OR PAUSE ANIMATION", p) {
+                opts.anim_playing = !opts.anim_playing;
+                ui.ctx().request_repaint();
+            }
+            if sidebar_toggle_chip_tip(ui, "LOOP", opts.anim_loop, "LOOP ACTIVE ANIMATION", p) {
+                opts.anim_loop = !opts.anim_loop;
+            }
+            let skel_active = opts.shading == ShadingMode::SkeletonOnly;
+            if sidebar_toggle_chip_tip(
+                ui,
+                "SKELETON ONLY",
+                skel_active,
+                "HIDE MESH AND SHOW ANIMATED BONES ONLY",
+                p,
+            ) {
+                opts.shading = if skel_active {
+                    ShadingMode::Textured
+                } else {
+                    ShadingMode::SkeletonOnly
+                };
+                opts.dirty = true;
+                ui.ctx().request_repaint();
+            }
+        });
+
+        // Timeline scrubber for active clip
+        if let Some(aidx) = opts.active_anim {
+            if let Some(clip) = model.animations.get(aidx) {
+                let dur = clip.duration.max(0.01);
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!("TIME  {:.2}s / {:.2}s", opts.anim_time, dur))
+                        .monospace()
+                        .size(9.5)
+                        .color(p.sidebar_fg),
+                );
+                let scrub = ui.add(
+                    egui::Slider::new(&mut opts.anim_time, 0.0..=dur)
+                        .show_value(false),
+                );
+                track_tooltip(&scrub, "SCRUB ANIMATION TIMELINE");
+                if scrub.changed() {
+                    opts.dirty = true;
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+
+        // Speed presets
+        ui.horizontal(|ui| {
+            for spd in [0.25f32, 0.5, 1.0, 2.0] {
+                let active = (opts.anim_speed - spd).abs() < 0.01;
+                if sidebar_toggle_chip_tip(
+                    ui,
+                    &format!("{}×", spd),
+                    active,
+                    "ANIMATION PLAYBACK SPEED",
+                    p,
+                ) {
+                    opts.anim_speed = spd;
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+        // Clip selector list (one animation at a time)
+        for (ai, clip) in model.animations.iter().enumerate() {
+            let selected = opts.active_anim == Some(ai);
+            let lbl = format!("{}  ({:.1}s)", clip.name.to_uppercase(), clip.duration);
+            if sidebar_toggle_chip_tip(
+                ui,
+                &lbl,
+                selected,
+                "PLAY THIS ANIMATION CLIP",
+                p,
+            ) {
+                opts.active_anim = Some(ai);
+                opts.anim_time = 0.0;
+                opts.anim_playing = true;
+                opts.dirty = true;
+                ui.ctx().request_repaint();
+            }
+            ui.add_space(3.0);
+        }
+        draw_tagged_rule(ui, "ANM", p);
+    }
+
+    // 3. Loaded & Auto-Detected Nearby Folder Textures
+    if !model.textures.is_empty() || !model.nearby_textures.is_empty() {
+        section_label(
+            ui,
+            &format!(
+                "TEXTURES ({} LOADED · {} NEARBY)",
+                model.textures.len(),
+                model.nearby_textures.len()
+            ),
+            p,
+        );
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+            if sidebar_toggle_chip_tip(
+                ui,
+                "DEFAULT",
+                opts.override_tex.is_none(),
+                "USE MODEL'S DEFAULT MATERIAL TEXTURES",
+                p,
+            ) {
+                opts.override_tex = None;
+                opts.dirty = true;
+                ui.ctx().request_repaint();
+            }
+            for (ti, tex) in model.textures.iter().enumerate() {
+                let active = opts.override_tex == Some(ti);
+                let short = if tex.name.len() > 16 {
+                    format!("{}…", &tex.name[..15])
+                } else {
+                    tex.name.clone()
+                };
+                if sidebar_toggle_chip_tip(
+                    ui,
+                    &short.to_uppercase(),
+                    active,
+                    &format!("APPLY TEXTURE {} ({}×{})", tex.name, tex.width, tex.height),
+                    p,
+                ) {
+                    opts.override_tex = Some(ti);
+                    opts.shading = ShadingMode::Textured;
+                    opts.dirty = true;
+                    ui.ctx().request_repaint();
+                }
+            }
+        });
+
+        if !model.nearby_textures.is_empty() {
+            ui.add_space(4.0);
+            let mut apply_path: Option<PathBuf> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                for tp in model.nearby_textures.iter().take(12) {
+                    let fname = tp
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("tex");
+                    let short = if fname.len() > 15 {
+                        format!("{}…", &fname[..14])
+                    } else {
+                        fname.to_string()
+                    };
+                    if sidebar_toggle_chip_tip(
+                        ui,
+                        &format!("+ {}", short.to_uppercase()),
+                        false,
+                        &format!("LOAD & APPLY NEARBY TEXTURE: {}", tp.display()),
+                        p,
+                    ) {
+                        apply_path = Some(tp.clone());
+                    }
+                }
+            });
+            if let Some(tp) = apply_path {
+                if let Some(tid) = model.load_external_texture(&tp) {
+                    opts.override_tex = Some(tid);
+                    opts.shading = ShadingMode::Textured;
+                    opts.dirty = true;
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        draw_tagged_rule(ui, "TEX", p);
+    }
+
+    // 4. Rich 3D Technical Telemetry
+    meta_field(ui, "FILE NAME", &meta.file_name.to_uppercase(), "FN", p);
+    meta_field(ui, "FILE TYPE", &format.type_label(&meta.extension), "FT", p);
+
+    if model.is_gaussian_splat() {
+        meta_two_col(
+            ui,
+            "GAUSSIAN SPLATS",
+            &format_number(model.splats.len()),
+            "COLOR SPACE",
+            "FULL RGB (SH-DC)",
+            "GS",
+            p,
+        );
+    } else {
+        meta_two_col(
+            ui,
+            "VERTICES",
+            &format_number(model.total_vertices()),
+            "TRIANGLES",
+            &format_number(model.total_triangles()),
+            "GEO",
+            p,
+        );
+        meta_two_col(
+            ui,
+            "SUB-MESHES",
+            &model.meshes.len().to_string(),
+            "MATERIALS",
+            &model.materials.len().to_string(),
+            "MAT",
+            p,
+        );
+    }
+
+    if model.has_skeleton() || !model.animations.is_empty() {
+        meta_two_col(
+            ui,
+            "BONES / NODES",
+            &model.bone_count().to_string(),
+            "ANIM CLIPS",
+            &model.animations.len().to_string(),
+            "RIG",
+            p,
+        );
+    }
+
+    let dx = (model.bounds_max[0] - model.bounds_min[0]).abs();
+    let dy = (model.bounds_max[1] - model.bounds_min[1]).abs();
+    let dz = (model.bounds_max[2] - model.bounds_min[2]).abs();
+    meta_field(
+        ui,
+        "BOUNDING BOX (W × H × D)",
+        &format!("{:.2} × {:.2} × {:.2}", dx, dy, dz),
+        "BOX",
+        p,
+    );
+
+    for (k, v) in &model.extra_notes {
+        meta_field(ui, k, v, "3D", p);
+    }
+
+    meta_two_col(
+        ui,
+        "FILE SIZE",
+        &meta.size_human,
+        "EXACT BYTES",
+        &format_number(meta.size_bytes as usize),
+        "SZ",
+        p,
+    );
+    meta_two_col(
+        ui,
+        "MODIFIED",
+        &meta.modified,
+        "ENTROPY",
+        &format!("{:.2} b/B", meta.entropy),
+        "TM",
+        p,
+    );
+    meta_field(ui, "DIRECTORY", &meta.directory, "DIR", p);
+    meta_hash(ui, "SHA-256", &meta.sha256, p);
+}
+
+fn section_label(ui: &mut Ui, label: &str, p: &Palette) {
+    ui.label(
+        egui::RichText::new(label)
+            .size(10.0)
+            .color(p.sidebar_muted)
+            .strong(),
+    );
+}
+
+fn draw_tagged_rule(ui: &mut Ui, tag: &str, p: &Palette) {
+    draw_tagged_subrule(ui, &format!("[{}]", tag), p);
+}
+
+fn meta_field(ui: &mut Ui, label: &str, value: &str, tag: &str, p: &Palette) {
+    tagged_meta_row(ui, label, value, tag, p);
+}
+
+fn meta_two_col(
+    ui: &mut Ui,
+    label_a: &str,
+    value_a: &str,
+    label_b: &str,
+    value_b: &str,
+    tag: &str,
+    p: &Palette,
+) {
+    ui.columns(2, |cols| {
+        cols[0].label(egui::RichText::new(label_a).size(9.5).color(p.sidebar_muted));
+        cols[0].label(
+            egui::RichText::new(value_a)
+                .size(11.5)
+                .color(p.sidebar_fg)
+                .strong(),
+        );
+        cols[1].label(egui::RichText::new(label_b).size(9.5).color(p.sidebar_muted));
+        cols[1].label(
+            egui::RichText::new(value_b)
+                .size(11.5)
+                .color(p.sidebar_fg)
+                .strong(),
+        );
+    });
+    draw_tagged_subrule(ui, &format!("[{}]", tag), p);
+}
+
+fn meta_hash(ui: &mut Ui, label: &str, hash: &str, p: &Palette) {
+    tagged_meta_row(ui, label, &truncate_end(hash, 32), "HASH", p);
 }

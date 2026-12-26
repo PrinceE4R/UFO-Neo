@@ -2,7 +2,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2,
 };
 
-/// Fast, snappy Apple-style damped spring (inspired by iOS/macOS spring physics, tuned faster for desktop).
+/// Fast, snappy Apple-style damped spring (inspired by iOS/macOS spring physics, tuned for high-FPS desktop).
 #[derive(Debug, Clone, Copy)]
 pub struct SpringF32 {
     pub value: f32,
@@ -23,14 +23,14 @@ impl SpringF32 {
         }
     }
 
-    /// Snappy desktop spring (~180ms settle, zero sluggishness).
+    /// Snappy high-refresh desktop spring (~110ms settle, critically damped, zero sluggishness).
     pub fn snappy(initial: f32) -> Self {
-        Self::new(initial, 520.0, 42.0)
+        Self::new(initial, 780.0, 54.0)
     }
 
-    /// Slightly bouncy spring for UI overlays (like Chrome/macOS top-edge HUD).
+    /// Slightly lively spring for UI overlays (like Chrome/macOS top-edge HUD).
     pub fn lively(initial: f32) -> Self {
-        Self::new(initial, 480.0, 32.0)
+        Self::new(initial, 640.0, 42.0)
     }
 
     pub fn snap(&mut self, v: f32) {
@@ -39,10 +39,10 @@ impl SpringF32 {
         self.velocity = 0.0;
     }
 
-    /// Advance spring using sub-stepped semi-implicit Euler so it stays stable at any refresh rate.
+    /// Advance spring using sub-stepped semi-implicit Euler so it stays stable at any refresh rate (60–240Hz+).
     /// Returns `true` if still animating (caller should request repaint).
     pub fn step(&mut self, dt: f32) -> bool {
-        let dt = dt.clamp(0.0005, 0.05);
+        let dt = dt.clamp(0.0005, 0.033);
         let substeps = 4;
         let h = dt / substeps as f32;
 
@@ -53,7 +53,7 @@ impl SpringF32 {
             self.value += self.velocity * h;
         }
 
-        if (self.value - self.target).abs() < 0.0008 && self.velocity.abs() < 0.004 {
+        if (self.value - self.target).abs() < 0.002 && self.velocity.abs() < 0.01 {
             self.value = self.target;
             self.velocity = 0.0;
             false
@@ -78,7 +78,7 @@ impl SpringVec2 {
     }
 
     pub fn snappy(initial: Vec2) -> Self {
-        Self::new(initial, 520.0, 42.0)
+        Self::new(initial, 780.0, 54.0)
     }
 
     pub fn value(&self) -> Vec2 {
@@ -119,8 +119,8 @@ impl Default for CursorTooltipState {
     fn default() -> Self {
         Self {
             text: None,
-            pos: SpringVec2::new(Vec2::ZERO, 640.0, 44.0),
-            alpha: SpringF32::new(0.0, 520.0, 38.0),
+            pos: SpringVec2::new(Vec2::ZERO, 820.0, 52.0),
+            alpha: SpringF32::new(0.0, 720.0, 48.0),
             initialized: false,
         }
     }
@@ -155,7 +155,7 @@ pub fn render_cursor_tooltip(
     fg: Color32,
     accent: Color32,
 ) {
-    let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.05);
+    let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.033);
     let active_text: Option<String> = ctx
         .data(|d| d.get_temp::<Option<String>>(egui::Id::new(TOOLTIP_ID_KEY)))
         .flatten();

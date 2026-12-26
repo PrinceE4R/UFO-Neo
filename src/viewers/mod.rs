@@ -1,13 +1,17 @@
+pub mod figma_decode;
 pub mod html;
 pub mod image_decode;
 pub mod image_viewer;
 pub mod log_viewer;
 pub mod markdown;
 pub mod markup;
+pub mod model3d_decode;
+pub mod model3d_viewer;
 pub mod pdf_viewer;
 pub mod rtf;
 pub mod structured;
 pub mod text_common;
+pub mod vector_decode;
 
 use crate::detector::{FileFormat, TextKind};
 use crate::image_cache::ImageCache;
@@ -107,6 +111,17 @@ pub fn render_document_body(
             });
             ViewerAction::default()
         }
+        FileFormat::Model3D { format_name, .. } => {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{} — 3D scene data unavailable", format_name))
+                        .monospace()
+                        .size(13.0)
+                        .color(p.text_secondary),
+                );
+            });
+            ViewerAction::default()
+        }
         FileFormat::Pdf => {
             ui.centered_and_justified(|ui| {
                 ui.label(
@@ -158,7 +173,7 @@ pub fn render_document_body(
                             );
                             ui.add_space(12.0);
                             ui.label(
-                                egui::RichText::new("Active Engines: Phase 1 (Text, HTML, Markup & Code) + Phase 2 (Raster Images, PSD/ORA Layers, EXR/HDR 3D View & Camera RAW).")
+                                egui::RichText::new("Active Engines: Phase 1 (Text & HTML) · Phase 2 (Raster, PSD/ORA Layers & 3D HDR) · Phase 3 (Themed PDF) · Phase 4 (SVG/AI/EPS/Vector & Design) · Phase 5 (3D Models, Animations & Gaussian Splats).")
                                     .size(11.5)
                                     .monospace()
                                     .color(p.text_muted),

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500" width="800" height="500">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#09090B"/>
+      <stop offset="100%" stop-color="#141812"/>
+    </linearGradient>
+    <linearGradient id="beam" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#C8FD01" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#C8FD01" stop-opacity="0.0"/>
+    </linearGradient>
+  </defs>
+  <rect width="800" height="500" rx="24" fill="url(#bg)"/>
+  <g stroke="#242920" stroke-width="1">
+    <line x1="0" y1="100" x2="800" y2="100"/>
+    <line x1="0" y1="200" x2="800" y2="200"/>
+    <line x1="0" y1="300" x2="800" y2="300"/>
+    <line x1="0" y1="400" x2="800" y2="400"/>
+    <line x1="200" y1="0" x2="200" y2="500"/>
+    <line x1="400" y1="0" x2="400" y2="500"/>
+    <line x1="600" y1="0" x2="600" y2="500"/>
+  </g>
+  <polygon points="325,215 475,215 580,455 220,455" fill="url(#beam)"/>
+  <ellipse cx="400" cy="185" rx="135" ry="34" fill="#1E241C" stroke="#C8FD01" stroke-width="4"/>
+  <path d="M 330 175 C 330 115, 470 115, 470 175 Z" fill="#C8FD01" fill-opacity="0.22" stroke="#C8FD01" stroke-width="3"/>
+  <circle cx="330" cy="185" r="7" fill="#C8FD01"/>
+  <circle cx="400" cy="193" r="8" fill="#C8FD01"/>
+  <circle cx="470" cy="185" r="7" fill="#C8FD01"/>
+  <rect x="44" y="36" width="210" height="32" rx="16" fill="#C8FD01"/>
+  <text x="149" y="57" font-family="sans-serif" font-size="13" font-weight="bold" fill="#090909" text-anchor="middle">UFO-NEO // VECTOR SVG</text>
+  <text x="400" y="472" font-family="monospace" font-size="14" fill="#A0A89C" text-anchor="middle">RESVG 0.47 HI-DPI SCALABLE VECTOR TEST</text>
+</svg>

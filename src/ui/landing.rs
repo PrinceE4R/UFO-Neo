@@ -31,7 +31,7 @@ pub fn render_landing(
         ui.add_space(6.0);
         ui.label(
             egui::RichText::new(
-                "PHASE 3  //  WGPU ENGINE · TEXT, IMAGES, 3D HDR & THEMED PDF VIEWER",
+                "PHASE 5  //  WGPU ENGINE · TEXT, RASTER/HDR, VECTOR/DESIGN & THEMED PDF",
             )
             .monospace()
             .size(11.0)
@@ -47,23 +47,14 @@ pub fn render_landing(
         if ui.is_rect_visible(rect) {
             let painter = ui.painter();
             painter.rect_filled(rect, CornerRadius::same(14), p.bg_surface);
-            if let Some(pointer) = ui.ctx().input(|i| i.pointer.hover_pos()) {
-                if rect.contains(pointer) {
-                    let clipped = painter.with_clip_rect(rect);
-                    clipped.circle_filled(
-                        pointer,
-                        115.0,
-                        egui::Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 14),
-                    );
-                    clipped.circle_filled(
-                        pointer,
-                        56.0,
-                        egui::Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 20),
-                    );
-                    ui.ctx().request_repaint();
-                }
-            }
-            paint_dashed_rect(painter, rect, 8.0, 6.0, Stroke::new(1.5, p.border_strong));
+            paint_dashed_rounded_rect(
+                painter,
+                rect,
+                14.0,
+                8.0,
+                6.0,
+                Stroke::new(1.5, p.border_strong),
+            );
 
             // Crisp Phosphor upload icon
             painter.text(
@@ -150,8 +141,18 @@ pub fn render_landing(
 
         ui.add_space(24.0);
 
-        let row1 = ["PDF (THEMED FILTER)", "PNG / JPG / AVIF / JXL", "PSD / ORA / KRA LAYERS", "EXR / HDR 3D VIEW"];
-        let row2 = ["MARKDOWN / MDX / HTML", "RTF / TEX / RST / ORG", "LOGS / NFO / EML / VCF", "SOURCE CODE"];
+        let row1 = [
+            "SVG / SVGZ / AI / EPS / PS",
+            "SKETCH / FIG / CDR / AFFINITY",
+            "ICNS / CUR / ANI / XPM / EMF",
+            "PDF (THEMED FILTER)",
+        ];
+        let row2 = [
+            "PNG / JPG / AVIF / JXL",
+            "PSD / ORA / KRA / EXR 3D",
+            "MARKDOWN / HTML / RTF / TEX",
+            "LOGS / EML / SOURCE CODE",
+        ];
 
         for row in [row1, row2] {
             let approx_w: f32 = row
@@ -173,26 +174,103 @@ pub fn render_landing(
     actions
 }
 
-fn paint_dashed_rect(painter: &egui::Painter, rect: Rect, dash: f32, gap: f32, stroke: Stroke) {
+/// Draw a continuous dashed rounded-rectangle border that wraps smoothly around all 4 rounded corners.
+fn paint_dashed_rounded_rect(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    dash: f32,
+    gap: f32,
+    stroke: Stroke,
+) {
     let inset = rect.shrink(1.0);
-    let mut x = inset.left() + 10.0;
-    while x < inset.right() - 10.0 {
-        let x2 = (x + dash).min(inset.right() - 10.0);
-        painter.line_segment([Pos2::new(x, inset.top()), Pos2::new(x2, inset.top())], stroke);
-        painter.line_segment(
-            [Pos2::new(x, inset.bottom()), Pos2::new(x2, inset.bottom())],
-            stroke,
-        );
-        x += dash + gap;
+    let r = radius
+        .min(inset.width() * 0.5)
+        .min(inset.height() * 0.5)
+        .max(1.0);
+
+    // Build a dense closed polyline tracing the entire rounded rectangle perimeter clockwise
+    let arc_steps = 10usize;
+    let mut poly: Vec<Pos2> = Vec::with_capacity(arc_steps * 4 + 5);
+
+    let push_arc = |pts: &mut Vec<Pos2>, cx: f32, cy: f32, a0: f32, a1: f32| {
+        for i in 0..=arc_steps {
+            let t = i as f32 / arc_steps as f32;
+            let a = a0 + (a1 - a0) * t;
+            pts.push(Pos2::new(cx + r * a.cos(), cy + r * a.sin()));
+        }
+    };
+
+    use std::f32::consts::{FRAC_PI_2, PI};
+    // Top-right corner (-PI/2 -> 0)
+    push_arc(&mut poly, inset.right() - r, inset.top() + r, -FRAC_PI_2, 0.0);
+    // Bottom-right corner (0 -> PI/2)
+    push_arc(&mut poly, inset.right() - r, inset.bottom() - r, 0.0, FRAC_PI_2);
+    // Bottom-left corner (PI/2 -> PI)
+    push_arc(&mut poly, inset.left() + r, inset.bottom() - r, FRAC_PI_2, PI);
+    // Top-left corner (PI -> 3*PI/2)
+    push_arc(
+        &mut poly,
+        inset.left() + r,
+        inset.top() + r,
+        PI,
+        PI + FRAC_PI_2,
+    );
+    // Close back to start of top edge
+    if let Some(&first) = poly.first() {
+        poly.push(first);
     }
-    let mut y = inset.top() + 10.0;
-    while y < inset.bottom() - 10.0 {
-        let y2 = (y + dash).min(inset.bottom() - 10.0);
-        painter.line_segment([Pos2::new(inset.left(), y), Pos2::new(inset.left(), y2)], stroke);
-        painter.line_segment(
-            [Pos2::new(inset.right(), y), Pos2::new(inset.right(), y2)],
-            stroke,
-        );
-        y += dash + gap;
+
+    // Walk perimeter by arc-length and emit crisp dash polylines
+    let period = (dash + gap).max(2.0);
+    let mut dist = 0.0f32;
+    let mut current_dash: Vec<Pos2> = Vec::new();
+
+    for seg in poly.windows(2) {
+        let p0 = seg[0];
+        let p1 = seg[1];
+        let seg_len = p0.distance(p1);
+        if seg_len < 1e-4 {
+            continue;
+        }
+        let dir = (p1 - p0) / seg_len;
+        let mut t = 0.0f32;
+
+        while t < seg_len {
+            let phase = dist % period;
+            let in_dash = phase < dash;
+            let remain_in_phase = if in_dash {
+                dash - phase
+            } else {
+                period - phase
+            };
+            let step = remain_in_phase.min(seg_len - t);
+            let a = p0 + dir * t;
+            let b = p0 + dir * (t + step);
+
+            if in_dash {
+                if current_dash.is_empty() {
+                    current_dash.push(a);
+                }
+                current_dash.push(b);
+                if (phase + step) >= dash - 1e-3 {
+                    if current_dash.len() >= 2 {
+                        painter.add(egui::Shape::line(
+                            std::mem::take(&mut current_dash),
+                            stroke,
+                        ));
+                    } else {
+                        current_dash.clear();
+                    }
+                }
+            }
+
+            t += step;
+            dist += step;
+        }
+    }
+
+    if current_dash.len() >= 2 {
+        painter.add(egui::Shape::line(current_dash, stroke));
     }
 }

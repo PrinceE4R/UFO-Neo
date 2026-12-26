@@ -214,7 +214,7 @@ pub fn render_pdf_viewer(
     fullscreen: bool,
     p: &Palette,
 ) {
-    let dt = ui.ctx().input(|i| i.unstable_dt).clamp(0.001, 0.05);
+    let dt = ui.ctx().input(|i| i.unstable_dt).clamp(0.001, 0.033);
 
     if doc.page_count > 0 && opts.current_page >= doc.page_count {
         opts.current_page = doc.page_count - 1;
@@ -346,13 +346,30 @@ pub fn render_pdf_viewer(
         PdfScaleMode::Free => {}
     }
 
-    // Smooth scroll zoom (toward cursor) & smooth spring pan
+    // Native Touchpad pinch-to-zoom, two-finger scroll pan & Ctrl+Scroll zoom (toward cursor)
     if resp.hovered() {
-        let (scroll_delta, ctrl_held) = ui
-            .ctx()
-            .input(|i| (i.raw_scroll_delta, i.modifiers.command || i.modifiers.ctrl));
-        if scroll_delta.y.abs() > 0.1 || scroll_delta.x.abs() > 0.1 {
-            if ctrl_held || opts.scale_mode == PdfScaleMode::Fit {
+        let (zoom_d, scroll_delta, ctrl_held) = ui.ctx().input(|i| {
+            (
+                i.zoom_delta(),
+                i.smooth_scroll_delta,
+                i.modifiers.command || i.modifiers.ctrl,
+            )
+        });
+        if (zoom_d - 1.0).abs() > 0.001 {
+            let old_target = opts.zoom_spring.target.max(0.001);
+            let new_target = (old_target * zoom_d).clamp(0.1, 10.0);
+            opts.scale_mode = PdfScaleMode::Free;
+            opts.zoom_spring.target = new_target;
+
+            if let Some(pointer) = resp.hover_pos() {
+                let rel = pointer - (canvas_rect.center() + opts.pan_spring.target());
+                let ratio = new_target / old_target;
+                let new_pan = opts.pan_spring.target() - rel * (ratio - 1.0);
+                opts.pan_spring.set_target(new_pan);
+            }
+            ui.ctx().request_repaint();
+        } else if scroll_delta.y.abs() > 0.1 || scroll_delta.x.abs() > 0.1 {
+            if ctrl_held || (opts.scale_mode == PdfScaleMode::Fit && scroll_delta.x.abs() < 0.1) {
                 let factor = (1.0 + scroll_delta.y * 0.0022).clamp(0.70, 1.45);
                 let old_target = opts.zoom_spring.target.max(0.001);
                 let new_target = (old_target * factor).clamp(0.1, 10.0);
@@ -374,20 +391,24 @@ pub fn render_pdf_viewer(
         }
     }
 
-    // Drag pan with silky momentum fling on release
-    if resp.dragged_by(egui::PointerButton::Primary) {
+    // 1:1 locked drag pan (Left-Click, Middle-Click scroll-wheel hold, or Alt+Left-Click) + inertial fling
+    let pdf_dragged = resp.dragged_by(egui::PointerButton::Primary)
+        || resp.dragged_by(egui::PointerButton::Middle);
+    let pdf_stopped = resp.drag_stopped_by(egui::PointerButton::Primary)
+        || resp.drag_stopped_by(egui::PointerButton::Middle);
+    if pdf_dragged {
         let delta = resp.drag_delta();
         opts.scale_mode = PdfScaleMode::Free;
-        let next_pan = opts.pan_spring.target() + delta;
-        opts.pan_spring.set_target(next_pan);
-        opts.pan_spring.x.value = opts.pan_spring.x.value * 0.35 + next_pan.x * 0.65;
-        opts.pan_spring.y.value = opts.pan_spring.y.value * 0.35 + next_pan.y * 0.65;
-        opts.drag_vel = delta / dt;
+        let next_pan = opts.pan_spring.value() + delta;
+        opts.pan_spring.snap(next_pan);
+        let inst_vel = delta / dt;
+        opts.drag_vel = opts.drag_vel * 0.55 + inst_vel * 0.45;
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         ui.ctx().request_repaint();
-    } else if resp.drag_stopped_by(egui::PointerButton::Primary) {
-        let fling = opts.drag_vel * 0.085;
-        let clamped_fling = Vec2::new(fling.x.clamp(-320.0, 320.0), fling.y.clamp(-320.0, 320.0));
-        let target = opts.pan_spring.target() + clamped_fling;
+    } else if pdf_stopped {
+        let fling = opts.drag_vel * 0.075;
+        let clamped_fling = Vec2::new(fling.x.clamp(-340.0, 340.0), fling.y.clamp(-340.0, 340.0));
+        let target = opts.pan_spring.value() + clamped_fling;
         opts.pan_spring.set_target(target);
         opts.drag_vel = Vec2::ZERO;
         ui.ctx().request_repaint();

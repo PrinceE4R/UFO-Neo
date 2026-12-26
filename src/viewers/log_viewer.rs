@@ -80,9 +80,11 @@ pub fn render_log_viewer(
     let row_height = opts.font_size * 1.5;
     let gutter_w = 54.0;
 
-    ScrollArea::both()
+    (if opts.wrap { ScrollArea::vertical() } else { ScrollArea::both() })
         .auto_shrink([false, false])
+        .drag_to_scroll(false)
         .show_rows(ui, row_height, filtered.len(), |ui, range| {
+            crate::viewers::text_common::handle_middle_or_alt_pan(ui);
             for row in &filtered[range] {
                 let (line_no, text, lvl) = *row;
                 let (badge, color) = match lvl {

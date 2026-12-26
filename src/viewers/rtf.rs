@@ -37,13 +37,22 @@ struct RtfSpan {
 pub fn render_rtf(ui: &mut Ui, source: &str, opts: &TextViewOptions, p: &Palette) {
     let paragraphs = parse_rtf_paragraphs(source);
 
-    ScrollArea::vertical()
-        .auto_shrink([false, false])
+    (if opts.wrap {
+        ScrollArea::vertical().auto_shrink([false, false]).drag_to_scroll(false)
+    } else {
+        ScrollArea::both().auto_shrink([false, false]).drag_to_scroll(false)
+    })
         .show(ui, |ui| {
+            crate::viewers::text_common::handle_middle_or_alt_pan(ui);
+            ui.style_mut().wrap_mode = Some(if opts.wrap {
+                egui::TextWrapMode::Wrap
+            } else {
+                egui::TextWrapMode::Extend
+            });
             egui::Frame::new()
                 .inner_margin(Margin::symmetric(28, 18))
                 .show(ui, |ui| {
-                    ui.set_max_width(860.0);
+                    if opts.wrap { ui.set_max_width(860.0); }
                     if paragraphs.is_empty() {
                         ui.label(
                             egui::RichText::new("No readable text content found in this RTF document.")

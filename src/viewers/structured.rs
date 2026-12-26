@@ -117,13 +117,22 @@ fn parse_email(raw: &str) -> ParsedEmail {
 
 fn render_email(ui: &mut Ui, source: &str, opts: &TextViewOptions, p: &Palette) {
     let mail = parse_email(source);
-    ScrollArea::vertical()
-        .auto_shrink([false, false])
+    (if opts.wrap {
+        ScrollArea::vertical().auto_shrink([false, false]).drag_to_scroll(false)
+    } else {
+        ScrollArea::both().auto_shrink([false, false]).drag_to_scroll(false)
+    })
         .show(ui, |ui| {
+            crate::viewers::text_common::handle_middle_or_alt_pan(ui);
+            ui.style_mut().wrap_mode = Some(if opts.wrap {
+                egui::TextWrapMode::Wrap
+            } else {
+                egui::TextWrapMode::Extend
+            });
             egui::Frame::new()
                 .inner_margin(Margin::symmetric(24, 16))
                 .show(ui, |ui| {
-                    ui.set_max_width(860.0);
+                    if opts.wrap { ui.set_max_width(860.0); }
                     egui::Frame::new()
                         .fill(p.bg_surface)
                         .stroke(Stroke::new(1.0, p.border_strong))
@@ -256,13 +265,22 @@ fn render_vcard(ui: &mut Ui, source: &str, opts: &TextViewOptions, p: &Palette) 
         }
     }
 
-    ScrollArea::vertical()
-        .auto_shrink([false, false])
+    (if opts.wrap {
+        ScrollArea::vertical().auto_shrink([false, false]).drag_to_scroll(false)
+    } else {
+        ScrollArea::both().auto_shrink([false, false]).drag_to_scroll(false)
+    })
         .show(ui, |ui| {
+            crate::viewers::text_common::handle_middle_or_alt_pan(ui);
+            ui.style_mut().wrap_mode = Some(if opts.wrap {
+                egui::TextWrapMode::Wrap
+            } else {
+                egui::TextWrapMode::Extend
+            });
             egui::Frame::new()
                 .inner_margin(Margin::symmetric(24, 16))
                 .show(ui, |ui| {
-                    ui.set_max_width(820.0);
+                    if opts.wrap { ui.set_max_width(820.0); }
                     for (idx, card) in cards.iter().enumerate() {
                         let name = card
                             .iter()
@@ -344,13 +362,22 @@ fn render_calendar(ui: &mut Ui, source: &str, opts: &TextViewOptions, p: &Palett
         }
     }
 
-    ScrollArea::vertical()
-        .auto_shrink([false, false])
+    (if opts.wrap {
+        ScrollArea::vertical().auto_shrink([false, false]).drag_to_scroll(false)
+    } else {
+        ScrollArea::both().auto_shrink([false, false]).drag_to_scroll(false)
+    })
         .show(ui, |ui| {
+            crate::viewers::text_common::handle_middle_or_alt_pan(ui);
+            ui.style_mut().wrap_mode = Some(if opts.wrap {
+                egui::TextWrapMode::Wrap
+            } else {
+                egui::TextWrapMode::Extend
+            });
             egui::Frame::new()
                 .inner_margin(Margin::symmetric(24, 16))
                 .show(ui, |ui| {
-                    ui.set_max_width(820.0);
+                    if opts.wrap { ui.set_max_width(820.0); }
                     for (kind, fields) in &events {
                         let summary = fields
                             .iter()
@@ -477,13 +504,22 @@ fn render_fb2(ui: &mut Ui, source: &str, opts: &TextViewOptions, p: &Palette) {
         buf.clear();
     }
 
-    ScrollArea::vertical()
-        .auto_shrink([false, false])
+    (if opts.wrap {
+        ScrollArea::vertical().auto_shrink([false, false]).drag_to_scroll(false)
+    } else {
+        ScrollArea::both().auto_shrink([false, false]).drag_to_scroll(false)
+    })
         .show(ui, |ui| {
+            crate::viewers::text_common::handle_middle_or_alt_pan(ui);
+            ui.style_mut().wrap_mode = Some(if opts.wrap {
+                egui::TextWrapMode::Wrap
+            } else {
+                egui::TextWrapMode::Extend
+            });
             egui::Frame::new()
                 .inner_margin(Margin::symmetric(32, 20))
                 .show(ui, |ui| {
-                    ui.set_max_width(820.0);
+                    if opts.wrap { ui.set_max_width(820.0); }
                     if !book_title.is_empty() {
                         ui.label(
                             egui::RichText::new(&book_title)

@@ -5,8 +5,9 @@ use crate::viewers::image_decode::{
 };
 use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind,
-    TextureHandle, TextureOptions, Ui, Vec2,
+    TextureFilter, TextureHandle, TextureOptions, TextureWrapMode, Ui, Vec2,
 };
+use resvg::tiny_skia;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageScaleMode {
@@ -43,6 +44,8 @@ pub struct ImageViewOptions {
     pub hover_pixel: Option<(u32, u32, [u8; 4])>,
     pub texture_dirty: bool,
     pub hdr_dirty: bool,
+    pub hdr_dragging: bool,
+    pub hdr_refine_timer: f32,
     pub sphere_dirty: bool,
 }
 
@@ -75,6 +78,8 @@ impl Default for ImageViewOptions {
             hover_pixel: None,
             texture_dirty: true,
             hdr_dirty: false,
+            hdr_dragging: false,
+            hdr_refine_timer: 0.0,
             sphere_dirty: true,
         }
     }
@@ -93,11 +98,27 @@ impl ImageViewOptions {
 
     pub fn set_zoom_target(&mut self, target_zoom: f32) {
         self.scale_mode = ImageScaleMode::Free;
-        self.zoom_spring.target = target_zoom.clamp(0.05, 32.0);
+        self.zoom_spring.target = target_zoom.clamp(0.05, 64.0);
     }
 }
 
-/// Render the interactive 2D / 3D Image Viewer inside the central canvas with fast Apple-style spring physics.
+#[derive(Clone)]
+struct CachedSvgViewport {
+    tex: TextureHandle,
+    img_rect: Rect,
+    vis_rect: Rect,
+    rotation: u8,
+    settle_timer: f32,
+}
+
+#[derive(Clone)]
+struct CachedHdrPreview {
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+}
+
+/// Render the interactive 2D / 3D Image & True Vector SVG Viewer inside the central canvas.
 #[allow(clippy::too_many_arguments)]
 pub fn render_image_viewer(
     ui: &mut Ui,
@@ -108,9 +129,11 @@ pub fn render_image_viewer(
     fullscreen: bool,
     p: &Palette,
 ) {
-    // 1. Advance animated GIF / WebP / AVIF playback
+    let dt = ui.ctx().input(|i| i.unstable_dt).clamp(0.001, 0.033);
+
+    // 1. Advance animated GIF / WebP / AVIF / ANI playback
     if img.is_animated() && opts.playing {
-        let dt_ms = ui.ctx().input(|i| i.unstable_dt * 1000.0).min(100.0);
+        let dt_ms = dt * 1000.0;
         opts.frame_accum_ms += dt_ms;
         let frame_delay = img.frames[opts.current_frame % img.frames.len()]
             .delay_ms
@@ -124,31 +147,118 @@ pub fn render_image_viewer(
         ui.ctx().request_repaint();
     }
 
-    // 2. Re-tonemap HDR / EXR if Exposure, Gamma, ToneMap, or Channel changed
+    // 2. Fast 120fps HDR / EXR tonemapping pipeline:
+    //    - During live slider dragging OR in 3D view, tonemap the fast downsampled preview (<0.4ms)
+    //    - Automatically refine full-res once the user stops dragging for 140ms
+    let hdr_prev_key = egui::Id::new(("ufo_hdr_prev", img.width, img.height, ui.id()));
     if opts.hdr_dirty {
-        if let Some(ref hdr) = img.hdr_rgb {
-            let mapped = tonemap_hdr_rgba(
-                hdr,
-                opts.exposure_ev,
-                opts.gamma,
-                opts.tonemap,
-                opts.channel,
-            );
-            if let Some(f0) = img.frames.first_mut() {
-                f0.rgba = mapped;
+        if let Some((pw, ph, ref prev_hdr)) = img.hdr_preview_rgb {
+            if opts.hdr_dragging || opts.is_3d_view {
+                let mapped = tonemap_hdr_rgba(
+                    prev_hdr,
+                    opts.exposure_ev,
+                    opts.gamma,
+                    opts.tonemap,
+                    opts.channel,
+                );
+                // Upload fast preview texture immediately so EV/Gamma/ACES/R/G/B are 120fps smooth
+                if !opts.is_3d_view {
+                    let (rw, rh, rotated_opt) =
+                        rotate_rgba_cow(&mapped, pw, ph, opts.rotation_steps);
+                    let pixels_ref = rotated_opt.as_deref().unwrap_or(&mapped);
+                    let ci =
+                        ColorImage::from_rgba_unmultiplied([rw as usize, rh as usize], pixels_ref);
+                    let handle = ui.ctx().load_texture(
+                        format!("ufo_hdr_prev_{}x{}", rw, rh),
+                        ci,
+                        TextureOptions::LINEAR,
+                    );
+                    *tex_2d = Some(handle);
+                }
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        hdr_prev_key,
+                        CachedHdrPreview {
+                            w: pw,
+                            h: ph,
+                            rgba: mapped,
+                        },
+                    );
+                });
+                opts.hdr_dirty = false;
+                opts.sphere_dirty = true;
+                opts.hdr_refine_timer = 0.14;
+                ui.ctx().request_repaint();
+            } else {
+                // Full-res fast LUT tonemap on button click (ACES/Reinhard/R/G/B) when not dragging
+                if let Some(ref hdr) = img.hdr_rgb {
+                    let mapped = tonemap_hdr_rgba(
+                        hdr,
+                        opts.exposure_ev,
+                        opts.gamma,
+                        opts.tonemap,
+                        opts.channel,
+                    );
+                    if let Some(f0) = img.frames.first_mut() {
+                        f0.rgba = mapped;
+                    }
+                }
+                ui.ctx().data_mut(|d| d.remove::<CachedHdrPreview>(hdr_prev_key));
+                opts.hdr_dirty = false;
+                opts.hdr_refine_timer = 0.0;
+                opts.texture_dirty = true;
+                opts.sphere_dirty = true;
             }
+        } else {
+            // Small HDR image (<= 1024px): full-res LUT tonemap is already <0.5ms!
+            if let Some(ref hdr) = img.hdr_rgb {
+                let mapped = tonemap_hdr_rgba(
+                    hdr,
+                    opts.exposure_ev,
+                    opts.gamma,
+                    opts.tonemap,
+                    opts.channel,
+                );
+                if let Some(f0) = img.frames.first_mut() {
+                    f0.rgba = mapped;
+                }
+            }
+            opts.hdr_dirty = false;
+            opts.hdr_refine_timer = 0.0;
+            opts.texture_dirty = true;
+            opts.sphere_dirty = true;
         }
-        opts.hdr_dirty = false;
-        opts.texture_dirty = true;
-        opts.sphere_dirty = true;
+    } else if opts.hdr_refine_timer > 0.0 && !opts.hdr_dragging && !opts.is_3d_view {
+        opts.hdr_refine_timer -= dt;
+        if opts.hdr_refine_timer <= 0.0 {
+            if let Some(ref hdr) = img.hdr_rgb {
+                let mapped = tonemap_hdr_rgba(
+                    hdr,
+                    opts.exposure_ev,
+                    opts.gamma,
+                    opts.tonemap,
+                    opts.channel,
+                );
+                if let Some(f0) = img.frames.first_mut() {
+                    f0.rgba = mapped;
+                }
+                opts.texture_dirty = true;
+            }
+            ui.ctx().data_mut(|d| d.remove::<CachedHdrPreview>(hdr_prev_key));
+        } else {
+            ui.ctx().request_repaint();
+        }
     }
+    // Reset dragging flag at end of check (sidebar sets it true while slider is actively dragged)
+    opts.hdr_dragging = false;
 
-    // 3. Upload 2D texture when dirty or missing
+    // 3. Upload 2D texture when dirty or missing (avoiding unnecessary clone when rotation == 0)
     if opts.texture_dirty || tex_2d.is_none() {
         if let Some(rgba) = img.current_rgba(opts.current_frame) {
-            let (rw, rh, rotated_pixels) =
-                rotate_rgba(rgba, img.width, img.height, opts.rotation_steps);
-            let ci = ColorImage::from_rgba_unmultiplied([rw as usize, rh as usize], &rotated_pixels);
+            let (rw, rh, rotated_opt) =
+                rotate_rgba_cow(rgba, img.width, img.height, opts.rotation_steps);
+            let pixels_ref = rotated_opt.as_deref().unwrap_or(rgba);
+            let ci = ColorImage::from_rgba_unmultiplied([rw as usize, rh as usize], pixels_ref);
             let handle = ui.ctx().load_texture(
                 format!("ufo_img_2d_{}x{}", rw, rh),
                 ci,
@@ -203,7 +313,20 @@ pub fn render_image_viewer(
     }
 
     if opts.is_3d_view {
-        render_3d_viewport(ui, &painter, canvas_rect, &resp, img, opts, tex_3d, fullscreen, p);
+        let cached_prev: Option<CachedHdrPreview> =
+            ui.ctx().data(|d| d.get_temp(hdr_prev_key));
+        render_3d_viewport(
+            ui,
+            &painter,
+            canvas_rect,
+            &resp,
+            img,
+            cached_prev.as_ref(),
+            opts,
+            tex_3d,
+            fullscreen,
+            p,
+        );
     } else {
         render_2d_viewport(
             ui,
@@ -242,13 +365,30 @@ fn render_2d_viewport(
         return;
     };
 
-    let dt = ui.ctx().input(|i| i.unstable_dt).clamp(0.001, 0.05);
-    let tex_size = tex.size_vec2();
+    let dt = ui.ctx().input(|i| i.unstable_dt).clamp(0.001, 0.033);
+
+    // For true vector SVGs, use the logical viewBox dimensions so Fit/Fill/Zoom stay resolution-independent!
+    let base_size = if let Some((vb_w, vb_h)) = img.svg_viewbox {
+        if opts.rotation_steps % 2 == 1 {
+            Vec2::new(vb_h.max(1.0), vb_w.max(1.0))
+        } else {
+            Vec2::new(vb_w.max(1.0), vb_h.max(1.0))
+        }
+    } else {
+        // Use logical image dimensions (respecting rotation) even if HDR preview texture is smaller
+        let (lw, lh) = if opts.rotation_steps % 2 == 1 {
+            (img.height as f32, img.width as f32)
+        } else {
+            (img.width as f32, img.height as f32)
+        };
+        Vec2::new(lw.max(1.0), lh.max(1.0))
+    };
+
     let pad = if fullscreen { 0.0 } else { 24.0 };
     let fit_w = (canvas_rect.width() - pad * 2.0).max(32.0);
     let fit_h = (canvas_rect.height() - pad * 2.0).max(32.0);
-    let fit_scale = (fit_w / tex_size.x.max(1.0)).min(fit_h / tex_size.y.max(1.0));
-    let fill_scale = (fit_w / tex_size.x.max(1.0)).max(fit_h / tex_size.y.max(1.0));
+    let fit_scale = (fit_w / base_size.x).min(fit_h / base_size.y);
+    let fill_scale = (fit_w / base_size.x).max(fit_h / base_size.y);
 
     if !opts.springs_initialized {
         let init_z = match opts.scale_mode {
@@ -273,13 +413,34 @@ fn render_2d_viewport(
         ImageScaleMode::Free => {}
     }
 
-    // Handle smooth scroll zoom anchored toward the mouse cursor
+    // Handle native Touchpad pinch-to-zoom, two-finger scroll pan & mouse-wheel zoom toward cursor
     if resp.hovered() {
-        let scroll_y = ui.ctx().input(|i| i.raw_scroll_delta.y);
-        if scroll_y.abs() > 0.1 {
-            let factor = (1.0 + scroll_y * 0.0022).clamp(0.70, 1.45);
+        let (zoom_d, scroll_delta, shift_held) = ui
+            .ctx()
+            .input(|i| (i.zoom_delta(), i.smooth_scroll_delta, i.modifiers.shift));
+        if (zoom_d - 1.0).abs() > 0.001 {
             let old_target = opts.zoom_spring.target.max(0.001);
-            let new_target = (old_target * factor).clamp(0.05, 32.0);
+            let new_target = (old_target * zoom_d).clamp(0.05, 64.0);
+            opts.scale_mode = ImageScaleMode::Free;
+            opts.zoom_spring.target = new_target;
+
+            if let Some(pointer) = resp.hover_pos() {
+                let rel = pointer - (canvas_rect.center() + opts.pan_spring.target());
+                let ratio = new_target / old_target;
+                let new_pan = opts.pan_spring.target() - rel * (ratio - 1.0);
+                opts.pan_spring.set_target(new_pan);
+            }
+            ui.ctx().request_repaint();
+        } else if scroll_delta.x.abs() > 0.1 || (shift_held && scroll_delta.y.abs() > 0.1) {
+            // Touchpad two-finger pan or Shift+Scroll pan
+            opts.scale_mode = ImageScaleMode::Free;
+            let next_pan = opts.pan_spring.target() + scroll_delta * 1.15;
+            opts.pan_spring.set_target(next_pan);
+            ui.ctx().request_repaint();
+        } else if scroll_delta.y.abs() > 0.1 {
+            let factor = (1.0 + scroll_delta.y * 0.0022).clamp(0.70, 1.45);
+            let old_target = opts.zoom_spring.target.max(0.001);
+            let new_target = (old_target * factor).clamp(0.05, 64.0);
             opts.scale_mode = ImageScaleMode::Free;
             opts.zoom_spring.target = new_target;
 
@@ -293,22 +454,24 @@ fn render_2d_viewport(
         }
     }
 
-    // Handle drag pan with tactile spring + momentum fling on release
-    if resp.dragged_by(egui::PointerButton::Primary) {
+    // Handle 1:1 locked drag pan (Left-Click, Middle-Click scroll-wheel hold, or Alt+Left-Click) + inertial fling
+    let img_dragged = resp.dragged_by(egui::PointerButton::Primary)
+        || resp.dragged_by(egui::PointerButton::Middle);
+    let img_stopped = resp.drag_stopped_by(egui::PointerButton::Primary)
+        || resp.drag_stopped_by(egui::PointerButton::Middle);
+    if img_dragged {
         let delta = resp.drag_delta();
         opts.scale_mode = ImageScaleMode::Free;
-        let next_pan = opts.pan_spring.target() + delta;
-        opts.pan_spring.set_target(next_pan);
-        // Keep immediate responsiveness while dragging, then spring-coast on release
-        opts.pan_spring.x.value = opts.pan_spring.x.value * 0.35 + next_pan.x * 0.65;
-        opts.pan_spring.y.value = opts.pan_spring.y.value * 0.35 + next_pan.y * 0.65;
-        opts.drag_vel = delta / dt;
+        let next_pan = opts.pan_spring.value() + delta;
+        opts.pan_spring.snap(next_pan);
+        let inst_vel = delta / dt;
+        opts.drag_vel = opts.drag_vel * 0.55 + inst_vel * 0.45;
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         ui.ctx().request_repaint();
-    } else if resp.drag_stopped_by(egui::PointerButton::Primary) {
-        // Apply fast Apple-style inertial fling proportional to release velocity
-        let fling = opts.drag_vel * 0.085;
-        let clamped_fling = Vec2::new(fling.x.clamp(-320.0, 320.0), fling.y.clamp(-320.0, 320.0));
-        let target = opts.pan_spring.target() + clamped_fling;
+    } else if img_stopped {
+        let fling = opts.drag_vel * 0.075;
+        let clamped_fling = Vec2::new(fling.x.clamp(-340.0, 340.0), fling.y.clamp(-340.0, 340.0));
+        let target = opts.pan_spring.value() + clamped_fling;
         opts.pan_spring.set_target(target);
         opts.drag_vel = Vec2::ZERO;
         ui.ctx().request_repaint();
@@ -334,33 +497,189 @@ fn render_2d_viewport(
     opts.zoom = opts.zoom_spring.value.max(0.01);
     opts.pan = opts.pan_spring.value();
 
-    let draw_size = tex_size * opts.zoom;
+    let draw_size = base_size * opts.zoom;
     let center = canvas_rect.center() + opts.pan;
     let img_rect = Rect::from_center_size(center, draw_size);
 
-    // Draw transparency checkerboard behind image
+    // Draw GPU-accelerated transparency checkerboard ONLY when Grid toggle is ON
     if opts.checkerboard && img.has_alpha {
-        paint_checkerboard(painter, img_rect.intersect(canvas_rect), 12.0);
+        paint_checkerboard(ui.ctx(), painter, img_rect.intersect(canvas_rect), 12.0);
     }
 
-    painter.image(
-        tex.id(),
-        img_rect,
-        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-        Color32::WHITE,
-    );
+    // True Infinite-Resolution Vector SVG Rendering (120fps Interactive + Crisp Debounced Refine):
+    // During active pan/zoom/spring motion, reuse GPU textures immediately at 120fps with zero
+    // resvg CPU work; once settled (~95ms), render one razor-sharp native Hi-DPI viewport pass.
+    let mut drew_live_svg = false;
+    if let (Some(ref tree), Some((vb_w, vb_h))) = (&img.svg_tree, img.svg_viewbox) {
+        let vis_rect = img_rect.intersect(canvas_rect);
+        if vis_rect.width() > 2.0 && vis_rect.height() > 2.0 {
+            let cache_key = egui::Id::new((
+                "ufo_svg_live_vp",
+                std::sync::Arc::as_ptr(tree) as usize,
+                ui.id(),
+            ));
+            let mut cached: Option<CachedSvgViewport> = ui.ctx().data(|d| d.get_temp(cache_key));
 
-    // Subtle border around image (omitted in fullscreen wallpaper view)
-    if !fullscreen {
-        painter.rect_stroke(
+            let is_interacting = img_dragged || moving_z || moving_p;
+            let geom_changed = match cached {
+                Some(ref c) => {
+                    c.rotation != opts.rotation_steps
+                        || (c.img_rect.width() - img_rect.width()).abs() > 2.0
+                        || (c.img_rect.height() - img_rect.height()).abs() > 2.0
+                        || (c.vis_rect.min - vis_rect.min).length() > 2.0
+                        || (c.vis_rect.max - vis_rect.max).length() > 2.0
+                }
+                None => true,
+            };
+
+            let should_rasterize = if cached.is_none() {
+                true
+            } else if let Some(ref mut c) = cached {
+                if c.rotation != opts.rotation_steps {
+                    true
+                } else if is_interacting {
+                    // Defer expensive resvg rasterization until user finishes panning/zooming
+                    c.settle_timer = 0.095;
+                    ui.ctx().data_mut(|d| d.insert_temp(cache_key, c.clone()));
+                    false
+                } else if geom_changed {
+                    if c.settle_timer > 0.0 {
+                        c.settle_timer = (c.settle_timer - dt).max(0.0);
+                        ui.ctx().data_mut(|d| d.insert_temp(cache_key, c.clone()));
+                        ui.ctx().request_repaint();
+                        c.settle_timer <= 0.0
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            let live_entry = if should_rasterize {
+                let ppp = ui.ctx().pixels_per_point().clamp(1.0, 2.0);
+                let max_side = 1920.0f32;
+                let raw_w = (vis_rect.width() * ppp).max(2.0);
+                let raw_h = (vis_rect.height() * ppp).max(2.0);
+                let cap = (max_side / raw_w.max(raw_h)).min(1.0);
+                let px_w = (raw_w * cap).ceil().clamp(2.0, 1920.0) as u32;
+                let px_h = (raw_h * cap).ceil().clamp(2.0, 1920.0) as u32;
+
+                if let Some(mut pixmap) = tiny_skia::Pixmap::new(px_w, px_h) {
+                    let eff_ppp_x = px_w as f32 / vis_rect.width().max(1.0);
+                    let eff_ppp_y = px_h as f32 / vis_rect.height().max(1.0);
+
+                    let mut tf = tiny_skia::Transform::identity();
+                    match opts.rotation_steps % 4 {
+                        1 => {
+                            tf = tf.post_rotate(90.0).post_translate(vb_h, 0.0);
+                        }
+                        2 => {
+                            tf = tf.post_rotate(180.0).post_translate(vb_w, vb_h);
+                        }
+                        3 => {
+                            tf = tf.post_rotate(270.0).post_translate(0.0, vb_w);
+                        }
+                        _ => {}
+                    }
+                    let sx = (img_rect.width() / base_size.x) * eff_ppp_x;
+                    let sy = (img_rect.height() / base_size.y) * eff_ppp_y;
+                    let tx = (img_rect.left() - vis_rect.left()) * eff_ppp_x;
+                    let ty = (img_rect.top() - vis_rect.top()) * eff_ppp_y;
+                    tf = tf.post_scale(sx, sy).post_translate(tx, ty);
+
+                    resvg::render(tree, tf, &mut pixmap.as_mut());
+
+                    let mut rgba = pixmap.take();
+                    for px in rgba.chunks_exact_mut(4) {
+                        let a = px[3] as u32;
+                        if a > 0 && a < 255 {
+                            px[0] = ((px[0] as u32 * 255 + a / 2) / a).min(255) as u8;
+                            px[1] = ((px[1] as u32 * 255 + a / 2) / a).min(255) as u8;
+                            px[2] = ((px[2] as u32 * 255 + a / 2) / a).min(255) as u8;
+                        }
+                    }
+                    let ci = ColorImage::from_rgba_unmultiplied([px_w as usize, px_h as usize], &rgba);
+                    let handle = ui.ctx().load_texture(
+                        format!("ufo_svg_vp_{:?}", ui.id()),
+                        ci,
+                        TextureOptions::LINEAR,
+                    );
+                    let entry = CachedSvgViewport {
+                        tex: handle,
+                        img_rect,
+                        vis_rect,
+                        rotation: opts.rotation_steps,
+                        settle_timer: 0.0,
+                    };
+                    ui.ctx().data_mut(|d| d.insert_temp(cache_key, entry.clone()));
+                    Some(entry)
+                } else {
+                    cached
+                }
+            } else {
+                cached
+            };
+
+            if let Some(entry) = live_entry {
+                if !geom_changed || should_rasterize {
+                    painter.image(
+                        entry.tex.id(),
+                        entry.vis_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    // Active 120fps pan/zoom: draw full base texture + remapped cached high-res patch
+                    painter.image(
+                        tex.id(),
+                        img_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    if entry.rotation == opts.rotation_steps
+                        && entry.img_rect.width() > 1.0
+                        && entry.img_rect.height() > 1.0
+                    {
+                        let u0 = (entry.vis_rect.left() - entry.img_rect.left()) / entry.img_rect.width();
+                        let v0 = (entry.vis_rect.top() - entry.img_rect.top()) / entry.img_rect.height();
+                        let u1 = (entry.vis_rect.right() - entry.img_rect.left()) / entry.img_rect.width();
+                        let v1 = (entry.vis_rect.bottom() - entry.img_rect.top()) / entry.img_rect.height();
+                        let mapped = Rect::from_min_max(
+                            Pos2::new(
+                                img_rect.left() + u0 * img_rect.width(),
+                                img_rect.top() + v0 * img_rect.height(),
+                            ),
+                            Pos2::new(
+                                img_rect.left() + u1 * img_rect.width(),
+                                img_rect.top() + v1 * img_rect.height(),
+                            ),
+                        );
+                        painter.image(
+                            entry.tex.id(),
+                            mapped,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                }
+                drew_live_svg = true;
+            }
+        }
+    }
+
+    if !drew_live_svg {
+        painter.image(
+            tex.id(),
             img_rect,
-            CornerRadius::ZERO,
-            Stroke::new(1.0, p.border_subtle),
-            StrokeKind::Outside,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
         );
     }
 
-    // Pixel inspector on hover
+    // Pixel inspector on hover (no outer border around image)
     opts.hover_pixel = None;
     if let Some(pos) = resp.hover_pos() {
         if img_rect.contains(pos) {
@@ -389,18 +708,23 @@ fn render_3d_viewport(
     canvas_rect: Rect,
     resp: &egui::Response,
     img: &LoadedImage,
+    cached_hdr_prev: Option<&CachedHdrPreview>,
     opts: &mut ImageViewOptions,
     tex_3d: &mut Option<TextureHandle>,
     fullscreen: bool,
     p: &Palette,
 ) {
-    let dt = ui.ctx().input(|i| i.unstable_dt).clamp(0.001, 0.05);
+    let dt = ui.ctx().input(|i| i.unstable_dt).clamp(0.001, 0.033);
 
-    // Drag to orbit 360° equirectangular sphere with spring smoothing
+    // Drag to orbit 360° equirectangular sphere with crisp 1:1 tracking
     if resp.dragged_by(egui::PointerButton::Primary) {
         let delta = resp.drag_delta();
-        opts.yaw_spring.target -= delta.x * 0.0068;
-        opts.pitch_spring.target = (opts.pitch_spring.target + delta.y * 0.0068).clamp(-1.48, 1.48);
+        let next_yaw = opts.yaw_spring.value - delta.x * 0.0068;
+        let next_pitch = (opts.pitch_spring.value + delta.y * 0.0068).clamp(-1.48, 1.48);
+        opts.yaw_spring.snap(next_yaw);
+        opts.pitch_spring.snap(next_pitch);
+        opts.yaw = next_yaw;
+        opts.pitch = next_pitch;
         opts.sphere_dirty = true;
     }
 
@@ -439,14 +763,20 @@ fn render_3d_viewport(
 
     // Render 3D equirectangular projection into a crisp software framebuffer
     if opts.sphere_dirty || tex_3d.is_none() {
-        if let Some(src_rgba) = img.current_rgba(opts.current_frame) {
+        let src_pair: Option<(&[u8], u32, u32)> = if let Some(prev) = cached_hdr_prev {
+            Some((prev.rgba.as_slice(), prev.w, prev.h))
+        } else {
+            img.current_rgba(opts.current_frame)
+                .map(|r| (r, img.width, img.height))
+        };
+        if let Some((src_rgba, sw, sh)) = src_pair {
             let aspect = (canvas_rect.width() / canvas_rect.height().max(1.0)).clamp(0.5, 3.0);
             let out_h = 380usize;
             let out_w = ((out_h as f32 * aspect) as usize).clamp(320, 760);
             let pixels = render_3d_equirectangular(
                 src_rgba,
-                img.width,
-                img.height,
+                sw,
+                sh,
                 out_w,
                 out_h,
                 opts.yaw,
@@ -510,31 +840,46 @@ fn render_3d_viewport(
     );
 }
 
-fn paint_checkerboard(painter: &egui::Painter, rect: Rect, tile: f32) {
-    let c1 = Color32::from_rgb(0x22, 0x22, 0x26);
-    let c2 = Color32::from_rgb(0x32, 0x32, 0x38);
-    let cols = ((rect.width() / tile).ceil() as usize).min(256);
-    let rows = ((rect.height() / tile).ceil() as usize).min(256);
-    for r in 0..rows {
-        for c in 0..cols {
-            let x0 = rect.left() + c as f32 * tile;
-            let y0 = rect.top() + r as f32 * tile;
-            let x1 = (x0 + tile).min(rect.right());
-            let y1 = (y0 + tile).min(rect.bottom());
-            let col = if (r + c) % 2 == 0 { c1 } else { c2 };
-            painter.rect_filled(
-                Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)),
-                CornerRadius::ZERO,
-                col,
-            );
-        }
+/// GPU-accelerated 1-quad tiled checkerboard (replaces CPU per-tile loop for 120–240fps rendering).
+fn paint_checkerboard(ctx: &egui::Context, painter: &egui::Painter, rect: Rect, tile: f32) {
+    if rect.width() <= 0.5 || rect.height() <= 0.5 {
+        return;
     }
+    let key = egui::Id::new("ufo_gpu_checkerboard_2x2");
+    let tex: TextureHandle = ctx
+        .data(|d| d.get_temp::<TextureHandle>(key))
+        .unwrap_or_else(|| {
+            let c1 = Color32::from_rgb(0x22, 0x22, 0x26);
+            let c2 = Color32::from_rgb(0x32, 0x32, 0x38);
+            let ci = ColorImage {
+                size: [2, 2],
+                pixels: vec![c1, c2, c2, c1],
+            };
+            let handle = ctx.load_texture(
+                "ufo_checkerboard_tile",
+                ci,
+                TextureOptions {
+                    magnification: TextureFilter::Nearest,
+                    minification: TextureFilter::Nearest,
+                    wrap_mode: TextureWrapMode::Repeat,
+                    ..Default::default()
+                },
+            );
+            ctx.data_mut(|d| d.insert_temp(key, handle.clone()));
+            handle
+        });
+    let uv = Rect::from_min_max(
+        Pos2::ZERO,
+        Pos2::new(rect.width() / (tile * 2.0), rect.height() / (tile * 2.0)),
+    );
+    painter.image(tex.id(), rect, uv, Color32::WHITE);
 }
 
-fn rotate_rgba(src: &[u8], w: u32, h: u32, steps: u8) -> (u32, u32, Vec<u8>) {
+/// Zero-copy when rotation_steps == 0; rotates RGBA buffer only when rotated 90/180/270 deg.
+fn rotate_rgba_cow(src: &[u8], w: u32, h: u32, steps: u8) -> (u32, u32, Option<Vec<u8>>) {
     let steps = steps % 4;
     if steps == 0 {
-        return (w, h, src.to_vec());
+        return (w, h, None);
     }
     let sw = w as usize;
     let sh = h as usize;
@@ -555,5 +900,5 @@ fn rotate_rgba(src: &[u8], w: u32, h: u32, steps: u8) -> (u32, u32, Vec<u8>) {
             }
         }
     }
-    (dw as u32, dh as u32, dst)
+    (dw as u32, dh as u32, Some(dst))
 }
