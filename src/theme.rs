@@ -69,9 +69,11 @@ pub fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// Default electric lime accent color defining the UFO-Neo visual language.
-pub const DEFAULT_DARK_ACCENT: Color32 = Color32::from_rgb(0xC8, 0xFD, 0x01);
-pub const DEFAULT_LIGHT_ACCENT: Color32 = Color32::from_rgb(0xC8, 0xFD, 0x01);
+/// Default Major (accent/sidebar) and Minor (canvas/background) colors for Dark & Light modes.
+pub const DEFAULT_DARK_MAJOR: Color32 = Color32::from_rgb(0xC8, 0xFD, 0x01);
+pub const DEFAULT_DARK_MINOR: Color32 = Color32::from_rgb(0x06, 0x06, 0x06);
+pub const DEFAULT_LIGHT_MAJOR: Color32 = Color32::from_rgb(0xC8, 0xFD, 0x01);
+pub const DEFAULT_LIGHT_MINOR: Color32 = Color32::from_rgb(0xF6, 0xF7, 0xF4);
 pub const INK_BLACK: Color32 = Color32::from_rgb(0x09, 0x09, 0x09);
 
 pub const ACCENT_PRESETS: &[(&str, Color32)] = &[
@@ -85,65 +87,220 @@ pub const ACCENT_PRESETS: &[(&str, Color32)] = &[
     ("Crimson", Color32::from_rgb(0xFF, 0x3B, 0x30)),
 ];
 
+pub const MINOR_DARK_PRESETS: &[(&str, Color32)] = &[
+    ("Obsidian", Color32::from_rgb(0x06, 0x06, 0x06)),
+    ("Carbon", Color32::from_rgb(0x11, 0x12, 0x14)),
+    ("Midnight", Color32::from_rgb(0x0A, 0x0F, 0x1E)),
+    ("Deep Forest", Color32::from_rgb(0x07, 0x13, 0x0E)),
+    ("Espresso", Color32::from_rgb(0x14, 0x0E, 0x0C)),
+    ("Abyss Purple", Color32::from_rgb(0x10, 0x0A, 0x1A)),
+    ("Graphite", Color32::from_rgb(0x1B, 0x1D, 0x21)),
+    ("Pure Void", Color32::from_rgb(0x00, 0x00, 0x00)),
+];
+
+pub const MINOR_LIGHT_PRESETS: &[(&str, Color32)] = &[
+    ("Studio Paper", Color32::from_rgb(0xF6, 0xF7, 0xF4)),
+    ("Pure White", Color32::from_rgb(0xFF, 0xFF, 0xFF)),
+    ("Warm Sand", Color32::from_rgb(0xF5, 0xEF, 0xE6)),
+    ("Cool Mist", Color32::from_rgb(0xED, 0xF2, 0xF7)),
+    ("Sage Tint", Color32::from_rgb(0xEE, 0xF4, 0xEE)),
+    ("Soft Lilac", Color32::from_rgb(0xF3, 0xF0, 0xF8)),
+    ("Newsprint", Color32::from_rgb(0xEC, 0xE9, 0xE1)),
+    ("Silver Fog", Color32::from_rgb(0xE6, 0xE8, 0xEC)),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
     Dark,
     Light,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorSlot {
+    Major,
+    Minor,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ThemeConfig {
     pub mode: ThemeMode,
-    pub dark_accent: Color32,
-    pub light_accent: Color32,
+    pub dark_major: Color32,
+    pub dark_minor: Color32,
+    pub light_major: Color32,
+    pub light_minor: Color32,
 }
 
 impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
             mode: ThemeMode::Dark,
-            dark_accent: DEFAULT_DARK_ACCENT,
-            light_accent: DEFAULT_LIGHT_ACCENT,
+            dark_major: DEFAULT_DARK_MAJOR,
+            dark_minor: DEFAULT_DARK_MINOR,
+            light_major: DEFAULT_LIGHT_MAJOR,
+            light_minor: DEFAULT_LIGHT_MINOR,
         }
     }
 }
 
 impl ThemeConfig {
-    pub fn active_accent(&self) -> Color32 {
+    /// Platform config file path for persisting Dark/Light mode and custom Major & Minor colors.
+    pub fn config_path() -> Option<std::path::PathBuf> {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(appdata) = std::env::var_os("APPDATA") {
+                return Some(std::path::PathBuf::from(appdata).join("ufo-neo").join("theme.ini"));
+            }
+        }
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            return Some(std::path::PathBuf::from(xdg).join("ufo-neo").join("theme.ini"));
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return Some(
+                std::path::PathBuf::from(home)
+                    .join(".config")
+                    .join("ufo-neo")
+                    .join("theme.ini"),
+            );
+        }
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("ufo-neo-theme.ini")))
+    }
+
+    /// Load previously saved theme mode and Major/Minor colors from disk.
+    pub fn load_saved() -> Self {
+        let mut cfg = Self::default();
+        let Some(path) = Self::config_path() else {
+            return cfg;
+        };
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            return cfg;
+        };
+        for line in content.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                let k = k.trim();
+                let v = v.trim();
+                match k {
+                    "mode" => {
+                        if v.eq_ignore_ascii_case("light") {
+                            cfg.mode = ThemeMode::Light;
+                        } else if v.eq_ignore_ascii_case("dark") {
+                            cfg.mode = ThemeMode::Dark;
+                        }
+                    }
+                    "dark_major" | "dark_accent" => {
+                        if let Some(c) = parse_hex_color(v) {
+                            cfg.dark_major = c;
+                        }
+                    }
+                    "dark_minor" => {
+                        if let Some(c) = parse_hex_color(v) {
+                            cfg.dark_minor = c;
+                        }
+                    }
+                    "light_major" | "light_accent" => {
+                        if let Some(c) = parse_hex_color(v) {
+                            cfg.light_major = c;
+                        }
+                    }
+                    "light_minor" => {
+                        if let Some(c) = parse_hex_color(v) {
+                            cfg.light_minor = c;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        cfg
+    }
+
+    /// Persist theme mode and Dark/Light Major & Minor colors to disk for next launch.
+    pub fn save(&self) {
+        let Some(path) = Self::config_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mode_str = match self.mode {
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+        };
+        let body = format!(
+            "# UFO-Neo Theme Configuration\nmode={}\ndark_major={}\ndark_minor={}\nlight_major={}\nlight_minor={}\n",
+            mode_str,
+            color_to_hex(self.dark_major),
+            color_to_hex(self.dark_minor),
+            color_to_hex(self.light_major),
+            color_to_hex(self.light_minor),
+        );
+        let _ = std::fs::write(&path, body);
+    }
+
+    pub fn active_major(&self) -> Color32 {
         match self.mode {
-            ThemeMode::Dark => self.dark_accent,
-            ThemeMode::Light => self.light_accent,
+            ThemeMode::Dark => self.dark_major,
+            ThemeMode::Light => self.light_major,
         }
     }
 
-    pub fn active_accent_mut(&mut self) -> &mut Color32 {
+    pub fn active_minor(&self) -> Color32 {
         match self.mode {
-            ThemeMode::Dark => &mut self.dark_accent,
-            ThemeMode::Light => &mut self.light_accent,
+            ThemeMode::Dark => self.dark_minor,
+            ThemeMode::Light => self.light_minor,
         }
+    }
+
+    pub fn active_slot(&self, slot: ColorSlot) -> Color32 {
+        match slot {
+            ColorSlot::Major => self.active_major(),
+            ColorSlot::Minor => self.active_minor(),
+        }
+    }
+
+    pub fn active_slot_mut(&mut self, slot: ColorSlot) -> &mut Color32 {
+        match (self.mode, slot) {
+            (ThemeMode::Dark, ColorSlot::Major) => &mut self.dark_major,
+            (ThemeMode::Dark, ColorSlot::Minor) => &mut self.dark_minor,
+            (ThemeMode::Light, ColorSlot::Major) => &mut self.light_major,
+            (ThemeMode::Light, ColorSlot::Minor) => &mut self.light_minor,
+        }
+    }
+
+    pub fn active_accent(&self) -> Color32 {
+        self.active_major()
     }
 }
 
-/// Compute high-contrast ink (black or white) for any chosen accent color.
+fn color_luma(c: Color32) -> f32 {
+    (0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32) / 255.0
+}
+
+fn shift_color(c: Color32, delta: i16) -> Color32 {
+    Color32::from_rgb(
+        (c.r() as i16 + delta).clamp(0, 255) as u8,
+        (c.g() as i16 + delta).clamp(0, 255) as u8,
+        (c.b() as i16 + delta).clamp(0, 255) as u8,
+    )
+}
+
+/// Compute high-contrast ink (black or white) for any chosen color.
 pub fn contrast_ink(bg: Color32) -> Color32 {
-    let r = bg.r() as f32 / 255.0;
-    let g = bg.g() as f32 / 255.0;
-    let b = bg.b() as f32 / 255.0;
-    let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    if luminance > 0.45 {
+    if color_luma(bg) > 0.45 {
         INK_BLACK
     } else {
         Color32::from_rgb(0xFA, 0xFA, 0xFA)
     }
 }
 
-/// Darken a bright accent slightly when used as text on a white/light canvas.
+/// Darken a bright accent slightly when used as text on a light canvas.
 pub fn readable_accent_on_light(c: Color32) -> Color32 {
-    let r = c.r() as f32 / 255.0;
-    let g = c.g() as f32 / 255.0;
-    let b = c.b() as f32 / 255.0;
-    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    if lum > 0.52 {
+    if color_luma(c) > 0.52 {
         Color32::from_rgb(
             (c.r() as f32 * 0.45) as u8,
             (c.g() as f32 * 0.45) as u8,
@@ -201,7 +358,8 @@ pub struct Palette {
 
 impl Palette {
     pub fn from_config(cfg: &ThemeConfig) -> Self {
-        let accent = cfg.active_accent();
+        let accent = cfg.active_major();
+        let minor = cfg.active_minor();
         let on_accent = contrast_ink(accent);
         let sidebar_muted = if on_accent == INK_BLACK {
             Color32::from_rgba_unmultiplied(0x10, 0x10, 0x10, 175)
@@ -219,16 +377,18 @@ impl Palette {
             Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 90)
         };
 
-        match cfg.mode {
-            ThemeMode::Dark => Self {
-                bg_canvas: Color32::from_rgb(0x06, 0x06, 0x06),
-                bg_surface: Color32::from_rgb(0x12, 0x12, 0x12),
-                bg_surface_alt: Color32::from_rgb(0x1A, 0x1A, 0x1A),
-                border_subtle: Color32::from_rgb(0x28, 0x28, 0x28),
-                border_strong: Color32::from_rgb(0x45, 0x45, 0x45),
+        let minor_is_dark = color_luma(minor) < 0.48;
+
+        if minor_is_dark {
+            Self {
+                bg_canvas: minor,
+                bg_surface: shift_color(minor, 12),
+                bg_surface_alt: shift_color(minor, 21),
+                border_subtle: shift_color(minor, 34),
+                border_strong: shift_color(minor, 62),
                 text_primary: Color32::from_rgb(0xF2, 0xF2, 0xF2),
                 text_secondary: Color32::from_rgb(0xB8, 0xB8, 0xB8),
-                text_muted: Color32::from_rgb(0x70, 0x70, 0x70),
+                text_muted: Color32::from_rgb(0x74, 0x74, 0x74),
                 accent,
                 accent_text: accent,
                 on_accent,
@@ -237,7 +397,7 @@ impl Palette {
                 sidebar_muted,
                 sidebar_rule,
                 sidebar_subrule,
-                code_bg: Color32::from_rgb(0x0E, 0x0E, 0x0E),
+                code_bg: shift_color(minor, 8),
                 syntax_keyword: accent,
                 syntax_string: Color32::from_rgb(0xA6, 0xE2, 0x2E),
                 syntax_comment: Color32::from_rgb(0x6E, 0x76, 0x81),
@@ -247,37 +407,36 @@ impl Palette {
                 status_warn: Color32::from_rgb(0xFF, 0xC1, 0x07),
                 status_info: Color32::from_rgb(0x64, 0xD2, 0xFF),
                 status_ok: accent,
-            },
-            ThemeMode::Light => {
-                let accent_text = readable_accent_on_light(accent);
-                Self {
-                    bg_canvas: Color32::from_rgb(0xF6, 0xF7, 0xF4),
-                    bg_surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                    bg_surface_alt: Color32::from_rgb(0xEC, 0xEE, 0xE8),
-                    border_subtle: Color32::from_rgb(0xD4, 0xD8, 0xCE),
-                    border_strong: Color32::from_rgb(0x9A, 0xA0, 0x92),
-                    text_primary: Color32::from_rgb(0x11, 0x12, 0x10),
-                    text_secondary: Color32::from_rgb(0x45, 0x4A, 0x40),
-                    text_muted: Color32::from_rgb(0x78, 0x80, 0x72),
-                    accent,
-                    accent_text,
-                    on_accent,
-                    sidebar_bg: accent,
-                    sidebar_fg: on_accent,
-                    sidebar_muted,
-                    sidebar_rule,
-                    sidebar_subrule,
-                    code_bg: Color32::from_rgb(0xEE, 0xF0, 0xEA),
-                    syntax_keyword: accent_text,
-                    syntax_string: Color32::from_rgb(0x1E, 0x7A, 0x3C),
-                    syntax_comment: Color32::from_rgb(0x78, 0x80, 0x72),
-                    syntax_number: Color32::from_rgb(0xB8, 0x5B, 0x00),
-                    syntax_type: Color32::from_rgb(0x00, 0x64, 0x94),
-                    status_error: Color32::from_rgb(0xD3, 0x2F, 0x2F),
-                    status_warn: Color32::from_rgb(0xB2, 0x6A, 0x00),
-                    status_info: Color32::from_rgb(0x02, 0x77, 0xBD),
-                    status_ok: accent_text,
-                }
+            }
+        } else {
+            let accent_text = readable_accent_on_light(accent);
+            Self {
+                bg_canvas: minor,
+                bg_surface: shift_color(minor, 10),
+                bg_surface_alt: shift_color(minor, -12),
+                border_subtle: shift_color(minor, -34),
+                border_strong: shift_color(minor, -88),
+                text_primary: Color32::from_rgb(0x11, 0x12, 0x10),
+                text_secondary: Color32::from_rgb(0x45, 0x4A, 0x40),
+                text_muted: Color32::from_rgb(0x78, 0x80, 0x72),
+                accent,
+                accent_text,
+                on_accent,
+                sidebar_bg: accent,
+                sidebar_fg: on_accent,
+                sidebar_muted,
+                sidebar_rule,
+                sidebar_subrule,
+                code_bg: shift_color(minor, -9),
+                syntax_keyword: accent_text,
+                syntax_string: Color32::from_rgb(0x1E, 0x7A, 0x3C),
+                syntax_comment: Color32::from_rgb(0x78, 0x80, 0x72),
+                syntax_number: Color32::from_rgb(0xB8, 0x5B, 0x00),
+                syntax_type: Color32::from_rgb(0x00, 0x64, 0x94),
+                status_error: Color32::from_rgb(0xD3, 0x2F, 0x2F),
+                status_warn: Color32::from_rgb(0xB2, 0x6A, 0x00),
+                status_info: Color32::from_rgb(0x02, 0x77, 0xBD),
+                status_ok: accent_text,
             }
         }
     }

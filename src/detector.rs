@@ -81,6 +81,112 @@ impl TextKind {
     }
 }
 
+/// Specific raster image & photography formats implemented in Phase 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageKind {
+    Png,
+    Jpeg,
+    Webp,
+    Gif,
+    Bmp,
+    Tiff,
+    Tga,
+    Pnm,
+    Ico,
+    Qoi,
+    Exr,
+    Hdr,
+    Dds,
+    Psd,
+    Ora,
+    Kra,
+    Xcf,
+    Pcx,
+    Ktx,
+    Astc,
+    Pvr,
+    GpuTexture,
+    Avif,
+    Jxl,
+    Jpeg2000,
+    CameraRaw,
+    NextGenImage,
+}
+
+impl ImageKind {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Png => "PNG Image",
+            Self::Jpeg => "JPEG Image",
+            Self::Webp => "WebP Image",
+            Self::Gif => "GIF Image",
+            Self::Bmp => "Bitmap (BMP)",
+            Self::Tiff => "TIFF Image",
+            Self::Tga => "Targa (TGA)",
+            Self::Pnm => "Netpbm Image",
+            Self::Ico => "Windows Icon (ICO)",
+            Self::Qoi => "QOI Image",
+            Self::Exr => "OpenEXR HDR",
+            Self::Hdr => "Radiance HDR",
+            Self::Dds => "DirectDraw Surface (DDS)",
+            Self::Psd => "Photoshop Document (PSD)",
+            Self::Ora => "OpenRaster Layered Image",
+            Self::Kra => "Krita Project (KRA)",
+            Self::Xcf => "GIMP Project (XCF)",
+            Self::Pcx => "PCX Image",
+            Self::Ktx => "Khronos Texture (KTX)",
+            Self::Astc => "ASTC GPU Texture",
+            Self::Pvr => "PowerVR Texture (PVR)",
+            Self::GpuTexture => "GPU Compressed Texture",
+            Self::Avif => "AVIF Image",
+            Self::Jxl => "JPEG XL Image",
+            Self::Jpeg2000 => "JPEG 2000 Image",
+            Self::CameraRaw => "Camera RAW Photo",
+            Self::NextGenImage => "HEIF / Next-Gen Image",
+        }
+    }
+
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPG",
+            Self::Webp => "WEBP",
+            Self::Gif => "GIF",
+            Self::Bmp => "BMP",
+            Self::Tiff => "TIFF",
+            Self::Tga => "TGA",
+            Self::Pnm => "PNM",
+            Self::Ico => "ICO",
+            Self::Qoi => "QOI",
+            Self::Exr => "EXR",
+            Self::Hdr => "HDR",
+            Self::Dds => "DDS",
+            Self::Psd => "PSD",
+            Self::Ora => "ORA",
+            Self::Kra => "KRA",
+            Self::Xcf => "XCF",
+            Self::Pcx => "PCX",
+            Self::Ktx => "KTX",
+            Self::Astc => "ASTC",
+            Self::Pvr => "PVR",
+            Self::GpuTexture => "TEX",
+            Self::Avif => "AVIF",
+            Self::Jxl => "JXL",
+            Self::Jpeg2000 => "JP2",
+            Self::CameraRaw => "RAW",
+            Self::NextGenImage => "HEIF",
+        }
+    }
+
+    pub fn is_hdr(self) -> bool {
+        matches!(self, Self::Exr | Self::Hdr)
+    }
+
+    pub fn is_layered(self) -> bool {
+        matches!(self, Self::Psd | Self::Ora | Self::Kra | Self::Xcf)
+    }
+}
+
 /// High-level format classification across the UFO-Neo roadmap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileFormat {
@@ -88,6 +194,11 @@ pub enum FileFormat {
         kind: TextKind,
         language: String,
     },
+    Image {
+        kind: ImageKind,
+        format_name: String,
+    },
+    Pdf,
     UnsupportedPhase {
         category: &'static str,
         format_name: String,
@@ -104,6 +215,8 @@ impl FileFormat {
         };
         match self {
             Self::Text { kind, .. } => format!("{}{}", kind.display_name().to_uppercase(), ext_upper),
+            Self::Image { format_name, .. } => format!("{}{}", format_name.to_uppercase(), ext_upper),
+            Self::Pdf => format!("PDF DOCUMENT{}", ext_upper),
             Self::UnsupportedPhase { format_name, .. } => {
                 format!("{}{}", format_name.to_uppercase(), ext_upper)
             }
@@ -113,6 +226,8 @@ impl FileFormat {
     pub fn language_label(&self) -> String {
         match self {
             Self::Text { language, .. } => language.to_uppercase(),
+            Self::Image { kind, .. } => kind.short_badge().to_string(),
+            Self::Pdf => "PDF".to_string(),
             Self::UnsupportedPhase { category, .. } => category.to_uppercase(),
         }
     }
@@ -166,6 +281,17 @@ pub fn detect_format(path: &Path, bytes: &[u8]) -> FileFormat {
         "vcf" => return text(TextKind::VCard, "vCard"),
         "ics" | "ical" | "vcs" => return text(TextKind::Calendar, "iCalendar"),
         _ => {}
+    }
+
+
+    // 3b. PDF document format (Phase 3)
+    if ext == "pdf" {
+        return FileFormat::Pdf;
+    }
+
+    // 3c. Section 2 raster image & photography formats (Phase 2)
+    if let Some(img_fmt) = detect_image_extension(&ext) {
+        return img_fmt;
     }
 
     // 4. Common source code, config, subtitle & structured text formats.
@@ -237,53 +363,135 @@ pub fn looks_like_text(bytes: &[u8]) -> bool {
     sample.iter().filter(|&&b| b == 0).count() == 0
 }
 
+fn img(kind: ImageKind, name: &str) -> FileFormat {
+    FileFormat::Image {
+        kind,
+        format_name: name.to_string(),
+    }
+}
+
+fn detect_image_extension(ext: &str) -> Option<FileFormat> {
+    let res = match ext {
+        "png" => img(ImageKind::Png, "PNG Image"),
+        "jpg" | "jpeg" | "jpe" | "jfif" => img(ImageKind::Jpeg, "JPEG Image"),
+        "webp" => img(ImageKind::Webp, "WebP Image"),
+        "gif" => img(ImageKind::Gif, "GIF Image"),
+        "bmp" | "dib" => img(ImageKind::Bmp, "Bitmap (BMP)"),
+        "tif" | "tiff" => img(ImageKind::Tiff, "TIFF Image"),
+        "tga" | "icb" => img(ImageKind::Tga, "Targa (TGA)"),
+        "ppm" | "pgm" | "pbm" | "pnm" | "pam" => img(ImageKind::Pnm, "Netpbm Image"),
+        "ico" => img(ImageKind::Ico, "Windows Icon"),
+        "qoi" => img(ImageKind::Qoi, "QOI Image"),
+        "exr" => img(ImageKind::Exr, "OpenEXR HDR"),
+        "hdr" => img(ImageKind::Hdr, "Radiance HDR"),
+        "dds" => img(ImageKind::Dds, "DirectDraw Surface"),
+        "psd" => img(ImageKind::Psd, "Photoshop Document"),
+        "psb" => img(ImageKind::Psd, "Photoshop Large Document (PSB)"),
+        "ora" => img(ImageKind::Ora, "OpenRaster Layered Image"),
+        "kra" => img(ImageKind::Kra, "Krita Project"),
+        "xcf" => img(ImageKind::Xcf, "GIMP Project"),
+        "pcx" => img(ImageKind::Pcx, "PCX Image"),
+        "ktx" | "ktx2" => img(ImageKind::Ktx, "Khronos Texture"),
+        "astc" => img(ImageKind::Astc, "ASTC GPU Texture"),
+        "basis" => img(ImageKind::GpuTexture, "Basis Universal Texture"),
+        "pvr" => img(ImageKind::Pvr, "PowerVR Texture"),
+        "heic" | "heif" => img(ImageKind::NextGenImage, "HEIF / HEIC Image"),
+        "avif" => img(ImageKind::Avif, "AVIF Image"),
+        "jxl" => img(ImageKind::Jxl, "JPEG XL Image"),
+        "jp2" | "j2k" => img(ImageKind::Jpeg2000, "JPEG 2000 Image"),
+        "raw" => img(ImageKind::CameraRaw, "Camera RAW Image"),
+        "cr2" => img(ImageKind::CameraRaw, "Canon CR2 RAW"),
+        "cr3" => img(ImageKind::CameraRaw, "Canon CR3 RAW"),
+        "nef" => img(ImageKind::CameraRaw, "Nikon NEF RAW"),
+        "arw" => img(ImageKind::CameraRaw, "Sony ARW RAW"),
+        "dng" => img(ImageKind::CameraRaw, "Adobe DNG RAW"),
+        "orf" => img(ImageKind::CameraRaw, "Olympus ORF RAW"),
+        "rw2" => img(ImageKind::CameraRaw, "Panasonic RW2 RAW"),
+        "raf" => img(ImageKind::CameraRaw, "Fujifilm RAF RAW"),
+        "pef" => img(ImageKind::CameraRaw, "Pentax PEF RAW"),
+        "srw" => img(ImageKind::CameraRaw, "Samsung SRW RAW"),
+        "3fr" => img(ImageKind::CameraRaw, "Hasselblad 3FR RAW"),
+        _ => return None,
+    };
+    Some(res)
+}
+
 fn detect_by_magic_bytes(bytes: &[u8], ext: &str) -> Option<FileFormat> {
     if bytes.len() < 4 {
         return None;
     }
     if bytes.starts_with(b"%PDF-") {
-        return Some(FileFormat::UnsupportedPhase {
-            category: "Document",
-            format_name: "PDF Document".into(),
-            planned_phase: "Phase 2 (Rich Binary Documents)",
-        });
+        return Some(FileFormat::Pdf);
     }
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        return Some(FileFormat::UnsupportedPhase {
-            category: "Image",
-            format_name: "PNG Image".into(),
-            planned_phase: "Phase 2 (Images & Vector)",
-        });
+        return Some(img(ImageKind::Png, "PNG Image"));
     }
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Some(FileFormat::UnsupportedPhase {
-            category: "Image",
-            format_name: "JPEG Image".into(),
-            planned_phase: "Phase 2 (Images & Vector)",
-        });
+        return Some(img(ImageKind::Jpeg, "JPEG Image"));
     }
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return Some(FileFormat::UnsupportedPhase {
-            category: "Image",
-            format_name: "GIF Image".into(),
-            planned_phase: "Phase 2 (Images & Vector)",
-        });
+        return Some(img(ImageKind::Gif, "GIF Image"));
     }
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some(FileFormat::UnsupportedPhase {
-            category: "Image",
-            format_name: "WebP Image".into(),
-            planned_phase: "Phase 2 (Images & Vector)",
-        });
+        return Some(img(ImageKind::Webp, "WebP Image"));
+    }
+    if bytes.starts_with(b"8BPS") {
+        let name = if ext == "psb" || (bytes.len() >= 6 && bytes[5] == 2) {
+            "Photoshop Large Document (PSB)"
+        } else {
+            "Photoshop Document"
+        };
+        return Some(img(ImageKind::Psd, name));
+    }
+    if bytes.starts_with(b"gimp xcf ") {
+        return Some(img(ImageKind::Xcf, "GIMP Project"));
+    }
+    if bytes.starts_with(&[0x76, 0x2F, 0x31, 0x01]) {
+        return Some(img(ImageKind::Exr, "OpenEXR HDR"));
+    }
+    if bytes.starts_with(b"#?RADIANCE") || bytes.starts_with(b"#?RGBE") {
+        return Some(img(ImageKind::Hdr, "Radiance HDR"));
+    }
+    if bytes.starts_with(b"DDS ") {
+        return Some(img(ImageKind::Dds, "DirectDraw Surface"));
+    }
+    if bytes.starts_with(b"qoif") {
+        return Some(img(ImageKind::Qoi, "QOI Image"));
+    }
+    if bytes.starts_with(&[0x13, 0xAB, 0xA1, 0x5C]) {
+        return Some(img(ImageKind::Astc, "ASTC GPU Texture"));
+    }
+    if bytes.starts_with(b"PVR\x03") {
+        return Some(img(ImageKind::Pvr, "PowerVR Texture"));
+    }
+    if bytes.starts_with(&[0xFF, 0x0A])
+        || (bytes.len() >= 12 && bytes[0..12] == [0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A])
+    {
+        return Some(img(ImageKind::Jxl, "JPEG XL Image"));
+    }
+    if bytes.len() >= 12 && bytes[0..12] == [0x00, 0x00, 0x00, 0x0C, b'j', b'P', b' ', b' ', 0x0D, 0x0A, 0x87, 0x0A] {
+        return Some(img(ImageKind::Jpeg2000, "JPEG 2000 Image"));
+    }
+    if bytes.len() >= 12 && &bytes[0..7] == b"\xABKTX 11" || (bytes.len() >= 12 && &bytes[0..7] == b"\xABKTX 20") {
+        return Some(img(ImageKind::Ktx, "Khronos Texture"));
+    }
+    if bytes.starts_with(b"BM") && matches!(ext, "bmp" | "dib" | "") {
+        return Some(img(ImageKind::Bmp, "Bitmap (BMP)"));
     }
     if bytes.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
+        if ext == "ora" {
+            return Some(img(ImageKind::Ora, "OpenRaster Layered Image"));
+        }
+        if ext == "kra" {
+            return Some(img(ImageKind::Kra, "Krita Project"));
+        }
         let (cat, name, phase) = match ext {
-            "docx" | "docm" | "dotx" | "dotm" => ("Document", "Microsoft Word (OOXML)", "Phase 2 (Rich Binary Documents)"),
-            "odt" | "ods" | "odp" => ("Document", "OpenDocument Container", "Phase 2 (Rich Binary Documents)"),
+            "docx" | "docm" | "dotx" | "dotm" => ("Document", "Microsoft Word (OOXML)", "Phase 3 (Rich Binary Documents)"),
+            "odt" | "ods" | "odp" => ("Document", "OpenDocument Container", "Phase 3 (Rich Binary Documents)"),
             "xlsx" | "xlsm" => ("Spreadsheet", "Microsoft Excel (OOXML)", "Phase 4 (Spreadsheets & Data)"),
             "pptx" | "pptm" => ("Presentation", "Microsoft PowerPoint", "Phase 4 (Office & Presentations)"),
-            "epub" => ("E-Book", "EPUB E-Book", "Phase 2 (Rich Binary Documents)"),
-            "cbz" => ("Comic", "Comic Book ZIP", "Phase 2 (Images & Archives)"),
+            "epub" => ("E-Book", "EPUB E-Book", "Phase 3 (Rich Binary Documents)"),
+            "cbz" => ("Comic", "Comic Book ZIP", "Phase 3 (Comics & Archives)"),
             "3mf" => ("3D / CAD", "3D Manufacturing Format", "Phase 4 (3D & CAD)"),
             _ => ("Archive", "ZIP Archive", "Phase 4 (Archives & Packages)"),
         };
@@ -308,6 +516,16 @@ fn detect_by_magic_bytes(bytes: &[u8], ext: &str) -> Option<FileFormat> {
         });
     }
     if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if ext == "cr3" || brand == b"crx " {
+            return Some(img(ImageKind::CameraRaw, "Canon CR3 RAW"));
+        }
+        if matches!(ext, "heic" | "heif") || matches!(brand, b"heic" | b"heix" | b"mif1" | b"msf1") {
+            return Some(img(ImageKind::NextGenImage, "HEIF / HEIC Image"));
+        }
+        if ext == "avif" || matches!(brand, b"avif" | b"avis") {
+            return Some(img(ImageKind::Avif, "AVIF Image"));
+        }
         return Some(FileFormat::UnsupportedPhase {
             category: "Video",
             format_name: "ISO Base Media / MP4".into(),
@@ -387,7 +605,6 @@ fn detect_source_language(ext: &str, filename: &str) -> Option<&'static str> {
 
 fn detect_upcoming_extension(ext: &str) -> Option<FileFormat> {
     let (cat, name, phase) = match ext {
-        "pdf" => ("Document", "PDF Document", "Phase 2 (Rich Binary Documents)"),
         "doc" | "docx" | "docm" | "dotx" | "dotm" => ("Document", "Microsoft Word", "Phase 2 (Rich Binary Documents)"),
         "odt" | "fodt" => ("Document", "OpenDocument Text", "Phase 2 (Rich Binary Documents)"),
         "epub" | "mobi" | "azw" | "azw3" => ("E-Book", "E-Book Archive", "Phase 2 (Rich Binary Documents)"),

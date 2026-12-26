@@ -3,6 +3,7 @@ mod detector;
 mod encoding;
 mod image_cache;
 mod metadata;
+mod spring;
 mod theme;
 mod ui;
 mod viewers;
@@ -27,6 +28,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport,
+        renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
 

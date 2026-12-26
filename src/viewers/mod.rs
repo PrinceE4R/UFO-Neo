@@ -1,7 +1,10 @@
 pub mod html;
+pub mod image_decode;
+pub mod image_viewer;
 pub mod log_viewer;
 pub mod markdown;
 pub mod markup;
+pub mod pdf_viewer;
 pub mod rtf;
 pub mod structured;
 pub mod text_common;
@@ -93,6 +96,28 @@ pub fn render_document_body(
                 }
             }
         }
+        FileFormat::Image { format_name, .. } => {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{} — image data unavailable", format_name))
+                        .monospace()
+                        .size(13.0)
+                        .color(p.text_secondary),
+                );
+            });
+            ViewerAction::default()
+        }
+        FileFormat::Pdf => {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    egui::RichText::new("PDF DOCUMENT — data unavailable")
+                        .monospace()
+                        .size(13.0)
+                        .color(p.text_secondary),
+                );
+            });
+            ViewerAction::default()
+        }
         FileFormat::UnsupportedPhase {
             category,
             format_name,
@@ -133,7 +158,7 @@ pub fn render_document_body(
                             );
                             ui.add_space(12.0);
                             ui.label(
-                                egui::RichText::new("Phase 1 Active Engine: All Text, HTML, Markup, Log, NFO, RTF, EML, MBOX, VCF, ICS, FB2, MHTML & Source Formats.")
+                                egui::RichText::new("Active Engines: Phase 1 (Text, HTML, Markup & Code) + Phase 2 (Raster Images, PSD/ORA Layers, EXR/HDR 3D View & Camera RAW).")
                                     .size(11.5)
                                     .monospace()
                                     .color(p.text_muted),

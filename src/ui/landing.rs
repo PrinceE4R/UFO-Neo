@@ -31,7 +31,7 @@ pub fn render_landing(
         ui.add_space(6.0);
         ui.label(
             egui::RichText::new(
-                "PHASE 1  //  UNIVERSAL TEXT, HTML, MARKUP & STRUCTURED DOCUMENT ENGINE",
+                "PHASE 3  //  WGPU ENGINE · TEXT, IMAGES, 3D HDR & THEMED PDF VIEWER",
             )
             .monospace()
             .size(11.0)
@@ -47,6 +47,22 @@ pub fn render_landing(
         if ui.is_rect_visible(rect) {
             let painter = ui.painter();
             painter.rect_filled(rect, CornerRadius::same(14), p.bg_surface);
+            if let Some(pointer) = ui.ctx().input(|i| i.pointer.hover_pos()) {
+                if rect.contains(pointer) {
+                    let clipped = painter.with_clip_rect(rect);
+                    clipped.circle_filled(
+                        pointer,
+                        115.0,
+                        egui::Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 14),
+                    );
+                    clipped.circle_filled(
+                        pointer,
+                        56.0,
+                        egui::Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 20),
+                    );
+                    ui.ctx().request_repaint();
+                }
+            }
             paint_dashed_rect(painter, rect, 8.0, 6.0, Stroke::new(1.5, p.border_strong));
 
             // Crisp Phosphor upload icon
@@ -134,8 +150,8 @@ pub fn render_landing(
 
         ui.add_space(24.0);
 
-        let row1 = ["PLAIN TEXT", "MARKDOWN / MDX", "HTML", "RST / ADOC / ORG"];
-        let row2 = ["RTF / TEX / TYP", "LOGS / NFO", "EML / MBOX / MHTML", "VCF / ICS / FB2"];
+        let row1 = ["PDF (THEMED FILTER)", "PNG / JPG / AVIF / JXL", "PSD / ORA / KRA LAYERS", "EXR / HDR 3D VIEW"];
+        let row2 = ["MARKDOWN / MDX / HTML", "RTF / TEX / RST / ORG", "LOGS / NFO / EML / VCF", "SOURCE CODE"];
 
         for row in [row1, row2] {
             let approx_w: f32 = row

@@ -1,10 +1,15 @@
 use crate::detector::FileFormat;
+use crate::spring::track_tooltip;
 use crate::metadata::{format_number, FileMetadata};
 use crate::theme::{
     display_font, paint_chamfered_frame, render_window_controls, Palette,
 };
+use crate::viewers::image_decode::{ChannelView, LoadedImage, ToneMapMode};
+use crate::viewers::image_viewer::ImageViewOptions;
+use crate::viewers::pdf_viewer::{LoadedPdf, PdfColorFilter, PdfViewOptions};
 use eframe::egui::{
-    self, Color32, CornerRadius, FontId, Margin, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, Vec2,
+    self, Color32, CornerRadius, FontId, Margin, Pos2, Rect, ScrollArea, Sense, Stroke,
+    TextureHandle, Ui, Vec2,
 };
 use std::path::PathBuf;
 
@@ -13,12 +18,20 @@ pub struct SidebarActions {
 }
 
 /// Render the signature right-hand UFO-Neo Inspector panel (SYSTEM on Landing, METADATA on active file)
-/// with integrated frameless window controls, 90-degree rotated display typography, and technical telemetry rules.
+/// with integrated frameless window controls, 90-degree rotated display typography, technical telemetry rules,
+/// PSD/ORA layer visibility toggles, and EXR/HDR 3D Environment View & tone-mapping controls.
+#[allow(clippy::too_many_arguments)]
 pub fn render_sidebar(
     ui: &mut Ui,
     active_meta: Option<&FileMetadata>,
     active_format: Option<&FileFormat>,
     preview_lines: Option<&[String]>,
+    active_image: Option<&mut LoadedImage>,
+    image_opts: Option<&mut ImageViewOptions>,
+    image_thumb: Option<&TextureHandle>,
+    active_pdf: Option<&LoadedPdf>,
+    pdf_opts: Option<&mut PdfViewOptions>,
+    pdf_thumb: Option<&TextureHandle>,
     recent_files: &[PathBuf],
     p: &Palette,
 ) -> SidebarActions {
@@ -64,7 +77,7 @@ pub fn render_sidebar(
         }
     }
 
-    // Window controls positioned in the top-right corner of the sidebar (directly like the reference!)
+    // Window controls positioned in the top-right corner of the sidebar
     let controls_rect = Rect::from_min_max(
         Pos2::new(full_rect.right() - 108.0, full_rect.top() + 10.0),
         Pos2::new(full_rect.right() - 10.0, full_rect.top() + 38.0),
@@ -119,38 +132,42 @@ pub fn render_sidebar(
             bottom: 4,
         })
         .show(&mut content_ui, |ui| {
-            // Subtle slim dark floating scrollbar so it never draws a thick white bar over [FN]/[FT] tags
-            ui.style_mut().spacing.scroll.floating = true;
-            ui.style_mut().spacing.scroll.bar_width = 4.0;
-            ui.style_mut().spacing.scroll.floating_width = 3.0;
-            ui.visuals_mut().widgets.inactive.bg_fill =
-                Color32::from_rgba_unmultiplied(0x09, 0x09, 0x09, 55);
-            ui.visuals_mut().widgets.hovered.bg_fill =
-                Color32::from_rgba_unmultiplied(0x09, 0x09, 0x09, 110);
-            ui.visuals_mut().widgets.active.bg_fill =
-                Color32::from_rgba_unmultiplied(0x09, 0x09, 0x09, 150);
-
             draw_heavy_rule(ui, p.sidebar_rule);
             ui.add_space(10.0);
 
+            // Scroll wheel enabled with scrollbar completely hidden
             ScrollArea::vertical()
                 .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| {
-                    egui::Frame::new()
-                        .inner_margin(Margin {
-                            left: 0,
-                            right: 8,
-                            top: 0,
-                            bottom: 0,
-                        })
-                        .show(ui, |ui| {
-                            if let (Some(meta), Some(fmt)) = (active_meta, active_format) {
-                                render_metadata_fields(ui, meta, fmt, preview_lines, p);
-                            } else {
-                                render_system_fields(ui, recent_files, &mut actions, p);
-                            }
-                            ui.add_space(12.0);
-                        });
+                    if let (Some(meta), Some(fmt)) = (active_meta, active_format) {
+                        if let (Some(img), Some(opts)) = (active_image, image_opts) {
+                            render_image_metadata_and_controls(
+                                ui,
+                                meta,
+                                fmt,
+                                img,
+                                opts,
+                                image_thumb,
+                                p,
+                            );
+                        } else if let (Some(doc), Some(popts)) = (active_pdf, pdf_opts) {
+                            render_pdf_metadata_and_controls(
+                                ui,
+                                meta,
+                                fmt,
+                                doc,
+                                popts,
+                                pdf_thumb,
+                                p,
+                            );
+                        } else {
+                            render_metadata_fields(ui, meta, fmt, preview_lines, p);
+                        }
+                    } else {
+                        render_system_fields(ui, recent_files, &mut actions, p);
+                    }
+                    ui.add_space(14.0);
                 });
         });
 
@@ -213,15 +230,16 @@ pub fn render_chamfered_toggle_tab(
                 p.sidebar_fg,
             );
 
-            if resp
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(if sidebar_open {
-                    "Collapse Inspector"
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            track_tooltip(
+                &resp,
+                if sidebar_open {
+                    "COLLAPSE INSPECTOR"
                 } else {
-                    "Expand Inspector"
-                })
-                .clicked()
-            {
+                    "EXPAND INSPECTOR"
+                },
+            );
+            if resp.clicked() {
                 clicked = true;
             }
         });
@@ -236,7 +254,7 @@ fn render_system_fields(
     p: &Palette,
 ) {
     major_block(ui, "STATUS", "IDLE / READY", p);
-    major_block(ui, "ENGINE", "UFO NEO v0.1 // PHASE 1", p);
+    major_block(ui, "ENGINE", "UFO NEO v0.3 // WGPU", p);
 
     ui.label(
         egui::RichText::new("RECENT FILES")
@@ -294,10 +312,10 @@ fn render_system_fields(
     );
     ui.add_space(6.0);
     let arch = [
-        ("AUTO-DETECT FORMAT", "[MAG]"),
-        ("NATIVE EGUI ENGINE", "[GPU]"),
-        ("LOCAL IMAGE & LINK RESOLVER", "[IO]"),
+        ("WGPU HARDWARE RENDERER", "[GPU]"),
         ("20 TEXT & HTML FORMATS", "[P1]"),
+        ("RASTER, HDR & 3D VIEW", "[P2]"),
+        ("FULL PDF + THEMED FILTER", "[P3]"),
     ];
     for (idx, (item, tag)) in arch.iter().enumerate() {
         ui.label(
@@ -336,7 +354,7 @@ fn render_system_fields(
         clipped.text(
             Pos2::new(rect.center().x, rect.top() + 36.0),
             egui::Align2::CENTER_CENTER,
-            egui_phosphor::regular::FILE_CODE,
+            egui_phosphor::regular::IMAGE,
             FontId::proportional(28.0),
             p.sidebar_fg,
         );
@@ -348,6 +366,549 @@ fn render_system_fields(
             p.sidebar_fg,
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_image_metadata_and_controls(
+    ui: &mut Ui,
+    meta: &FileMetadata,
+    fmt: &FileFormat,
+    img: &mut LoadedImage,
+    opts: &mut ImageViewOptions,
+    image_thumb: Option<&TextureHandle>,
+    p: &Palette,
+) {
+    tagged_meta_row(ui, "FILE NAME", &meta.file_name.to_uppercase(), "[FN]", p);
+    tagged_meta_row(ui, "FILE TYPE", &fmt.type_label(&meta.extension), "[FT]", p);
+
+    let mp = (img.width as f64 * img.height as f64) / 1_000_000.0;
+    let dim_str = format!("{} × {} PX ({:.2} MP)", img.width, img.height, mp);
+    tagged_meta_row(ui, "DIMENSIONS", &dim_str, "[DIM]", p);
+
+    let color_str = format!("{} · {}", img.color_info, img.bit_depth);
+    tagged_meta_row(ui, "COLOR / DEPTH", &color_str, "[CLR]", p);
+
+    // -----------------------------------------------------------------
+    // VIEWPORT MODE (2D FLAT vs 3D SPHERE) & HDR CONTROLS (EXR / HDR)
+    // -----------------------------------------------------------------
+    ui.label(
+        egui::RichText::new(if img.is_hdr() {
+            "3D VIEW & HDR PIPELINE"
+        } else {
+            "VIEWPORT PROJECTION"
+        })
+        .size(10.0)
+        .color(p.sidebar_muted)
+        .strong(),
+    );
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if sidebar_toggle_chip(
+            ui,
+            &format!("{} 2D FLAT", egui_phosphor::regular::IMAGE),
+            !opts.is_3d_view,
+            p,
+        ) {
+            opts.is_3d_view = false;
+        }
+        if sidebar_toggle_chip(
+            ui,
+            &format!("{} 3D SPHERE", egui_phosphor::regular::GLOBE),
+            opts.is_3d_view,
+            p,
+        ) {
+            opts.is_3d_view = true;
+            opts.sphere_dirty = true;
+        }
+    });
+
+    if opts.is_3d_view {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("FOV {:.0}°", opts.fov_deg))
+                    .monospace()
+                    .size(10.5)
+                    .color(p.sidebar_fg)
+                    .strong(),
+            );
+            let s = ui.add(
+                egui::Slider::new(&mut opts.fov_deg, 25.0..=120.0)
+                    .show_value(false),
+            );
+            if s.changed() {
+                opts.sphere_dirty = true;
+            }
+            if sidebar_toggle_chip(ui, "RESET", false, p) {
+                opts.yaw_spring.target = 0.0;
+                opts.pitch_spring.target = 0.0;
+                opts.fov_spring.target = 75.0;
+                opts.fov_deg = 75.0;
+                opts.sphere_dirty = true;
+            }
+        });
+    }
+
+    if img.is_hdr() {
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("EV {:+.1}", opts.exposure_ev))
+                    .monospace()
+                    .size(10.5)
+                    .color(p.sidebar_fg)
+                    .strong(),
+            );
+            if ui
+                .add(egui::Slider::new(&mut opts.exposure_ev, -5.0..=5.0).show_value(false))
+                .changed()
+            {
+                opts.hdr_dirty = true;
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("GAMMA {:.2}", opts.gamma))
+                    .monospace()
+                    .size(10.5)
+                    .color(p.sidebar_fg)
+                    .strong(),
+            );
+            if ui
+                .add(egui::Slider::new(&mut opts.gamma, 0.5..=3.5).show_value(false))
+                .changed()
+            {
+                opts.hdr_dirty = true;
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for mode in [ToneMapMode::Aces, ToneMapMode::Reinhard, ToneMapMode::Linear] {
+                if sidebar_toggle_chip(ui, mode.label(), opts.tonemap == mode, p) {
+                    opts.tonemap = mode;
+                    opts.hdr_dirty = true;
+                }
+            }
+        });
+        ui.add_space(5.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for ch in [
+                ChannelView::Rgb,
+                ChannelView::Red,
+                ChannelView::Green,
+                ChannelView::Blue,
+                ChannelView::Luma,
+            ] {
+                if sidebar_toggle_chip(ui, ch.label(), opts.channel == ch, p) {
+                    opts.channel = ch;
+                    opts.hdr_dirty = true;
+                }
+            }
+        });
+    }
+
+    ui.add_space(6.0);
+    draw_heavy_rule(ui, p.sidebar_rule);
+    ui.add_space(10.0);
+
+    // -----------------------------------------------------------------
+    // INTERACTIVE LAYER VISIBILITY PANEL (PSD / ORA / KRA)
+    // -----------------------------------------------------------------
+    if img.has_layers() {
+        let mut layers_changed = false;
+        let can_toggle = img.layers.iter().any(|l| l.toggleable);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("LAYERS ({})", img.layers.len()))
+                    .size(10.0)
+                    .color(p.sidebar_muted)
+                    .strong(),
+            );
+            if can_toggle {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if sidebar_toggle_chip(ui, "NONE", false, p) {
+                        for l in &mut img.layers {
+                            if l.toggleable {
+                                l.visible = false;
+                            }
+                        }
+                        layers_changed = true;
+                    }
+                    if sidebar_toggle_chip(ui, "ALL", false, p) {
+                        for l in &mut img.layers {
+                            if l.toggleable {
+                                l.visible = true;
+                            }
+                        }
+                        layers_changed = true;
+                    }
+                });
+            }
+        });
+        ui.add_space(6.0);
+
+        let layer_count = img.layers.len();
+        for (idx, layer) in img.layers.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let eye_icon = if layer.visible {
+                    egui_phosphor::regular::EYE
+                } else {
+                    egui_phosphor::regular::EYE_SLASH
+                };
+                let (btn_rect, btn_resp) =
+                    ui.allocate_exact_size(Vec2::new(22.0, 20.0), Sense::click());
+                if layer.toggleable && btn_resp.hovered() {
+                    ui.painter().rect_filled(
+                        btn_rect,
+                        CornerRadius::same(4),
+                        Color32::from_rgba_unmultiplied(0x09, 0x09, 0x09, 32),
+                    );
+                }
+                ui.painter().text(
+                    btn_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    eye_icon,
+                    FontId::proportional(14.0),
+                    if layer.visible {
+                        p.sidebar_fg
+                    } else {
+                        p.sidebar_muted
+                    },
+                );
+                if layer.toggleable
+                    && btn_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(if layer.visible {
+                            "Hide layer"
+                        } else {
+                            "Show layer"
+                        })
+                        .clicked()
+                {
+                    layer.visible = !layer.visible;
+                    layers_changed = true;
+                }
+
+                let name_col = if layer.visible {
+                    p.sidebar_fg
+                } else {
+                    p.sidebar_muted
+                };
+                let name_text = truncate_end(&layer.name.to_uppercase(), 20);
+                let name_resp = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(name_text)
+                            .size(11.5)
+                            .color(name_col)
+                            .strong(),
+                    )
+                    .sense(Sense::click()),
+                );
+                if layer.toggleable
+                    && name_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                {
+                    layer.visible = !layer.visible;
+                    layers_changed = true;
+                }
+            });
+
+            if idx + 1 < layer_count {
+                draw_tagged_subrule(ui, &format!("[L{:02}]", idx + 1), p);
+            }
+        }
+
+        if layers_changed {
+            img.recomposite_layers();
+            opts.texture_dirty = true;
+            opts.sphere_dirty = true;
+        }
+
+        ui.add_space(6.0);
+        draw_heavy_rule(ui, p.sidebar_rule);
+        ui.add_space(10.0);
+    }
+
+    // Extra technical notes (HDR dynamic range, RAW preview info, etc.)
+    for (k, v) in &img.extra_notes {
+        tagged_meta_row(ui, k, v, "[TX]", p);
+    }
+
+    tagged_meta_row(ui, "FILE SIZE", &meta.size_human, "[SZ]", p);
+    tagged_meta_row(ui, "MODIFIED", &meta.modified, "[TS]", p);
+    tagged_meta_row(ui, "DIRECTORY", &meta.directory, "[DIR]", p);
+
+    ui.label(
+        egui::RichText::new("SHA-256")
+            .size(10.0)
+            .color(p.sidebar_muted)
+            .strong(),
+    );
+    ui.label(
+        egui::RichText::new(&meta.sha256)
+            .monospace()
+            .size(9.5)
+            .color(p.sidebar_fg),
+    );
+    ui.add_space(12.0);
+
+    // Chamfered Image Thumbnail Preview card
+    if let Some(tex) = image_thumb {
+        let card_w = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(card_w, 122.0), Sense::hover());
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter();
+            paint_chamfered_frame(
+                painter,
+                rect,
+                16.0,
+                Color32::from_rgb(0x0B, 0x0B, 0x0B),
+                Stroke::new(1.5, p.sidebar_fg),
+            );
+            let inner = rect.shrink(10.0);
+            let tsz = tex.size_vec2();
+            let scale = (inner.width() / tsz.x.max(1.0)).min((inner.height() - 16.0) / tsz.y.max(1.0));
+            let draw_sz = tsz * scale;
+            let img_r = Rect::from_center_size(
+                Pos2::new(inner.center().x, inner.top() + (inner.height() - 16.0) * 0.5),
+                draw_sz,
+            );
+            painter.image(
+                tex.id(),
+                img_r,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            painter.text(
+                Pos2::new(rect.left() + 12.0, rect.bottom() - 12.0),
+                egui::Align2::LEFT_CENTER,
+                truncate_end(&meta.file_name.to_uppercase(), 26),
+                FontId::monospace(9.0),
+                Color32::WHITE,
+            );
+        }
+    }
+}
+
+
+#[allow(clippy::too_many_arguments)]
+fn render_pdf_metadata_and_controls(
+    ui: &mut Ui,
+    meta: &FileMetadata,
+    fmt: &FileFormat,
+    doc: &LoadedPdf,
+    opts: &mut PdfViewOptions,
+    pdf_thumb: Option<&TextureHandle>,
+    p: &Palette,
+) {
+    tagged_meta_row(ui, "FILE NAME", &meta.file_name.to_uppercase(), "[FN]", p);
+    tagged_meta_row(ui, "FILE TYPE", &fmt.type_label(&meta.extension), "[FT]", p);
+    tagged_meta_row(
+        ui,
+        "PAGES",
+        &format!("PAGE {} OF {}", opts.current_page + 1, doc.page_count),
+        "[PG]",
+        p,
+    );
+    let (pt_w, pt_h) = doc.current_page_pt;
+    let mm_w = pt_w * 25.4 / 72.0;
+    let mm_h = pt_h * 25.4 / 72.0;
+    tagged_meta_row(
+        ui,
+        "PAGE SIZE",
+        &format!("{:.0} × {:.0} PT ({:.0} × {:.0} MM)", pt_w, pt_h, mm_w, mm_h),
+        "[DIM]",
+        p,
+    );
+
+    // -----------------------------------------------------------------
+    // PDF THEME COLOR FILTER
+    // -----------------------------------------------------------------
+    ui.label(
+        egui::RichText::new("PDF COLOR FILTER")
+            .size(10.0)
+            .color(p.sidebar_muted)
+            .strong(),
+    );
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        for f in [
+            PdfColorFilter::Original,
+            PdfColorFilter::Themed,
+            PdfColorFilter::Duotone,
+        ] {
+            if sidebar_toggle_chip(ui, f.label(), opts.filter == f, p) {
+                opts.filter = f;
+                opts.filter_dirty = true;
+            }
+        }
+    });
+
+    ui.add_space(10.0);
+
+    // -----------------------------------------------------------------
+    // PAGE NAVIGATION & QUICK JUMP
+    // -----------------------------------------------------------------
+    if doc.page_count > 1 {
+        ui.label(
+            egui::RichText::new("PAGE NAVIGATION")
+                .size(10.0)
+                .color(p.sidebar_muted)
+                .strong(),
+        );
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            if sidebar_toggle_chip(ui, "FIRST", false, p) && opts.current_page != 0 {
+                opts.current_page = 0;
+                opts.page_dirty = true;
+            }
+            if sidebar_toggle_chip(ui, "PREV", false, p) && opts.current_page > 0 {
+                opts.current_page -= 1;
+                opts.page_dirty = true;
+            }
+            if sidebar_toggle_chip(ui, "NEXT", false, p)
+                && opts.current_page + 1 < doc.page_count
+            {
+                opts.current_page += 1;
+                opts.page_dirty = true;
+            }
+            if sidebar_toggle_chip(ui, "LAST", false, p)
+                && opts.current_page != doc.page_count - 1
+            {
+                opts.current_page = doc.page_count - 1;
+                opts.page_dirty = true;
+            }
+        });
+        ui.add_space(6.0);
+        let mut page_one_based = (opts.current_page + 1) as usize;
+        if ui
+            .add(
+                egui::Slider::new(&mut page_one_based, 1..=doc.page_count)
+                    .show_value(true),
+            )
+            .changed()
+        {
+            let target = page_one_based.saturating_sub(1);
+            if target != opts.current_page {
+                opts.current_page = target;
+                opts.page_dirty = true;
+            }
+        }
+        ui.add_space(10.0);
+    }
+
+    // -----------------------------------------------------------------
+    // RASTERIZATION QUALITY (DPI SCALE)
+    // -----------------------------------------------------------------
+    ui.label(
+        egui::RichText::new("RENDER QUALITY")
+            .size(10.0)
+            .color(p.sidebar_muted)
+            .strong(),
+    );
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        for (lbl, sc) in [("1.5x", 1.5_f32), ("2.0x HI-DPI", 2.0_f32), ("3.0x ULTRA", 3.0_f32)] {
+            if sidebar_toggle_chip(ui, lbl, (opts.render_scale - sc).abs() < 0.05, p) {
+                opts.render_scale = sc;
+                opts.page_dirty = true;
+            }
+        }
+    });
+
+    ui.add_space(6.0);
+    draw_heavy_rule(ui, p.sidebar_rule);
+    ui.add_space(10.0);
+
+    tagged_meta_row(ui, "FILE SIZE", &meta.size_human, "[SZ]", p);
+    tagged_meta_row(ui, "MODIFIED", &meta.modified, "[TS]", p);
+    tagged_meta_row(ui, "DIRECTORY", &meta.directory, "[DIR]", p);
+
+    ui.label(
+        egui::RichText::new("SHA-256")
+            .size(10.0)
+            .color(p.sidebar_muted)
+            .strong(),
+    );
+    ui.label(
+        egui::RichText::new(&meta.sha256)
+            .monospace()
+            .size(9.5)
+            .color(p.sidebar_fg),
+    );
+    ui.add_space(12.0);
+
+    // Chamfered Page Preview Card
+    if let Some(tex) = pdf_thumb {
+        let card_w = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(card_w, 132.0), Sense::hover());
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter();
+            paint_chamfered_frame(
+                painter,
+                rect,
+                16.0,
+                Color32::from_rgb(0x0B, 0x0B, 0x0B),
+                Stroke::new(1.5, p.sidebar_fg),
+            );
+            let inner = rect.shrink(10.0);
+            let tsz = tex.size_vec2();
+            let scale = (inner.width() / tsz.x.max(1.0))
+                .min((inner.height() - 16.0) / tsz.y.max(1.0));
+            let draw_sz = tsz * scale;
+            let img_r = Rect::from_center_size(
+                Pos2::new(inner.center().x, inner.top() + (inner.height() - 16.0) * 0.5),
+                draw_sz,
+            );
+            painter.image(
+                tex.id(),
+                img_r,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            painter.text(
+                Pos2::new(rect.left() + 12.0, rect.bottom() - 12.0),
+                egui::Align2::LEFT_CENTER,
+                format!("PAGE {} // {}", opts.current_page + 1, opts.filter.label()),
+                FontId::monospace(9.0),
+                Color32::WHITE,
+            );
+        }
+    }
+}
+
+fn sidebar_toggle_chip(ui: &mut Ui, label: &str, active: bool, p: &Palette) -> bool {
+    let (fill, fg) = if active {
+        (p.sidebar_fg, p.sidebar_bg)
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(0x09, 0x09, 0x09, 26),
+            p.sidebar_fg,
+        )
+    };
+    let btn = egui::Button::new(
+        egui::RichText::new(label)
+            .monospace()
+            .size(10.0)
+            .color(fg)
+            .strong(),
+    )
+    .fill(fill)
+    .stroke(Stroke::new(1.0, p.sidebar_fg))
+    .corner_radius(CornerRadius::same(6));
+    ui.add(btn)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 fn render_metadata_fields(
@@ -494,36 +1055,44 @@ fn tagged_meta_row(ui: &mut Ui, label: &str, value: &str, tag: &str, p: &Palette
     draw_tagged_subrule(ui, tag, p);
 }
 
+/// Heavy 1.6px black section divider rule (matching reference sidebar).
 fn draw_heavy_rule(ui: &mut Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.5), Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::ZERO, color);
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 2.0), Sense::hover());
+    ui.painter().line_segment(
+        [
+            Pos2::new(rect.left(), rect.center().y),
+            Pos2::new(rect.right(), rect.center().y),
+        ],
+        Stroke::new(1.6, color),
+    );
 }
 
-/// Thin technical divider with a tiny right-aligned bracketed tag (e.g. `─────────── [01]`).
+/// Thin hairline technical rule with a subtle right-aligned bracketed telemetry tag (e.g., `[01]`, `[FN]`).
 fn draw_tagged_subrule(ui: &mut Ui, tag: &str, p: &Palette) {
     let w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 12.0), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        let tag_w = 28.0;
-        let y = rect.center().y;
-        painter.line_segment(
-            [Pos2::new(rect.left(), y), Pos2::new(rect.right() - tag_w - 4.0, y)],
-            Stroke::new(0.8, p.sidebar_subrule),
-        );
-        painter.text(
-            Pos2::new(rect.right(), y),
-            egui::Align2::RIGHT_CENTER,
-            tag,
-            FontId::monospace(8.0),
-            p.sidebar_muted,
-        );
-    }
-    ui.add_space(2.0);
+    let tag_w = (tag.len() as f32 * 5.2 + 8.0).min(w * 0.35);
+    let line_end = (rect.right() - tag_w).max(rect.left() + 8.0);
+    ui.painter().line_segment(
+        [
+            Pos2::new(rect.left(), rect.center().y),
+            Pos2::new(line_end, rect.center().y),
+        ],
+        Stroke::new(0.8, p.sidebar_subrule),
+    );
+    ui.painter().text(
+        Pos2::new(rect.right(), rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        tag,
+        FontId::monospace(8.5),
+        p.sidebar_muted,
+    );
 }
 
 fn truncate_end(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
+    let count = s.chars().count();
+    if count <= max_chars {
         s.to_string()
     } else {
         let head: String = s.chars().take(max_chars.saturating_sub(1)).collect();

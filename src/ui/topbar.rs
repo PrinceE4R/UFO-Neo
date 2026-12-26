@@ -1,10 +1,15 @@
 use crate::detector::FileFormat;
 use crate::metadata::{format_number, FileMetadata};
+use crate::spring::track_tooltip;
 use crate::theme::{
     badge_pill, color_to_hex, display_font, parse_hex_color, pill_button, pill_toggle,
-    render_window_controls, styled_text_input, Palette, ThemeConfig, ThemeMode, ACCENT_PRESETS,
-    DEFAULT_DARK_ACCENT, DEFAULT_LIGHT_ACCENT,
+    render_window_controls, styled_text_input, ColorSlot, Palette, ThemeConfig, ThemeMode,
+    ACCENT_PRESETS, DEFAULT_DARK_MAJOR, DEFAULT_DARK_MINOR, DEFAULT_LIGHT_MAJOR,
+    DEFAULT_LIGHT_MINOR, MINOR_DARK_PRESETS, MINOR_LIGHT_PRESETS,
 };
+use crate::viewers::image_decode::LoadedImage;
+use crate::viewers::image_viewer::{ImageScaleMode, ImageViewOptions};
+use crate::viewers::pdf_viewer::{LoadedPdf, PdfColorFilter, PdfScaleMode, PdfViewOptions};
 use crate::viewers::text_common::{count_search_matches, TextViewOptions};
 use eframe::egui::{
     self, color_picker, Color32, CornerRadius, Margin, Pos2, Sense, Stroke, StrokeKind,
@@ -107,10 +112,9 @@ pub fn render_topbar(
                     } else {
                         egui_phosphor::regular::CORNERS_OUT
                     };
-                    if pill_button(ui, fs_icon, is_fullscreen, p)
-                        .on_hover_text("Toggle Fullscreen (F11)")
-                        .clicked()
-                    {
+                    let fs_resp = pill_button(ui, fs_icon, is_fullscreen, p);
+                    track_tooltip(&fs_resp, "FULLSCREEN (F11)");
+                    if fs_resp.clicked() {
                         actions.toggle_fullscreen = true;
                     }
 
@@ -119,18 +123,22 @@ pub fn render_topbar(
                         ThemeMode::Dark => format!("{} DARK", egui_phosphor::regular::MOON),
                         ThemeMode::Light => format!("{} LIGHT", egui_phosphor::regular::SUN),
                     };
-                    if pill_button(ui, &theme_label, false, p)
-                        .on_hover_text("Switch Dark / Light mode")
-                        .clicked()
-                    {
+                    let theme_resp = pill_button(ui, &theme_label, false, p);
+                    track_tooltip(&theme_resp, "SWITCH DARK / LIGHT");
+                    if theme_resp.clicked() {
                         actions.toggle_theme = true;
                     }
 
-                    // Theme Accent Color Picker Pill (● #C8FD01)
-                    if accent_picker_pill(ui, theme_cfg.active_accent(), color_picker_open, p)
-                        .on_hover_text("Customize accent color (Dark & Light)")
-                        .clicked()
-                    {
+                    // Dual Major + Minor Theme Color Picker Pill
+                    let col_resp = accent_picker_pill(
+                        ui,
+                        theme_cfg.active_major(),
+                        theme_cfg.active_minor(),
+                        color_picker_open,
+                        p,
+                    );
+                    track_tooltip(&col_resp, "MAJOR & MINOR COLORS");
+                    if col_resp.clicked() {
                         actions.toggle_color_picker = true;
                     }
 
@@ -228,9 +236,15 @@ pub fn render_topbar(
     actions
 }
 
-fn accent_picker_pill(ui: &mut Ui, color: Color32, open: bool, p: &Palette) -> egui::Response {
-    let hex = color_to_hex(color);
-    let desired = Vec2::new(102.0, 28.0);
+fn accent_picker_pill(
+    ui: &mut Ui,
+    major: Color32,
+    minor: Color32,
+    open: bool,
+    p: &Palette,
+) -> egui::Response {
+    let hex = color_to_hex(major);
+    let desired = Vec2::new(116.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -246,9 +260,14 @@ fn accent_picker_pill(ui: &mut Ui, color: Color32, open: bool, p: &Palette) -> e
             Stroke::new(1.0, border),
             StrokeKind::Inside,
         );
-        painter.circle_filled(Pos2::new(rect.left() + 14.0, rect.center().y), 6.5, color);
+        // Major swatch dot
+        painter.circle_filled(Pos2::new(rect.left() + 14.0, rect.center().y), 6.0, major);
+        // Minor swatch dot with subtle ring
+        let minor_c = Pos2::new(rect.left() + 28.0, rect.center().y);
+        painter.circle_filled(minor_c, 6.0, minor);
+        painter.circle_stroke(minor_c, 6.0, Stroke::new(1.0, p.border_strong));
         painter.text(
-            Pos2::new(rect.left() + 27.0, rect.center().y),
+            Pos2::new(rect.left() + 41.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             hex,
             egui::FontId::monospace(11.0),
@@ -258,11 +277,12 @@ fn accent_picker_pill(ui: &mut Ui, color: Color32, open: bool, p: &Palette) -> e
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Floating Theme Color Picker panel supporting independent Dark and Light accent colors.
+/// Floating Theme Color Picker panel supporting independent Dark/Light Major (Accent) and Minor (Canvas) colors.
 pub fn render_color_picker_window(
     ctx: &egui::Context,
     open: &mut bool,
     theme_cfg: &mut ThemeConfig,
+    color_slot: &mut ColorSlot,
     hex_buf: &mut String,
     p: &Palette,
 ) -> bool {
@@ -271,47 +291,73 @@ pub fn render_color_picker_window(
         return false;
     }
 
-    egui::Window::new(format!("{} THEME & ACCENT", egui_phosphor::regular::PALETTE))
+    egui::Window::new(format!("{} THEME & COLORS", egui_phosphor::regular::PALETTE))
         .open(open)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-324.0, 56.0))
         .show(ctx, |ui| {
-            ui.set_width(270.0);
+            ui.set_width(278.0);
 
+            // Row 1: Dark / Light Mode
             ui.horizontal(|ui| {
                 let dark_lbl = format!("{} DARK", egui_phosphor::regular::MOON);
                 let light_lbl = format!("{} LIGHT", egui_phosphor::regular::SUN);
                 if pill_button(ui, &dark_lbl, theme_cfg.mode == ThemeMode::Dark, p).clicked() {
                     theme_cfg.mode = ThemeMode::Dark;
-                    *hex_buf = color_to_hex(theme_cfg.active_accent());
+                    *hex_buf = color_to_hex(theme_cfg.active_slot(*color_slot));
                     changed = true;
                 }
                 if pill_button(ui, &light_lbl, theme_cfg.mode == ThemeMode::Light, p).clicked() {
                     theme_cfg.mode = ThemeMode::Light;
-                    *hex_buf = color_to_hex(theme_cfg.active_accent());
+                    *hex_buf = color_to_hex(theme_cfg.active_slot(*color_slot));
                     changed = true;
                 }
             });
 
+            ui.add_space(8.0);
+
+            // Row 2: Major (Accent/Sidebar) vs Minor (Canvas/Background) selector
+            ui.horizontal(|ui| {
+                if pill_button(ui, "MAJOR (ACCENT)", *color_slot == ColorSlot::Major, p).clicked() {
+                    *color_slot = ColorSlot::Major;
+                    *hex_buf = color_to_hex(theme_cfg.active_slot(*color_slot));
+                }
+                if pill_button(ui, "MINOR (CANVAS)", *color_slot == ColorSlot::Minor, p).clicked() {
+                    *color_slot = ColorSlot::Minor;
+                    *hex_buf = color_to_hex(theme_cfg.active_slot(*color_slot));
+                }
+            });
+
             ui.add_space(10.0);
+            let slot_caption = match (theme_cfg.mode, *color_slot) {
+                (ThemeMode::Dark, ColorSlot::Major) => "DARK · MAJOR COLOR (ACCENT & PANEL)",
+                (ThemeMode::Dark, ColorSlot::Minor) => "DARK · MINOR COLOR (CANVAS & SURFACE)",
+                (ThemeMode::Light, ColorSlot::Major) => "LIGHT · MAJOR COLOR (ACCENT & PANEL)",
+                (ThemeMode::Light, ColorSlot::Minor) => "LIGHT · MINOR COLOR (CANVAS & SURFACE)",
+            };
             ui.label(
-                egui::RichText::new(match theme_cfg.mode {
-                    ThemeMode::Dark => "DARK MODE ACCENT",
-                    ThemeMode::Light => "LIGHT MODE ACCENT",
-                })
-                .monospace()
-                .size(10.5)
-                .color(p.text_muted),
+                egui::RichText::new(slot_caption)
+                    .monospace()
+                    .size(10.0)
+                    .color(p.text_muted),
             );
             ui.add_space(6.0);
 
+            let presets = match (theme_cfg.mode, *color_slot) {
+                (_, ColorSlot::Major) => ACCENT_PRESETS,
+                (ThemeMode::Dark, ColorSlot::Minor) => MINOR_DARK_PRESETS,
+                (ThemeMode::Light, ColorSlot::Minor) => MINOR_LIGHT_PRESETS,
+            };
+
             ui.horizontal_wrapped(|ui| {
-                for (name, preset) in ACCENT_PRESETS {
+                for (name, preset) in presets {
                     let (rect, resp) =
                         ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
-                    let is_sel = theme_cfg.active_accent() == *preset;
+                    let is_sel = theme_cfg.active_slot(*color_slot) == *preset;
                     ui.painter().circle_filled(rect.center(), 10.0, *preset);
+                    ui.painter()
+                        .circle_stroke(rect.center(), 10.0, Stroke::new(1.0, p.border_strong));
                     if is_sel {
                         ui.painter().circle_stroke(
                             rect.center(),
@@ -319,12 +365,10 @@ pub fn render_color_picker_window(
                             Stroke::new(2.0, p.text_primary),
                         );
                     }
-                    if resp
-                        .on_hover_text(*name)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        *theme_cfg.active_accent_mut() = *preset;
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    track_tooltip(&resp, name);
+                    if resp.clicked() {
+                        *theme_cfg.active_slot_mut(*color_slot) = *preset;
                         *hex_buf = color_to_hex(*preset);
                         changed = true;
                     }
@@ -333,9 +377,9 @@ pub fn render_color_picker_window(
 
             ui.add_space(10.0);
 
-            let mut active = theme_cfg.active_accent();
+            let mut active = theme_cfg.active_slot(*color_slot);
             if color_picker::color_picker_color32(ui, &mut active, color_picker::Alpha::Opaque) {
-                *theme_cfg.active_accent_mut() = active;
+                *theme_cfg.active_slot_mut(*color_slot) = active;
                 *hex_buf = color_to_hex(active);
                 changed = true;
             }
@@ -352,17 +396,27 @@ pub fn render_color_picker_window(
                 let resp = styled_text_input(ui, hex_buf, "#C8FD01", 104.0, true, p);
                 if resp.changed() {
                     if let Some(parsed) = parse_hex_color(hex_buf) {
-                        *theme_cfg.active_accent_mut() = parsed;
+                        *theme_cfg.active_slot_mut(*color_slot) = parsed;
                         changed = true;
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if pill_button(ui, "RESET", false, p).clicked() {
-                        match theme_cfg.mode {
-                            ThemeMode::Dark => theme_cfg.dark_accent = DEFAULT_DARK_ACCENT,
-                            ThemeMode::Light => theme_cfg.light_accent = DEFAULT_LIGHT_ACCENT,
+                        match (theme_cfg.mode, *color_slot) {
+                            (ThemeMode::Dark, ColorSlot::Major) => {
+                                theme_cfg.dark_major = DEFAULT_DARK_MAJOR
+                            }
+                            (ThemeMode::Dark, ColorSlot::Minor) => {
+                                theme_cfg.dark_minor = DEFAULT_DARK_MINOR
+                            }
+                            (ThemeMode::Light, ColorSlot::Major) => {
+                                theme_cfg.light_major = DEFAULT_LIGHT_MAJOR
+                            }
+                            (ThemeMode::Light, ColorSlot::Minor) => {
+                                theme_cfg.light_minor = DEFAULT_LIGHT_MINOR
+                            }
                         }
-                        *hex_buf = color_to_hex(theme_cfg.active_accent());
+                        *hex_buf = color_to_hex(theme_cfg.active_slot(*color_slot));
                         changed = true;
                     }
                 });
@@ -373,6 +427,7 @@ pub fn render_color_picker_window(
 }
 
 /// Bottom viewer status & controls bar (shown when viewing an open file).
+#[allow(clippy::too_many_arguments)]
 pub fn render_bottom_bar(
     ui: &mut Ui,
     meta: &FileMetadata,
@@ -382,8 +437,10 @@ pub fn render_bottom_bar(
     search_open: &mut bool,
     focus_search: &mut bool,
     copied_feedback: &mut f32,
+    saved_feedback: f32,
     p: &Palette,
-) {
+) -> bool {
+    let mut resave_clicked = false;
     let (line_rect, _) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter()
@@ -450,6 +507,18 @@ pub fn render_bottom_bar(
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let save_label = if saved_feedback > 0.0 {
+                        format!("{} SAVED", egui_phosphor::regular::CHECK)
+                    } else {
+                        format!("{} RE-SAVE", egui_phosphor::regular::FLOPPY_DISK)
+                    };
+                    if pill_button(ui, &save_label, saved_feedback > 0.0, p)
+                        .on_hover_text("Re-save / Export file (Ctrl+S)")
+                        .clicked()
+                    {
+                        resave_clicked = true;
+                    }
+
                     let copy_label = if *copied_feedback > 0.0 {
                         format!("{} COPIED", egui_phosphor::regular::CHECK)
                     } else {
@@ -502,6 +571,298 @@ pub fn render_bottom_bar(
                 });
             });
         });
+
+    resave_clicked
+}
+
+/// Bottom viewer status & controls bar for open Image files (Zoom, Rotate, Grid, 3D View, Animation, Re-Save).
+pub fn render_image_bottom_bar(
+    ui: &mut Ui,
+    img: &LoadedImage,
+    opts: &mut ImageViewOptions,
+    saved_feedback: f32,
+    p: &Palette,
+) -> bool {
+    let mut resave_clicked = false;
+
+    let (line_rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter()
+        .rect_filled(line_rect, CornerRadius::ZERO, p.border_subtle);
+
+    egui::Frame::new()
+        .fill(p.bg_canvas)
+        .inner_margin(Margin::symmetric(20, 10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                badge_pill(ui, &format!("{} × {}", img.width, img.height), p);
+                badge_pill(ui, img.kind.short_badge(), p);
+                if opts.is_3d_view {
+                    badge_pill(ui, "3D SPHERE", p);
+                } else {
+                    badge_pill(ui, &format!("{:.0}%", opts.zoom * 100.0), p);
+                }
+
+                // Live hover pixel inspector swatch + coordinates + hex
+                if let Some((px, py, [r, g, b, a])) = opts.hover_pixel {
+                    let (sw_rect, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        sw_rect,
+                        CornerRadius::same(3),
+                        Color32::from_rgba_unmultiplied(r, g, b, a),
+                    );
+                    ui.painter().rect_stroke(
+                        sw_rect,
+                        CornerRadius::same(3),
+                        Stroke::new(1.0, p.border_strong),
+                        StrokeKind::Inside,
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{},{} #{:02X}{:02X}{:02X}",
+                            px, py, r, g, b
+                        ))
+                        .monospace()
+                        .size(10.5)
+                        .color(p.text_secondary),
+                    );
+                }
+
+                // Animated GIF / WebP playback controls
+                if img.is_animated() {
+                    ui.add_space(6.0);
+                    let play_icon = if opts.playing {
+                        egui_phosphor::regular::PAUSE
+                    } else {
+                        egui_phosphor::regular::PLAY
+                    };
+                    if pill_button(ui, play_icon, opts.playing, p)
+                        .on_hover_text(if opts.playing { "Pause" } else { "Play" })
+                        .clicked()
+                    {
+                        opts.playing = !opts.playing;
+                    }
+                    if pill_button(ui, egui_phosphor::regular::SKIP_BACK, false, p)
+                        .on_hover_text("Previous frame")
+                        .clicked()
+                    {
+                        opts.playing = false;
+                        opts.current_frame = if opts.current_frame == 0 {
+                            img.frames.len() - 1
+                        } else {
+                            opts.current_frame - 1
+                        };
+                        opts.texture_dirty = true;
+                    }
+                    if pill_button(ui, egui_phosphor::regular::SKIP_FORWARD, false, p)
+                        .on_hover_text("Next frame")
+                        .clicked()
+                    {
+                        opts.playing = false;
+                        opts.current_frame = (opts.current_frame + 1) % img.frames.len();
+                        opts.texture_dirty = true;
+                    }
+                    badge_pill(
+                        ui,
+                        &format!("{}/{}", opts.current_frame + 1, img.frames.len()),
+                        p,
+                    );
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let save_label = if saved_feedback > 0.0 {
+                        format!("{} SAVED", egui_phosphor::regular::CHECK)
+                    } else {
+                        format!("{} RE-SAVE", egui_phosphor::regular::FLOPPY_DISK)
+                    };
+                    if pill_button(ui, &save_label, saved_feedback > 0.0, p)
+                        .on_hover_text("Re-save / Convert image to PNG, JPG, WebP, BMP, TIFF, TGA, ICO (Ctrl+S)")
+                        .clicked()
+                    {
+                        resave_clicked = true;
+                    }
+
+                    let view3d_label = format!("{} 3D", egui_phosphor::regular::GLOBE);
+                    if pill_button(ui, &view3d_label, opts.is_3d_view, p)
+                        .on_hover_text("Toggle 3D Equirectangular Sphere View")
+                        .clicked()
+                    {
+                        opts.is_3d_view = !opts.is_3d_view;
+                        if opts.is_3d_view {
+                            opts.sphere_dirty = true;
+                        }
+                    }
+
+                    if !opts.is_3d_view {
+                        if pill_button(ui, egui_phosphor::regular::ARROW_CLOCKWISE, false, p)
+                            .on_hover_text("Rotate 90° clockwise")
+                            .clicked()
+                        {
+                            opts.rotation_steps = (opts.rotation_steps + 1) % 4;
+                            opts.texture_dirty = true;
+                        }
+
+                        if img.has_alpha {
+                            pill_toggle(ui, "GRID", &mut opts.checkerboard, p);
+                        }
+
+                        if pill_button(ui, "+", false, p).clicked() {
+                            opts.set_zoom_target(opts.zoom_spring.target * 1.25);
+                        }
+                        if pill_button(ui, "-", false, p).clicked() {
+                            opts.set_zoom_target(opts.zoom_spring.target / 1.25);
+                        }
+                        if pill_button(
+                            ui,
+                            "100%",
+                            opts.scale_mode == ImageScaleMode::Free && (opts.zoom - 1.0).abs() < 0.02,
+                            p,
+                        )
+                        .clicked()
+                        {
+                            opts.set_zoom_target(1.0);
+                            opts.pan_spring.set_target(Vec2::ZERO);
+                        }
+                        let fill_resp = pill_button(ui, "FILL", opts.scale_mode == ImageScaleMode::Fill, p);
+                        track_tooltip(&fill_resp, "FILL VIEWPORT");
+                        if fill_resp.clicked() {
+                            opts.set_fill();
+                        }
+                        let fit_resp = pill_button(ui, "FIT", opts.scale_mode == ImageScaleMode::Fit, p);
+                        track_tooltip(&fit_resp, "FIT TO VIEWPORT");
+                        if fit_resp.clicked() {
+                            opts.set_fit();
+                        }
+                    }
+                });
+            });
+        });
+
+    resave_clicked
+}
+
+
+/// Bottom viewer status & controls bar for open PDF documents (Page Nav, Zoom, Themed Filter, Re-Save).
+pub fn render_pdf_bottom_bar(
+    ui: &mut Ui,
+    doc: &LoadedPdf,
+    opts: &mut PdfViewOptions,
+    saved_feedback: f32,
+    p: &Palette,
+) -> bool {
+    let mut resave_clicked = false;
+
+    let (line_rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter()
+        .rect_filled(line_rect, CornerRadius::ZERO, p.border_subtle);
+
+    egui::Frame::new()
+        .fill(p.bg_canvas)
+        .inner_margin(Margin::symmetric(20, 10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                badge_pill(
+                    ui,
+                    &format!("PAGE {} / {}", opts.current_page + 1, doc.page_count.max(1)),
+                    p,
+                );
+                badge_pill(ui, "PDF", p);
+                badge_pill(ui, &format!("{:.0}%", opts.zoom * 100.0), p);
+                if opts.filter != PdfColorFilter::Original {
+                    badge_pill(ui, opts.filter.label(), p);
+                }
+
+                ui.add_space(6.0);
+                if pill_button(ui, egui_phosphor::regular::CARET_LEFT, false, p)
+                    .on_hover_text("Previous page (Left Arrow)")
+                    .clicked()
+                    && opts.current_page > 0
+                {
+                    opts.current_page -= 1;
+                    opts.page_dirty = true;
+                }
+                if pill_button(ui, egui_phosphor::regular::CARET_RIGHT, false, p)
+                    .on_hover_text("Next page (Right Arrow)")
+                    .clicked()
+                    && opts.current_page + 1 < doc.page_count
+                {
+                    opts.current_page += 1;
+                    opts.page_dirty = true;
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let save_label = if saved_feedback > 0.0 {
+                        format!("{} SAVED", egui_phosphor::regular::CHECK)
+                    } else {
+                        format!("{} RE-SAVE", egui_phosphor::regular::FLOPPY_DISK)
+                    };
+                    if pill_button(ui, &save_label, saved_feedback > 0.0, p)
+                        .on_hover_text("Export current page as PNG/JPG/WebP or save PDF copy (Ctrl+S)")
+                        .clicked()
+                    {
+                        resave_clicked = true;
+                    }
+
+                    // Themed color filter toggle pills (DUOTONE / THEMED / ORIGINAL)
+                    let duotone_lbl = format!("{} DUOTONE", egui_phosphor::regular::SWATCHES);
+                    if pill_button(ui, &duotone_lbl, opts.filter == PdfColorFilter::Duotone, p)
+                        .on_hover_text("Monochrome theme-accent duotone filter")
+                        .clicked()
+                    {
+                        opts.filter = if opts.filter == PdfColorFilter::Duotone {
+                            PdfColorFilter::Original
+                        } else {
+                            PdfColorFilter::Duotone
+                        };
+                        opts.filter_dirty = true;
+                    }
+
+                    let themed_lbl = format!("{} THEMED", egui_phosphor::regular::PALETTE);
+                    if pill_button(ui, &themed_lbl, opts.filter == PdfColorFilter::Themed, p)
+                        .on_hover_text("Recolor colorful PDFs to match your active UFO-Neo theme & accent")
+                        .clicked()
+                    {
+                        opts.filter = if opts.filter == PdfColorFilter::Themed {
+                            PdfColorFilter::Original
+                        } else {
+                            PdfColorFilter::Themed
+                        };
+                        opts.filter_dirty = true;
+                    }
+
+                    if pill_button(ui, "+", false, p).clicked() {
+                        opts.set_zoom_target(opts.zoom_spring.target * 1.25);
+                    }
+                    if pill_button(ui, "-", false, p).clicked() {
+                        opts.set_zoom_target(opts.zoom_spring.target / 1.25);
+                    }
+                    if pill_button(
+                        ui,
+                        "100%",
+                        opts.scale_mode == PdfScaleMode::Free && (opts.zoom - 1.0).abs() < 0.02,
+                        p,
+                    )
+                    .clicked()
+                    {
+                        opts.set_zoom_target(1.0);
+                        opts.pan_spring.set_target(Vec2::ZERO);
+                    }
+                    let fill_resp = pill_button(ui, "FILL", opts.scale_mode == PdfScaleMode::Fill, p);
+                    track_tooltip(&fill_resp, "FILL VIEWPORT");
+                    if fill_resp.clicked() {
+                        opts.set_fill();
+                    }
+                    let fit_resp = pill_button(ui, "FIT", opts.scale_mode == PdfScaleMode::Fit, p);
+                    track_tooltip(&fit_resp, "FIT PAGE");
+                    if fit_resp.clicked() {
+                        opts.set_fit();
+                    }
+                });
+            });
+        });
+
+    resave_clicked
 }
 
 fn truncate_path(path: &str, max_chars: usize) -> String {
