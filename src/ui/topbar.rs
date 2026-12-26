@@ -11,11 +11,14 @@ use crate::viewers::image_decode::LoadedImage;
 use crate::viewers::image_viewer::{ImageScaleMode, ImageViewOptions};
 use crate::viewers::model3d_decode::LoadedModel3D;
 use crate::viewers::model3d_viewer::{Model3DViewOptions, ShadingMode};
+use crate::viewers::audio_viewer::AudioPlayer;
+use crate::viewers::media_probe::format_timecode;
 use crate::viewers::pdf_viewer::{LoadedPdf, PdfColorFilter, PdfScaleMode, PdfViewOptions};
+use crate::viewers::video_viewer::{CrtMode, VideoPlayer, VideoScaleMode};
 use crate::viewers::text_common::{count_search_matches, TextViewOptions};
 use eframe::egui::{
-    self, color_picker, Color32, CornerRadius, Margin, Pos2, Sense, Stroke, StrokeKind,
-    TextureHandle, Ui, Vec2,
+    self, color_picker, Color32, CornerRadius, CursorIcon, Margin, Pos2, Rect, Sense, Stroke,
+    StrokeKind, TextureHandle, Ui, Vec2,
 };
 
 #[derive(Clone, Copy)]
@@ -29,8 +32,10 @@ pub struct TopBarActions {
     pub select_tab: Option<usize>,
     pub close_tab: Option<usize>,
     pub toggle_split_tab: Option<usize>,
+    pub toggle_media_play: Option<usize>,
     pub reorder_tab: Option<(usize, usize)>,
     pub tear_off_tab: Option<usize>,
+    pub send_to_oldest_tab: Option<usize>,
     pub ungroup_all: bool,
     pub open_new_file: bool,
     pub go_home: bool,
@@ -43,15 +48,19 @@ pub struct TabDescriptor<'a> {
     pub title: &'a str,
     pub active: bool,
     pub in_split_group: bool,
+    /// Some(true) = playing audio/video, Some(false) = paused audio/video, None = non-media tab
+    pub media_playing: Option<bool>,
 }
 
 /// Top frameless header bar with draggable title region, UFO icon + "UNIVERSAL FILE OPENER" display text,
 /// theme color picker pill, Dark/Light toggle, Fullscreen button, and pill tab strip.
+#[allow(clippy::too_many_arguments)]
 pub fn render_topbar(
     ui: &mut Ui,
     logo: Option<&TextureHandle>,
     active_path: Option<&str>,
     tabs: &[TabDescriptor<'_>],
+    has_other_instances: bool,
     theme_cfg: &ThemeConfig,
     color_picker_open: bool,
     sidebar_open: bool,
@@ -61,8 +70,10 @@ pub fn render_topbar(
         select_tab: None,
         close_tab: None,
         toggle_split_tab: None,
+        toggle_media_play: None,
         reorder_tab: None,
         tear_off_tab: None,
+        send_to_oldest_tab: None,
         ungroup_all: false,
         open_new_file: false,
         go_home: false,
@@ -90,10 +101,13 @@ pub fn render_topbar(
                             ui.add(img);
                             ui.add_space(8.0);
                         }
-                        ui.label(
-                            egui::RichText::new("UNIVERSAL FILE OPENER")
-                                .font(display_font(14.0))
-                                .color(p.accent_text),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("UNIVERSAL FILE OPENER")
+                                    .font(display_font(14.0))
+                                    .color(p.accent_text),
+                            )
+                            .selectable(false),
                         );
                     })
                     .response
@@ -108,11 +122,14 @@ pub fn render_topbar(
                 if let Some(path) = active_path {
                     ui.add_space(10.0);
                     let display_path = truncate_path(path, 44);
-                    let path_resp = ui.label(
-                        egui::RichText::new(format!("//  {}", display_path.to_uppercase()))
-                            .monospace()
-                            .size(11.0)
-                            .color(p.text_secondary),
+                    let path_resp = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("//  {}", display_path.to_uppercase()))
+                                .monospace()
+                                .size(11.0)
+                                .color(p.text_secondary),
+                        )
+                        .selectable(false),
                     );
                     track_tooltip(&path_resp, path);
                 }
@@ -215,6 +232,7 @@ pub fn render_topbar(
                             let mut sa = egui::ScrollArea::horizontal()
                                 .id_salt(scroll_id)
                                 .max_width(scroll_w)
+                                .drag_to_scroll(false)
                                 .scroll_bar_visibility(
                                     egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
                                 )
@@ -231,7 +249,7 @@ pub fn render_topbar(
                             let drag_id = egui::Id::new("ufo_tab_drag_state");
                             let mut drag_state: Option<TabDragState> =
                                 ui.ctx().data(|d| d.get_temp(drag_id));
-                            let mut tab_rects: Vec<egui::Rect> = Vec::with_capacity(tabs.len());
+                            let mut tab_rects: Vec<Rect> = Vec::with_capacity(tabs.len());
                             let mut drag_finished = false;
 
                             let out = sa.show(ui, |ui| {
@@ -271,17 +289,57 @@ pub fn render_topbar(
                                             .show(ui, |ui| {
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing.x = 4.0;
-                                                    if tab.in_split_group {
-                                                        ui.label(
-                                                            egui::RichText::new(
-                                                                egui_phosphor::regular::COLUMNS,
+                                                    // Quick Play / Pause button directly on Audio & Video tabs!
+                                                    if let Some(is_playing) = tab.media_playing {
+                                                        let mp_icon = if is_playing {
+                                                            egui_phosphor::regular::PAUSE
+                                                        } else {
+                                                            egui_phosphor::regular::PLAY
+                                                        };
+                                                        let mp_col = if tab.active {
+                                                            fg
+                                                        } else if is_playing {
+                                                            p.accent_text
+                                                        } else {
+                                                            p.text_secondary
+                                                        };
+                                                        let mp_resp = ui
+                                                            .add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(mp_icon)
+                                                                        .size(12.0)
+                                                                        .color(mp_col),
+                                                                )
+                                                                .selectable(false)
+                                                                .sense(Sense::click()),
                                                             )
-                                                            .size(11.5)
-                                                            .color(if tab.active {
-                                                                fg
+                                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                                        track_tooltip(
+                                                            &mp_resp,
+                                                            if is_playing {
+                                                                "PAUSE MEDIA IN THIS TAB"
                                                             } else {
-                                                                p.accent_text
-                                                            }),
+                                                                "PLAY MEDIA IN THIS TAB"
+                                                            },
+                                                        );
+                                                        if mp_resp.clicked() {
+                                                            actions.toggle_media_play = Some(idx);
+                                                        }
+                                                    }
+                                                    if tab.in_split_group {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(
+                                                                    egui_phosphor::regular::SQUARES_FOUR,
+                                                                )
+                                                                .size(11.5)
+                                                                .color(if tab.active {
+                                                                    fg
+                                                                } else {
+                                                                    p.accent_text
+                                                                }),
+                                                            )
+                                                            .selectable(false),
                                                         );
                                                     }
                                                     let lbl = ui
@@ -295,6 +353,7 @@ pub fn render_topbar(
                                                                 .color(fg)
                                                                 .strong(),
                                                             )
+                                                            .selectable(false)
                                                             .sense(Sense::click_and_drag()),
                                                         )
                                                         .on_hover_cursor(
@@ -336,6 +395,17 @@ pub fn render_topbar(
                                                         drag_finished = true;
                                                     }
                                                     lbl.context_menu(|ui| {
+                                                        if has_other_instances
+                                                            && ui
+                                                                .button(format!(
+                                                                    "{} Back to Oldest Window",
+                                                                    egui_phosphor::regular::ARROW_U_UP_LEFT
+                                                                ))
+                                                                .clicked()
+                                                        {
+                                                            actions.send_to_oldest_tab = Some(idx);
+                                                            ui.close_menu();
+                                                        }
                                                         if ui
                                                             .button(format!(
                                                                 "{} Open in New Window",
@@ -350,7 +420,7 @@ pub fn render_topbar(
                                                             && ui
                                                                 .button(format!(
                                                                     "{} {}",
-                                                                    egui_phosphor::regular::COLUMNS,
+                                                                    egui_phosphor::regular::SQUARES_FOUR,
                                                                     if tab.in_split_group {
                                                                         "Ungroup from Split View"
                                                                     } else {
@@ -378,7 +448,7 @@ pub fn render_topbar(
                                                         let split_icon = if tab.in_split_group {
                                                             egui_phosphor::regular::LINK_BREAK
                                                         } else {
-                                                            egui_phosphor::regular::COLUMNS
+                                                            egui_phosphor::regular::SQUARES_FOUR
                                                         };
                                                         let split_resp = ui
                                                             .add(
@@ -394,6 +464,7 @@ pub fn render_topbar(
                                                                             p.text_muted
                                                                         }),
                                                                 )
+                                                                .selectable(false)
                                                                 .sense(Sense::click()),
                                                             )
                                                             .on_hover_cursor(
@@ -421,6 +492,7 @@ pub fn render_topbar(
                                                                 .size(12.0)
                                                                 .color(fg),
                                                             )
+                                                            .selectable(false)
                                                             .sense(Sense::click()),
                                                         )
                                                         .on_hover_cursor(
@@ -437,16 +509,29 @@ pub fn render_topbar(
                                 });
                             });
 
-                            // Visual feedback & drop handling for tab reorder / Chrome-style tear-off
-                            if let Some(ds) = drag_state {
+                            // Visual feedback & drop handling for smooth tab reorder & intentional Chrome-style tear-off
+                            if let Some(mut ds) = drag_state {
+                                if let Some(ptr) = ui.ctx().input(|i| {
+                                    i.pointer.interact_pos().or(i.pointer.hover_pos())
+                                }) {
+                                    ds.cur_pos = ptr;
+                                }
                                 let dy = (ds.cur_pos.y - ds.start_pos.y).abs();
                                 let dx = (ds.cur_pos.x - ds.start_pos.x).abs();
-                                let will_tear_off = dy > 42.0;
+                                let pulled_up = ds.cur_pos.y < strip_rect.top() - 24.0;
+                                let pulled_down = ds.cur_pos.y > strip_rect.bottom() + 44.0;
+                                // Dragging upward (or pulling out the sole tab of a secondary window) merges back into oldest window!
+                                let will_send_oldest = has_other_instances
+                                    && ((pulled_up && dy > 32.0)
+                                        || (tabs.len() == 1 && (pulled_down || dy > 56.0)));
+                                let will_tear_off = !will_send_oldest && tabs.len() > 1 && dy > 72.0 && pulled_down;
 
                                 if drag_finished || !ui.ctx().input(|i| i.pointer.primary_down()) {
-                                    if will_tear_off && ds.idx < tabs.len() {
+                                    if will_send_oldest && ds.idx < tabs.len() {
+                                        actions.send_to_oldest_tab = Some(ds.idx);
+                                    } else if will_tear_off && ds.idx < tabs.len() {
                                         actions.tear_off_tab = Some(ds.idx);
-                                    } else if dx > 14.0 && !tab_rects.is_empty() && ds.idx < tabs.len() {
+                                    } else if dx > 12.0 && !tab_rects.is_empty() && ds.idx < tabs.len() {
                                         let mut target = tabs.len() - 1;
                                         for (ri, r) in tab_rects.iter().enumerate() {
                                             if ds.cur_pos.x < r.center().x {
@@ -461,22 +546,31 @@ pub fn render_topbar(
                                     ui.ctx().data_mut(|d| d.remove::<TabDragState>(drag_id));
                                 } else {
                                     ui.ctx().data_mut(|d| d.insert_temp(drag_id, ds));
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                                     let fg_painter = ui.ctx().layer_painter(egui::LayerId::new(
                                         egui::Order::Tooltip,
                                         egui::Id::new("ufo_tab_drag_ghost"),
                                     ));
-                                    if will_tear_off {
+                                    if will_send_oldest || will_tear_off {
                                         let title = tabs
                                             .get(ds.idx)
-                                            .map(|t| truncate_tab_title(t.title, 22))
+                                            .map(|t| truncate_tab_title(t.title, 20))
                                             .unwrap_or_default();
-                                        let ghost_text = format!(
-                                            "{} NEW WINDOW // {}",
-                                            egui_phosphor::regular::ARROW_SQUARE_OUT,
-                                            title.to_uppercase()
-                                        );
-                                        let ghost_rect = egui::Rect::from_center_size(
-                                            ds.cur_pos + Vec2::new(0.0, -18.0),
+                                        let ghost_text = if will_send_oldest {
+                                            format!(
+                                                "{} BACK TO OLDEST // {}",
+                                                egui_phosphor::regular::ARROW_U_UP_LEFT,
+                                                title.to_uppercase()
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} NEW WINDOW // {}",
+                                                egui_phosphor::regular::ARROW_SQUARE_OUT,
+                                                title.to_uppercase()
+                                            )
+                                        };
+                                        let ghost_rect = Rect::from_center_size(
+                                            ds.cur_pos + Vec2::new(0.0, -20.0),
                                             Vec2::new(240.0, 30.0),
                                         );
                                         fg_painter.rect(
@@ -1320,4 +1414,367 @@ pub fn render_model3d_bottom_bar(
         });
 
     actions
+}
+
+
+/// Custom sleek 2D capsule/stadium-handle slider (zero fill bleed past handle + live tooltip).
+fn render_capsule_volume_slider(ui: &mut Ui, val: &mut f32, p: &Palette) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(88.0, 20.0), Sense::click_and_drag());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let mut changed = false;
+    if resp.clicked() || resp.dragged() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let nv = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+            if (*val - nv).abs() > 0.001 {
+                *val = nv;
+                changed = true;
+            }
+        }
+    }
+    let pct = (*val * 100.0).round() as i32;
+    track_tooltip(&resp, &format!("VOLUME {}%", pct));
+
+    let active = resp.hovered() || resp.dragged();
+    let track_h = if active { 6.5 } else { 5.5 };
+    let track = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), track_h));
+    ui.painter().rect(
+        track,
+        CornerRadius::same(3),
+        p.bg_surface,
+        Stroke::new(1.0, p.border_subtle),
+        StrokeKind::Inside,
+    );
+    let kx = track.left() + track.width() * val.clamp(0.0, 1.0);
+    if *val > 0.002 {
+        ui.painter().rect_filled(
+            Rect::from_min_size(track.min, Vec2::new((kx - track.left()).max(0.0), track_h)),
+            CornerRadius::same(3),
+            p.accent,
+        );
+    }
+    let cap_sz = if active { Vec2::new(8.5, 16.0) } else { Vec2::new(7.5, 14.5) };
+    let cap_rect = Rect::from_center_size(Pos2::new(kx, track.center().y), cap_sz);
+    ui.painter().rect(
+        cap_rect,
+        CornerRadius::same(4),
+        p.bg_canvas,
+        Stroke::new(1.8, if resp.dragged() { p.accent } else { p.text_primary }),
+        StrokeKind::Inside,
+    );
+    changed
+}
+
+/// Bottom music transport & controls bar for open Audio files.
+pub fn render_audio_bottom_bar(
+    ui: &mut Ui,
+    player: &mut AudioPlayer,
+    p: &Palette,
+) {
+    let (line_rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter()
+        .rect_filled(line_rect, CornerRadius::ZERO, p.border_subtle);
+
+    egui::Frame::new()
+        .fill(p.bg_canvas)
+        .inner_margin(Margin::symmetric(20, 10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                // Transport controls on left
+                let prev_r = pill_button(ui, egui_phosphor::regular::SKIP_BACK, false, p);
+                track_tooltip(&prev_r, "PREVIOUS TRACK");
+                if prev_r.clicked() {
+                    player.prev_track();
+                }
+
+                let play_lbl = if player.playing {
+                    format!("{} PAUSE", egui_phosphor::regular::PAUSE)
+                } else {
+                    format!("{} PLAY", egui_phosphor::regular::PLAY)
+                };
+                let play_r = pill_button(ui, &play_lbl, player.playing, p);
+                track_tooltip(&play_r, "PLAY / PAUSE (SPACE)");
+                if play_r.clicked() {
+                    player.toggle_play();
+                }
+
+                let next_r = pill_button(ui, egui_phosphor::regular::SKIP_FORWARD, false, p);
+                track_tooltip(&next_r, "NEXT TRACK");
+                if next_r.clicked() {
+                    player.next_track();
+                }
+
+                ui.add_space(6.0);
+                let shown_secs = player.scrub_preview_secs.unwrap_or(player.position_secs);
+                badge_pill(
+                    ui,
+                    &format!(
+                        "{} / {}",
+                        format_timecode(shown_secs),
+                        format_timecode(player.info.duration_secs)
+                    ),
+                    p,
+                );
+                if player.playlist.len() > 1 {
+                    badge_pill(
+                        ui,
+                        &format!("TRACK {}/{}", player.playlist_idx + 1, player.playlist.len()),
+                        p,
+                    );
+                }
+
+                // Right side: Volume, Mute, Speed, Loop, Shuffle, Visualizer style
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let viz_r = pill_button(ui, player.viz_style.label(), false, p);
+                    track_tooltip(&viz_r, "CYCLE VISUALIZER STYLE (SPECTRUM / WAVEFORM / DUAL)");
+                    if viz_r.clicked() {
+                        player.viz_style = player.viz_style.next();
+                    }
+
+                    let loop_r = pill_button(
+                        ui,
+                        player.loop_mode.label(),
+                        player.loop_mode != crate::viewers::audio_viewer::LoopMode::Off,
+                        p,
+                    );
+                    track_tooltip(&loop_r, "CYCLE LOOP MODE");
+                    if loop_r.clicked() {
+                        player.loop_mode = player.loop_mode.next();
+                    }
+
+                    let shuf_r = pill_button(
+                        ui,
+                        egui_phosphor::regular::SHUFFLE,
+                        player.shuffle,
+                        p,
+                    );
+                    track_tooltip(&shuf_r, "TOGGLE SHUFFLE");
+                    if shuf_r.clicked() {
+                        player.shuffle = !player.shuffle;
+                    }
+
+                    let spd_lbl = format!("{:.2}x", player.speed);
+                    let spd_r = pill_button(ui, &spd_lbl, (player.speed - 1.0).abs() > 0.01, p);
+                    track_tooltip(&spd_r, "CYCLE PLAYBACK SPEED");
+                    if spd_r.clicked() {
+                        player.speed = match (player.speed * 100.0).round() as i32 {
+                            50 => 0.75,
+                            75 => 1.0,
+                            100 => 1.25,
+                            125 => 1.5,
+                            150 => 2.0,
+                            _ => 0.5,
+                        };
+                        player.apply_speed();
+                    }
+
+                    if render_capsule_volume_slider(ui, &mut player.volume, p) {
+                        player.muted = false;
+                        player.apply_volume();
+                    }
+                    let mute_icon = if player.muted || player.volume < 0.01 {
+                        egui_phosphor::regular::SPEAKER_SLASH
+                    } else {
+                        egui_phosphor::regular::SPEAKER_HIGH
+                    };
+                    let mute_r = pill_button(ui, mute_icon, player.muted, p);
+                    track_tooltip(&mute_r, "MUTE / UNMUTE (M)");
+                    if mute_r.clicked() {
+                        player.muted = !player.muted;
+                        player.apply_volume();
+                    }
+                });
+            });
+        });
+}
+
+/// Bottom cinema transport & CRT filter bar for open Video / Movie files.
+pub fn render_video_bottom_bar(
+    ui: &mut Ui,
+    player: &mut VideoPlayer,
+    p: &Palette,
+) {
+    let (line_rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter()
+        .rect_filled(line_rect, CornerRadius::ZERO, p.border_subtle);
+
+    egui::Frame::new()
+        .fill(p.bg_canvas)
+        .inner_margin(Margin::symmetric(20, 8))
+        .show(ui, |ui| {
+            // Sleek zero-lag movie seekbar: recessed pill-groove + accent fill + dark ringed circular thumb
+            let scrub_w = ui.available_width().max(120.0);
+            let (scrub_rect, scrub_resp) =
+                ui.allocate_exact_size(Vec2::new(scrub_w, 18.0), Sense::click_and_drag());
+            let scrub_resp = scrub_resp.on_hover_cursor(CursorIcon::PointingHand);
+            let dur = player.info.duration_secs.max(0.01);
+
+            if scrub_resp.dragged() {
+                if let Some(pos) = scrub_resp.interact_pointer_pos() {
+                    let nf = ((pos.x - scrub_rect.left()) / scrub_rect.width()).clamp(0.0, 1.0);
+                    player.scrub_preview_secs = Some(nf as f64 * dur);
+                }
+            } else if scrub_resp.drag_stopped() {
+                if let Some(target) = player.scrub_preview_secs.take() {
+                    player.seek_to(target);
+                }
+            } else if scrub_resp.clicked() {
+                if let Some(pos) = scrub_resp.interact_pointer_pos() {
+                    let nf = ((pos.x - scrub_rect.left()) / scrub_rect.width()).clamp(0.0, 1.0);
+                    player.scrub_preview_secs = None;
+                    player.seek_to(nf as f64 * dur);
+                }
+            }
+
+            let shown_secs = player.scrub_preview_secs.unwrap_or(player.position_secs);
+            let frac = (shown_secs / dur).clamp(0.0, 1.0) as f32;
+            let active_scrub = scrub_resp.hovered() || scrub_resp.dragged();
+
+            if let Some(hp) = scrub_resp.hover_pos() {
+                let hf = ((hp.x - scrub_rect.left()) / scrub_rect.width()).clamp(0.0, 1.0);
+                let hover_tc = format_timecode(hf as f64 * dur);
+                track_tooltip(&scrub_resp, &format!("SEEK TO {}", hover_tc));
+            } else {
+                track_tooltip(&scrub_resp, "CLICK OR DRAG TO SEEK VIDEO");
+            }
+
+            let track_h = if active_scrub { 7.0 } else { 6.0 };
+            let track = Rect::from_center_size(scrub_rect.center(), Vec2::new(scrub_rect.width(), track_h));
+            ui.painter().rect(
+                track,
+                CornerRadius::same(4),
+                p.bg_surface,
+                Stroke::new(1.0, p.border_subtle),
+                StrokeKind::Inside,
+            );
+            let kx = track.left() + track.width() * frac;
+            if frac > 0.001 {
+                ui.painter().rect_filled(
+                    Rect::from_min_size(track.min, Vec2::new((kx - track.left()).max(0.0), track_h)),
+                    CornerRadius::same(3),
+                    p.accent,
+                );
+            }
+            // 2D vertical capsule / stadium seekbar handle
+            let cap_sz = if active_scrub { Vec2::new(9.0, 18.0) } else { Vec2::new(8.0, 16.0) };
+            let cap_rect = Rect::from_center_size(Pos2::new(kx, track.center().y), cap_sz);
+            ui.painter().rect(
+                cap_rect,
+                CornerRadius::same(5),
+                p.bg_canvas,
+                Stroke::new(1.8, if scrub_resp.dragged() { p.accent } else { p.text_primary }),
+                StrokeKind::Inside,
+            );
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if player.playlist.len() > 1 {
+                    let prev_r = pill_button(ui, egui_phosphor::regular::SKIP_BACK, false, p);
+                    track_tooltip(&prev_r, "PREVIOUS VIDEO");
+                    if prev_r.clicked() {
+                        player.prev_video();
+                    }
+                }
+
+                let play_lbl = if player.playing {
+                    format!("{} PAUSE", egui_phosphor::regular::PAUSE)
+                } else {
+                    format!("{} PLAY", egui_phosphor::regular::PLAY)
+                };
+                let play_r = pill_button(ui, &play_lbl, player.playing, p);
+                track_tooltip(&play_r, "PLAY / PAUSE (SPACE)");
+                if play_r.clicked() {
+                    player.toggle_play();
+                }
+
+                if player.playlist.len() > 1 {
+                    let next_r = pill_button(ui, egui_phosphor::regular::SKIP_FORWARD, false, p);
+                    track_tooltip(&next_r, "NEXT VIDEO");
+                    if next_r.clicked() {
+                        player.next_video();
+                    }
+                }
+
+                ui.add_space(4.0);
+                badge_pill(
+                    ui,
+                    &format!(
+                        "{} / {}",
+                        format_timecode(player.position_secs),
+                        format_timecode(player.info.duration_secs)
+                    ),
+                    p,
+                );
+                badge_pill(ui, &format!("{}x{}", player.info.width, player.info.height), p);
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Themed Alien CRT Terminal Filter toggle pill!
+                    let crt_lbl = format!(
+                        "{} CRT: {}",
+                        egui_phosphor::regular::TELEVISION_SIMPLE,
+                        player.crt.mode.label()
+                    );
+                    let crt_r = pill_button(ui, &crt_lbl, player.crt.mode != CrtMode::Off, p);
+                    track_tooltip(
+                        &crt_r,
+                        "CYCLE THEMED CRT TERMINAL FILTER (OFF / ALIEN CRT / COLOR CRT)",
+                    );
+                    if crt_r.clicked() {
+                        player.crt.mode = player.crt.mode.next();
+                    }
+
+                    // Subtitles CC toggle
+                    if !player.subtitle_cues.is_empty() {
+                        let cc_r = pill_button(ui, "CC", player.subtitles_enabled, p);
+                        track_tooltip(&cc_r, "TOGGLE SUBTITLES (C)");
+                        if cc_r.clicked() {
+                            player.subtitles_enabled = !player.subtitles_enabled;
+                        }
+                    }
+
+                    let fill_r = pill_button(ui, "FILL", player.scale_mode == VideoScaleMode::Fill, p);
+                    track_tooltip(&fill_r, "FILL VIEWPORT");
+                    if fill_r.clicked() {
+                        player.scale_mode = VideoScaleMode::Fill;
+                    }
+                    let fit_r = pill_button(ui, "FIT", player.scale_mode == VideoScaleMode::Fit, p);
+                    track_tooltip(&fit_r, "FIT TO VIEWPORT");
+                    if fit_r.clicked() {
+                        player.scale_mode = VideoScaleMode::Fit;
+                    }
+
+                    let spd_lbl = format!("{:.2}x", player.speed);
+                    let spd_r = pill_button(ui, &spd_lbl, (player.speed - 1.0).abs() > 0.01, p);
+                    track_tooltip(&spd_r, "CYCLE PLAYBACK SPEED");
+                    if spd_r.clicked() {
+                        player.speed = match (player.speed * 100.0).round() as i32 {
+                            50 => 0.75,
+                            75 => 1.0,
+                            100 => 1.25,
+                            125 => 1.5,
+                            150 => 2.0,
+                            _ => 0.5,
+                        };
+                        player.apply_speed();
+                    }
+
+                    if render_capsule_volume_slider(ui, &mut player.volume, p) {
+                        player.muted = false;
+                        player.apply_volume();
+                    }
+                    let mute_icon = if player.muted || player.volume < 0.01 {
+                        egui_phosphor::regular::SPEAKER_SLASH
+                    } else {
+                        egui_phosphor::regular::SPEAKER_HIGH
+                    };
+                    let mute_r = pill_button(ui, mute_icon, player.muted, p);
+                    track_tooltip(&mute_r, "MUTE / UNMUTE (M)");
+                    if mute_r.clicked() {
+                        player.muted = !player.muted;
+                        player.apply_volume();
+                    }
+                });
+            });
+        });
 }

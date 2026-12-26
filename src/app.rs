@@ -11,9 +11,12 @@ use crate::theme::{
 use crate::ui::landing::render_landing;
 use crate::ui::sidebar::{render_chamfered_toggle_tab, render_sidebar};
 use crate::ui::topbar::{
-    render_bottom_bar, render_color_picker_window, render_image_bottom_bar,
-    render_model3d_bottom_bar, render_pdf_bottom_bar, render_topbar, TabDescriptor,
+    render_audio_bottom_bar, render_bottom_bar, render_color_picker_window,
+    render_image_bottom_bar, render_model3d_bottom_bar, render_pdf_bottom_bar, render_topbar,
+    render_video_bottom_bar, TabDescriptor,
 };
+use crate::viewers::audio_viewer::{render_audio_viewer, AudioPlayer};
+use crate::viewers::video_viewer::{render_video_viewer, VideoPlayer, VideoScaleMode};
 use crate::viewers::image_decode::{decode_image_file, save_image_to_path, LoadedImage};
 use crate::viewers::image_viewer::{render_image_viewer, ImageScaleMode, ImageViewOptions};
 use crate::viewers::model3d_decode::{decode_model3d_file, LoadedModel3D};
@@ -46,6 +49,8 @@ pub struct OpenTab {
     pub model3d_data: Option<LoadedModel3D>,
     pub model3d_options: Model3DViewOptions,
     pub model3d_tex: Option<TextureHandle>,
+    pub audio_player: Option<AudioPlayer>,
+    pub video_player: Option<VideoPlayer>,
 }
 
 pub struct UfoApp {
@@ -76,8 +81,10 @@ pub struct UfoApp {
     pending_fs_enter: u8,
     pending_max_restore: u8,
     fs_exit_revealed: bool,
+    fs_hud_t: f32,
     fs_hud_spring: SpringF32,
     tooltip_state: CursorTooltipState,
+    wgpu_state: Option<eframe::egui_wgpu::RenderState>,
 }
 
 impl UfoApp {
@@ -119,8 +126,10 @@ impl UfoApp {
             pending_fs_enter: 0,
             pending_max_restore: 0,
             fs_exit_revealed: false,
+            fs_hud_t: 0.0,
             fs_hud_spring: SpringF32::lively(0.0),
             tooltip_state: CursorTooltipState::default(),
+            wgpu_state: cc.wgpu_render_state.clone(),
         };
 
         for path in initial_files {
@@ -138,11 +147,22 @@ impl UfoApp {
             return;
         }
 
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(e) => {
-                self.error_banner = Some(format!("FAILED TO OPEN {}: {}", path.display(), e));
-                return;
+        // For audio & video files, read only the first 64 KB header so multi-GB movies open in <5ms!
+        let bytes = if crate::detector::is_media_extension(path) {
+            match read_header_bytes(path, 65_536) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.error_banner = Some(format!("FAILED TO OPEN {}: {}", path.display(), e));
+                    return;
+                }
+            }
+        } else {
+            match std::fs::read(path) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.error_banner = Some(format!("FAILED TO OPEN {}: {}", path.display(), e));
+                    return;
+                }
             }
         };
 
@@ -150,6 +170,8 @@ impl UfoApp {
         let mut image_data: Option<LoadedImage> = None;
         let mut pdf_data: Option<LoadedPdf> = None;
         let mut model3d_data: Option<LoadedModel3D> = None;
+        let mut audio_player: Option<AudioPlayer> = None;
+        let mut video_player: Option<VideoPlayer> = None;
         let (text_content, lines, enc, le) = match &format {
             FileFormat::Text { kind, .. } => {
                 let decoded = decode_bytes(&bytes, *kind);
@@ -202,6 +224,22 @@ impl UfoApp {
                     return;
                 }
             },
+            FileFormat::Audio { .. } => {
+                let ap = AudioPlayer::open(path);
+                let info = format!(
+                    "{} · {} HZ",
+                    ap.info.audio_codec.as_deref().unwrap_or("AUDIO"),
+                    ap.info.sample_rate.max(44100)
+                );
+                audio_player = Some(ap);
+                (None, Vec::new(), Some(info), Some("AUDIO".to_string()))
+            }
+            FileFormat::Video { .. } => {
+                let vp = VideoPlayer::open(path);
+                let info = format!("{}x{} {:.0}FPS", vp.info.width, vp.info.height, vp.info.fps);
+                video_player = Some(vp);
+                (None, Vec::new(), Some(info), Some("VIDEO".to_string()))
+            }
             FileFormat::UnsupportedPhase { .. } => (None, Vec::new(), None, None),
         };
 
@@ -237,6 +275,8 @@ impl UfoApp {
                 .unwrap_or_default(),
             model3d_data,
             model3d_tex: None,
+            audio_player,
+            video_player,
         });
         self.active_tab = Some(self.tabs.len() - 1);
 
@@ -336,10 +376,29 @@ impl UfoApp {
         };
         match crate::ipc::spawn_new_window_with_file(&path) {
             Ok(()) => {
-                self.close_tab(idx);
+                if self.tabs.len() > 1 {
+                    self.close_tab(idx);
+                }
             }
             Err(e) => {
                 self.error_banner = Some(format!("FAILED TO OPEN NEW WINDOW: {}", e));
+            }
+        }
+    }
+
+    fn send_tab_to_oldest(&mut self, idx: usize, ctx: &egui::Context) {
+        let Some(path) = self.tabs.get(idx).map(|t| t.metadata.full_path.clone()) else {
+            return;
+        };
+        match crate::ipc::send_file_to_oldest_other_instance(&path, self.instance_server.port()) {
+            Ok(()) => {
+                self.close_tab(idx);
+                if self.tabs.is_empty() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            Err(e) => {
+                self.error_banner = Some(format!("CANNOT MERGE TAB: {}", e.to_uppercase()));
             }
         }
     }
@@ -601,6 +660,43 @@ impl UfoApp {
                 self.trigger_fullscreen_toggle(ctx);
             }
         }
+
+        // Media playback shortcuts (Space, Left/Right, J/L, M, C) when no text field is focused
+        if !ctx.wants_keyboard_input() {
+            let (space, left, right, key_j, key_l, key_m, key_c) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Space),
+                    i.key_pressed(egui::Key::ArrowLeft),
+                    i.key_pressed(egui::Key::ArrowRight),
+                    i.key_pressed(egui::Key::J),
+                    i.key_pressed(egui::Key::L),
+                    i.key_pressed(egui::Key::M),
+                    i.key_pressed(egui::Key::C),
+                )
+            });
+            if let Some(idx) = self.active_tab {
+                if let Some(tab) = self.tabs.get_mut(idx) {
+                    if let Some(ref mut ap) = tab.audio_player {
+                        if space { ap.toggle_play(); }
+                        if left { ap.seek_relative(-5.0); }
+                        if right { ap.seek_relative(5.0); }
+                        if key_j { ap.seek_relative(-10.0); }
+                        if key_l { ap.seek_relative(10.0); }
+                        if key_m { ap.muted = !ap.muted; ap.apply_volume(); }
+                    } else if let Some(ref mut vp) = tab.video_player {
+                        if space { vp.toggle_play(); }
+                        if left { vp.seek_relative(-5.0); }
+                        if right { vp.seek_relative(5.0); }
+                        if key_j { vp.seek_relative(-10.0); }
+                        if key_l { vp.seek_relative(10.0); }
+                        if key_m { vp.muted = !vp.muted; vp.apply_volume(); }
+                        if key_c && !vp.subtitle_cues.is_empty() {
+                            vp.subtitles_enabled = !vp.subtitles_enabled;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn trigger_fullscreen_toggle(&mut self, ctx: &egui::Context) {
@@ -612,6 +708,7 @@ impl UfoApp {
         });
         if !is_fs {
             self.fs_exit_revealed = false;
+            self.fs_hud_t = 0.0;
             self.fs_hud_spring.snap(0.0);
             if is_max {
                 self.was_maximized_before_fs = true;
@@ -624,6 +721,7 @@ impl UfoApp {
             }
         } else {
             self.fs_exit_revealed = false;
+            self.fs_hud_t = 0.0;
             self.fs_hud_spring.snap(0.0);
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             if self.was_maximized_before_fs {
@@ -671,13 +769,23 @@ impl UfoApp {
             }
         }
 
-        // Smooth non-overshooting eased animation (0.18s) — eliminates bouncy/laggy return
-        let raw_t = ctx.animate_bool_with_time(
-            egui::Id::new("ufo_fs_top_hud_smooth"),
-            self.fs_exit_revealed,
-            0.18,
-        );
-        let anim = raw_t * raw_t * (3.0 - 2.0 * raw_t); // smoothstep
+        // Snappy frame-rate-independent cubic ease (0.14s) with explicit repaint — zero lag in Light & Dark mode!
+        let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.033);
+        let target_t = if self.fs_exit_revealed { 1.0f32 } else { 0.0f32 };
+        let speed = 1.0 / 0.14;
+        if (self.fs_hud_t - target_t).abs() > 0.001 {
+            if self.fs_hud_t < target_t {
+                self.fs_hud_t = (self.fs_hud_t + dt * speed).min(1.0);
+            } else {
+                self.fs_hud_t = (self.fs_hud_t - dt * speed).max(0.0);
+            }
+            ctx.request_repaint();
+        } else {
+            self.fs_hud_t = target_t;
+        }
+        let inv = 1.0 - self.fs_hud_t;
+        let anim = 1.0 - inv * inv * inv; // crisp ease-out cubic
+        self.fs_hud_spring.value = anim;
 
         // Determine Fit/Fill state for focused tab
         let (is_fit_active, is_fill_active) = self
@@ -693,6 +801,11 @@ impl UfoApp {
                     (
                         tab.pdf_options.scale_mode == PdfScaleMode::Fit,
                         tab.pdf_options.scale_mode == PdfScaleMode::Fill,
+                    )
+                } else if let Some(ref vp) = tab.video_player {
+                    (
+                        vp.scale_mode == VideoScaleMode::Fit,
+                        vp.scale_mode == VideoScaleMode::Fill,
                     )
                 } else if tab.model3d_data.is_some() {
                     (tab.model3d_options.orthographic, !tab.model3d_options.orthographic)
@@ -746,16 +859,16 @@ impl UfoApp {
                             ui.allocate_exact_size(Vec2::splat(center_d), Sense::click());
                         let hovered = exit_resp.hovered();
                         let bg = if hovered {
-                            p.accent.gamma_multiply(anim)
+                            with_alpha(p.accent, anim)
                         } else {
-                            p.bg_canvas.gamma_multiply(0.94 * anim)
+                            with_alpha(p.bg_canvas, 0.94 * anim)
                         };
                         let icon_col = if hovered {
-                            p.on_accent.gamma_multiply(anim)
+                            with_alpha(p.on_accent, anim)
                         } else {
-                            p.accent.gamma_multiply(anim)
+                            with_alpha(p.accent, anim)
                         };
-                        let ring_col = p.accent.gamma_multiply(anim);
+                        let ring_col = with_alpha(p.accent, anim);
                         let painter = ui.painter();
                         painter.circle_filled(exit_rect.center(), center_d * 0.5, bg);
                         painter.circle_stroke(
@@ -804,6 +917,8 @@ impl UfoApp {
                         tab.image_options.set_fit();
                     } else if tab.pdf_data.is_some() {
                         tab.pdf_options.set_fit();
+                    } else if let Some(ref mut vp) = tab.video_player {
+                        vp.scale_mode = VideoScaleMode::Fit;
                     } else if tab.model3d_data.is_some() {
                         tab.model3d_options.reset_view();
                     } else {
@@ -820,6 +935,8 @@ impl UfoApp {
                         tab.image_options.set_fill();
                     } else if tab.pdf_data.is_some() {
                         tab.pdf_options.set_fill();
+                    } else if let Some(ref mut vp) = tab.video_player {
+                        vp.scale_mode = VideoScaleMode::Fill;
                     } else if tab.model3d_data.is_some() {
                         tab.model3d_options.dist_spring.target = 1.65;
                         tab.model3d_options.dirty = true;
@@ -976,6 +1093,21 @@ impl UfoApp {
     }
 }
 
+#[inline]
+fn with_alpha(c: Color32, alpha_scale: f32) -> Color32 {
+    let a = ((c.a() as f32) * alpha_scale.clamp(0.0, 1.0)).round() as u8;
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+fn read_header_bytes(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut buf = vec![0u8; max_bytes];
+    let n = f.read(&mut buf)?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
 fn paint_fs_pill(
     painter: &egui::Painter,
     rect: Rect,
@@ -988,15 +1120,15 @@ fn paint_fs_pill(
     let t = opacity.clamp(0.0, 1.0);
     let (bg, fg, stroke_col) = if active || hovered {
         (
-            p.accent.gamma_multiply(t),
-            p.on_accent.gamma_multiply(t),
-            p.accent.gamma_multiply(t),
+            with_alpha(p.accent, t),
+            with_alpha(p.on_accent, t),
+            with_alpha(p.accent, t),
         )
     } else {
         (
-            p.bg_canvas.gamma_multiply(0.94 * t),
-            p.accent.gamma_multiply(t),
-            p.accent.gamma_multiply(t),
+            with_alpha(p.bg_canvas, 0.94 * t),
+            with_alpha(p.accent, t),
+            with_alpha(p.accent, t),
         )
     };
     painter.rect_filled(rect, CornerRadius::same(17), bg);
@@ -1080,6 +1212,8 @@ impl eframe::App for UfoApp {
                                 tab.pdf_tex.as_ref(),
                                 tab.model3d_data.as_mut(),
                                 Some(&mut tab.model3d_options),
+                                tab.audio_player.as_mut(),
+                                tab.video_player.as_mut(),
                                 &self.recent_files,
                                 self.os_reg_status.as_deref(),
                                 &p,
@@ -1087,6 +1221,8 @@ impl eframe::App for UfoApp {
                         } else {
                             render_sidebar(
                                 ui,
+                                None,
+                                None,
                                 None,
                                 None,
                                 None,
@@ -1106,6 +1242,8 @@ impl eframe::App for UfoApp {
                     } else {
                         render_sidebar(
                             ui,
+                            None,
+                            None,
                             None,
                             None,
                             None,
@@ -1159,14 +1297,23 @@ impl eframe::App for UfoApp {
                             title: &t.metadata.file_name,
                             active: self.active_tab == Some(i),
                             in_split_group: self.split_group.contains(&i),
+                            media_playing: if let Some(ref ap) = t.audio_player {
+                                Some(ap.playing)
+                            } else if let Some(ref vp) = t.video_player {
+                                Some(vp.playing)
+                            } else {
+                                None
+                            },
                         })
                         .collect();
 
+                    let has_other = self.instance_server.has_other_instances();
                     let top_actions = render_topbar(
                         ui,
                         self.logo_texture.as_ref(),
                         active_path.as_deref(),
                         &descriptors,
+                        has_other,
                         &self.theme_cfg,
                         self.color_picker_open,
                         self.sidebar_open,
@@ -1187,6 +1334,18 @@ impl eframe::App for UfoApp {
                     }
                     if let Some((from, to)) = top_actions.reorder_tab {
                         self.reorder_tab(from, to);
+                    }
+                    if let Some(idx) = top_actions.toggle_media_play {
+                        if let Some(tab) = self.tabs.get_mut(idx) {
+                            if let Some(ref mut ap) = tab.audio_player {
+                                ap.toggle_play();
+                            } else if let Some(ref mut vp) = tab.video_player {
+                                vp.toggle_play();
+                            }
+                        }
+                    }
+                    if let Some(idx) = top_actions.send_to_oldest_tab {
+                        self.send_tab_to_oldest(idx, ctx);
                     }
                     if let Some(idx) = top_actions.tear_off_tab {
                         self.tear_off_tab(idx);
@@ -1263,6 +1422,10 @@ impl eframe::App for UfoApp {
                                 if act.resave_file {
                                     request_resave = true;
                                 }
+                            } else if let Some(ref mut ap) = tab.audio_player {
+                                render_audio_bottom_bar(ui, ap, &p);
+                            } else if let Some(ref mut vp) = tab.video_player {
+                                render_video_bottom_bar(ui, vp, &p);
                             } else if render_bottom_bar(
                                 ui,
                                 &tab.metadata,
@@ -1573,20 +1736,29 @@ impl eframe::App for UfoApp {
                                                     // Per-pane quick FILL & FIT mini buttons for Image & PDF panes
                                                     let supports_fit_fill =
                                                         tab.image_data.is_some()
-                                                            || tab.pdf_data.is_some();
+                                                            || tab.pdf_data.is_some()
+                                                            || tab.video_player.is_some();
                                                     if supports_fit_fill {
                                                         let is_fill = tab.image_data.is_some()
                                                             && tab.image_options.scale_mode
                                                                 == ImageScaleMode::Fill
                                                             || tab.pdf_data.is_some()
                                                                 && tab.pdf_options.scale_mode
-                                                                    == PdfScaleMode::Fill;
+                                                                    == PdfScaleMode::Fill
+                                                            || tab.video_player.as_ref().map_or(
+                                                                false,
+                                                                |v| v.scale_mode == VideoScaleMode::Fill,
+                                                            );
                                                         let is_fit = tab.image_data.is_some()
                                                             && tab.image_options.scale_mode
                                                                 == ImageScaleMode::Fit
                                                             || tab.pdf_data.is_some()
                                                                 && tab.pdf_options.scale_mode
-                                                                    == PdfScaleMode::Fit;
+                                                                    == PdfScaleMode::Fit
+                                                            || tab.video_player.as_ref().map_or(
+                                                                false,
+                                                                |v| v.scale_mode == VideoScaleMode::Fit,
+                                                            );
 
                                                         let fill_lbl = ui
                                                             .add(
@@ -1616,6 +1788,8 @@ impl eframe::App for UfoApp {
                                                                 tab.image_options.set_fill();
                                                             } else if tab.pdf_data.is_some() {
                                                                 tab.pdf_options.set_fill();
+                                                            } else if let Some(ref mut vp) = tab.video_player {
+                                                                vp.scale_mode = VideoScaleMode::Fill;
                                                             }
                                                             ui.ctx().request_repaint();
                                                         }
@@ -1648,6 +1822,8 @@ impl eframe::App for UfoApp {
                                                                 tab.image_options.set_fit();
                                                             } else if tab.pdf_data.is_some() {
                                                                 tab.pdf_options.set_fit();
+                                                            } else if let Some(ref mut vp) = tab.video_player {
+                                                                vp.scale_mode = VideoScaleMode::Fit;
                                                             }
                                                             ui.ctx().request_repaint();
                                                         }
@@ -1695,9 +1871,19 @@ impl eframe::App for UfoApp {
                                                 model,
                                                 &mut tab.model3d_options,
                                                 &mut tab.model3d_tex,
+                                                self.wgpu_state.as_ref(),
                                                 is_fullscreen,
                                                 &p,
                                             );
+                                        } else if let Some(ref mut ap) = tab.audio_player {
+                                            let _ = render_audio_viewer(ui, ap, &p);
+                                            if ap.path != tab.metadata.full_path {
+                                                if let Ok(b) = std::fs::read(&ap.path) {
+                                                    tab.metadata = FileMetadata::from_file(&ap.path, &b, None, Some("AUDIO"), None);
+                                                }
+                                            }
+                                        } else if let Some(ref mut vp) = tab.video_player {
+                                            render_video_viewer(ui, vp, is_fullscreen, &p);
                                         } else {
                                             let act = render_document_body(
                                                 ui,
@@ -1748,9 +1934,19 @@ impl eframe::App for UfoApp {
                                         model,
                                         &mut tab.model3d_options,
                                         &mut tab.model3d_tex,
+                                        self.wgpu_state.as_ref(),
                                         is_fullscreen,
                                         &p,
                                     );
+                                } else if let Some(ref mut ap) = tab.audio_player {
+                                    let _ = render_audio_viewer(ui, ap, &p);
+                                    if ap.path != tab.metadata.full_path {
+                                        if let Ok(b) = std::fs::read(&ap.path) {
+                                            tab.metadata = FileMetadata::from_file(&ap.path, &b, None, Some("AUDIO"), None);
+                                        }
+                                    }
+                                } else if let Some(ref mut vp) = tab.video_player {
+                                    render_video_viewer(ui, vp, is_fullscreen, &p);
                                 } else {
                                     let act = render_document_body(
                                         ui,

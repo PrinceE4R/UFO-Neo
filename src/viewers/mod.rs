@@ -1,4 +1,7 @@
+pub mod audio_viewer;
 pub mod figma_decode;
+pub mod media_probe;
+pub mod video_viewer;
 pub mod html;
 pub mod image_decode;
 pub mod image_viewer;
@@ -7,6 +10,7 @@ pub mod markdown;
 pub mod markup;
 pub mod model3d_decode;
 pub mod model3d_viewer;
+pub mod model3d_wgpu;
 pub mod pdf_viewer;
 pub mod rtf;
 pub mod structured;
@@ -115,6 +119,28 @@ pub fn render_document_body(
             ui.centered_and_justified(|ui| {
                 ui.label(
                     egui::RichText::new(format!("{} — 3D scene data unavailable", format_name))
+                        .monospace()
+                        .size(13.0)
+                        .color(p.text_secondary),
+                );
+            });
+            ViewerAction::default()
+        }
+        FileFormat::Audio { format_name, .. } => {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{} — audio player unavailable", format_name))
+                        .monospace()
+                        .size(13.0)
+                        .color(p.text_secondary),
+                );
+            });
+            ViewerAction::default()
+        }
+        FileFormat::Video { format_name, .. } => {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{} — video player unavailable", format_name))
                         .monospace()
                         .size(13.0)
                         .color(p.text_secondary),

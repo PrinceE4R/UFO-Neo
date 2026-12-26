@@ -6,7 +6,7 @@ const OPEN_WITH_EXTS: &[&str] = &[
     ".txt", ".md", ".markdown", ".mdx", ".json", ".yaml", ".yml", ".toml", ".xml", ".csv", ".tsv",
     ".html", ".htm", ".css", ".js", ".ts", ".rs", ".py", ".c", ".cpp", ".h", ".java", ".go", ".sh",
     ".ps1", ".log", ".ini", ".cfg", ".conf", ".rtf", ".tex", ".rst", ".org", ".adoc",
-    ".pdf",
+    ".pdf", ".mp3", ".wav", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".wma", ".aiff", ".mp4", ".mkv", ".webm", ".mov", ".avi", ".wmv", ".flv", ".m4v", ".mpeg", ".ts",
     ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".ico", ".icns", ".tga",
     ".avif", ".jxl", ".jp2", ".psd", ".ora", ".kra", ".exr", ".hdr", ".dds", ".qoi",
     ".svg", ".svgz", ".ai", ".eps", ".ps", ".fig", ".sketch", ".emf", ".wmf",
@@ -197,7 +197,7 @@ fn register_open_with_exe(exe: &std::path::Path) -> Result<String, String> {
              Exec=\"{}\" %F\n\
              Terminal=false\n\
              Categories=Utility;Viewer;Graphics;Development;\n\
-             MimeType=text/plain;text/markdown;text/html;application/json;application/xml;application/pdf;image/png;image/jpeg;image/webp;image/gif;image/svg+xml;image/avif;image/tiff;image/x-exr;model/gltf-binary;model/gltf+json;model/obj;model/stl;application/octet-stream;\n\
+             MimeType=text/plain;text/markdown;text/html;application/json;application/xml;application/pdf;audio/mpeg;audio/flac;audio/wav;audio/ogg;audio/mp4;audio/aac;video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;image/png;image/jpeg;image/webp;image/gif;image/svg+xml;image/avif;image/tiff;image/x-exr;model/gltf-binary;model/gltf+json;model/obj;model/stl;application/octet-stream;\n\
              StartupWMClass=UFO-Neo\n",
             exe.display()
         );

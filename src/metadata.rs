@@ -50,10 +50,12 @@ impl FileMetadata {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "/".to_string());
 
-        let size_bytes = bytes.len() as u64;
-        let size_human = format_bytes(size_bytes);
-
         let fs_meta = std::fs::metadata(path).ok();
+        let size_bytes = fs_meta
+            .as_ref()
+            .map(|m| m.len())
+            .unwrap_or(bytes.len() as u64);
+        let size_human = format_bytes(size_bytes);
         let modified = fs_meta
             .as_ref()
             .and_then(|m| m.modified().ok())

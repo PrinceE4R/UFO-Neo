@@ -324,6 +324,96 @@ impl Model3DKind {
     }
 }
 
+/// Specific audio & music formats implemented in Phase 7 (Section 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioKind {
+    Mp3,
+    Wav,
+    Flac,
+    Ogg,
+    Opus,
+    M4a,
+    Aac,
+    Wma,
+    Aiff,
+    Alac,
+    Caf,
+    Mka,
+    Ac3,
+    Dts,
+    Amr,
+    Ape,
+    WavPack,
+    Midi,
+    OtherAudio,
+}
+
+impl AudioKind {
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::Mp3 => "MP3",
+            Self::Wav => "WAV",
+            Self::Flac => "FLAC",
+            Self::Ogg => "OGG",
+            Self::Opus => "OPUS",
+            Self::M4a => "M4A",
+            Self::Aac => "AAC",
+            Self::Wma => "WMA",
+            Self::Aiff => "AIFF",
+            Self::Alac => "ALAC",
+            Self::Caf => "CAF",
+            Self::Mka => "MKA",
+            Self::Ac3 => "AC3",
+            Self::Dts => "DTS",
+            Self::Amr => "AMR",
+            Self::Ape => "APE",
+            Self::WavPack => "WV",
+            Self::Midi => "MIDI",
+            Self::OtherAudio => "AUDIO",
+        }
+    }
+}
+
+/// Specific video & movie formats implemented in Phase 7 (Section 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoKind {
+    Mp4,
+    Mkv,
+    Webm,
+    Mov,
+    Avi,
+    Wmv,
+    Flv,
+    M4v,
+    Mpeg,
+    TransportStream,
+    ThreeGp,
+    Ogv,
+    Vob,
+    OtherVideo,
+}
+
+impl VideoKind {
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::Mp4 => "MP4",
+            Self::Mkv => "MKV",
+            Self::Webm => "WEBM",
+            Self::Mov => "MOV",
+            Self::Avi => "AVI",
+            Self::Wmv => "WMV",
+            Self::Flv => "FLV",
+            Self::M4v => "M4V",
+            Self::Mpeg => "MPEG",
+            Self::TransportStream => "TS",
+            Self::ThreeGp => "3GP",
+            Self::Ogv => "OGV",
+            Self::Vob => "VOB",
+            Self::OtherVideo => "VIDEO",
+        }
+    }
+}
+
 /// High-level format classification across the UFO-Neo roadmap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileFormat {
@@ -338,6 +428,14 @@ pub enum FileFormat {
     Pdf,
     Model3D {
         kind: Model3DKind,
+        format_name: String,
+    },
+    Audio {
+        kind: AudioKind,
+        format_name: String,
+    },
+    Video {
+        kind: VideoKind,
         format_name: String,
     },
     UnsupportedPhase {
@@ -359,6 +457,8 @@ impl FileFormat {
             Self::Image { format_name, .. } => format!("{}{}", format_name.to_uppercase(), ext_upper),
             Self::Pdf => format!("PDF DOCUMENT{}", ext_upper),
             Self::Model3D { format_name, .. } => format!("{}{}", format_name.to_uppercase(), ext_upper),
+            Self::Audio { format_name, .. } => format!("{}{}", format_name.to_uppercase(), ext_upper),
+            Self::Video { format_name, .. } => format!("{}{}", format_name.to_uppercase(), ext_upper),
             Self::UnsupportedPhase { format_name, .. } => {
                 format!("{}{}", format_name.to_uppercase(), ext_upper)
             }
@@ -371,6 +471,8 @@ impl FileFormat {
             Self::Image { kind, .. } => kind.short_badge().to_string(),
             Self::Pdf => "PDF".to_string(),
             Self::Model3D { kind, .. } => kind.short_badge().to_string(),
+            Self::Audio { kind, .. } => kind.short_badge().to_string(),
+            Self::Video { kind, .. } => kind.short_badge().to_string(),
             Self::UnsupportedPhase { category, .. } => category.to_uppercase(),
         }
     }
@@ -442,14 +544,20 @@ pub fn detect_format(path: &Path, bytes: &[u8]) -> FileFormat {
         return m3d_fmt;
     }
 
+    // 3e. Section 7 Audio & Music formats (Phase 7)
+    if let Some(aud_fmt) = detect_audio_extension(&ext) {
+        return aud_fmt;
+    }
+
+    // 3f. Section 8 Video & Movie formats (Phase 7)
+    if let Some(vid_fmt) = detect_video_extension(&ext) {
+        return vid_fmt;
+    }
+
     // 4. Common source code, config, subtitle & structured text formats.
     if let Some(lang) = detect_source_language(&ext, filename) {
         if ext == "ts" && is_mpeg_ts(bytes) {
-            return FileFormat::UnsupportedPhase {
-                category: "Video",
-                format_name: "MPEG Transport Stream".into(),
-                planned_phase: "Phase 3 (Audio & Video)",
-            };
+            return video(VideoKind::TransportStream, "MPEG Transport Stream");
         }
         return text(TextKind::SourceCode, lang);
     }
@@ -818,18 +926,57 @@ fn detect_by_magic_bytes(bytes: &[u8], ext: &str) -> Option<FileFormat> {
         if ext == "avif" || matches!(brand, b"avif" | b"avis") {
             return Some(img(ImageKind::Avif, "AVIF Image"));
         }
-        return Some(FileFormat::UnsupportedPhase {
-            category: "Video",
-            format_name: "ISO Base Media / MP4".into(),
-            planned_phase: "Phase 3 (Audio & Video)",
-        });
+        if matches!(ext, "m4a" | "m4b" | "m4p" | "m4r" | "aac") || matches!(brand, b"M4A " | b"M4B ") {
+            return Some(audio(AudioKind::M4a, "MPEG-4 Audio (M4A)"));
+        }
+        if ext == "mov" || brand == b"qt  " {
+            return Some(video(VideoKind::Mov, "QuickTime Movie (MOV)"));
+        }
+        if ext == "3gp" || ext == "3g2" || brand.starts_with(b"3g") {
+            return Some(video(VideoKind::ThreeGp, "3GPP Mobile Video"));
+        }
+        if ext == "m4v" {
+            return Some(video(VideoKind::M4v, "MPEG-4 Video (M4V)"));
+        }
+        return Some(video(VideoKind::Mp4, "MP4 Video"));
     }
     if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-        return Some(FileFormat::UnsupportedPhase {
-            category: "Video",
-            format_name: "Matroska / WebM".into(),
-            planned_phase: "Phase 3 (Audio & Video)",
-        });
+        if ext == "mka" {
+            return Some(audio(AudioKind::Mka, "Matroska Audio (MKA)"));
+        }
+        if ext == "webm" {
+            return Some(video(VideoKind::Webm, "WebM Video"));
+        }
+        return Some(video(VideoKind::Mkv, "Matroska Video (MKV)"));
+    }
+    if bytes.starts_with(b"fLaC") {
+        return Some(audio(AudioKind::Flac, "FLAC Lossless Audio"));
+    }
+    if bytes.starts_with(b"OggS") {
+        if ext == "ogv" {
+            return Some(video(VideoKind::Ogv, "Ogg Theora Video"));
+        }
+        if ext == "opus" {
+            return Some(audio(AudioKind::Opus, "Opus Audio"));
+        }
+        return Some(audio(AudioKind::Ogg, "Ogg Vorbis Audio"));
+    }
+    if bytes.starts_with(b"ID3") && matches!(ext, "mp3" | "mp2" | "mp1" | "") {
+        return Some(audio(AudioKind::Mp3, "MP3 Audio"));
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" {
+        if &bytes[8..12] == b"WAVE" {
+            return Some(audio(AudioKind::Wav, "Waveform Audio (WAV)"));
+        }
+        if &bytes[8..12] == b"AVI " {
+            return Some(video(VideoKind::Avi, "AVI Video"));
+        }
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"FORM" && (&bytes[8..12] == b"AIFF" || &bytes[8..12] == b"AIFC") {
+        return Some(audio(AudioKind::Aiff, "AIFF Audio"));
+    }
+    if bytes.starts_with(b"FLV") {
+        return Some(video(VideoKind::Flv, "Flash Video (FLV)"));
     }
     if bytes.starts_with(b"SQLite format 3\0") {
         return Some(FileFormat::UnsupportedPhase {
@@ -932,4 +1079,78 @@ fn detect_upcoming_extension(ext: &str) -> Option<FileFormat> {
         format_name: name.into(),
         planned_phase: phase,
     })
+}
+
+pub fn is_media_extension(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    detect_audio_extension(&ext).is_some() || detect_video_extension(&ext).is_some()
+}
+
+fn audio(kind: AudioKind, format_name: &str) -> FileFormat {
+    FileFormat::Audio {
+        kind,
+        format_name: format_name.into(),
+    }
+}
+
+fn video(kind: VideoKind, format_name: &str) -> FileFormat {
+    FileFormat::Video {
+        kind,
+        format_name: format_name.into(),
+    }
+}
+
+pub fn detect_audio_extension(ext: &str) -> Option<FileFormat> {
+    let (kind, name) = match ext {
+        "mp3" | "mp2" | "mp1" => (AudioKind::Mp3, "MP3 Audio"),
+        "wav" | "wave" => (AudioKind::Wav, "Waveform Audio (WAV)"),
+        "flac" => (AudioKind::Flac, "FLAC Lossless Audio"),
+        "ogg" | "oga" | "spx" => (AudioKind::Ogg, "Ogg Vorbis Audio"),
+        "opus" => (AudioKind::Opus, "Opus Audio"),
+        "m4a" | "m4b" | "m4p" | "m4r" => (AudioKind::M4a, "MPEG-4 Audio (M4A)"),
+        "aac" | "adts" => (AudioKind::Aac, "AAC Audio"),
+        "wma" => (AudioKind::Wma, "Windows Media Audio (WMA)"),
+        "aiff" | "aif" | "aifc" => (AudioKind::Aiff, "AIFF Audio"),
+        "alac" => (AudioKind::Alac, "Apple Lossless (ALAC)"),
+        "caf" => (AudioKind::Caf, "Core Audio Format (CAF)"),
+        "mka" => (AudioKind::Mka, "Matroska Audio (MKA)"),
+        "ac3" | "eac3" => (AudioKind::Ac3, "Dolby Digital (AC-3)"),
+        "dts" | "dtshd" => (AudioKind::Dts, "DTS Audio"),
+        "amr" | "awb" => (AudioKind::Amr, "AMR Speech Audio"),
+        "ape" => (AudioKind::Ape, "Monkey's Audio (APE)"),
+        "wv" => (AudioKind::WavPack, "WavPack Lossless (WV)"),
+        "mid" | "midi" | "kar" => (AudioKind::Midi, "MIDI Sequence"),
+        "au" | "snd" | "ra" | "ram" | "tta" | "tak" | "dsf" | "dff" | "mpc" | "ofr" => {
+            (AudioKind::OtherAudio, "Audio File")
+        }
+        _ => return None,
+    };
+    Some(audio(kind, name))
+}
+
+pub fn detect_video_extension(ext: &str) -> Option<FileFormat> {
+    let (kind, name) = match ext {
+        "mp4" | "mp4v" => (VideoKind::Mp4, "MP4 Video"),
+        "mkv" | "mk3d" => (VideoKind::Mkv, "Matroska Video (MKV)"),
+        "webm" => (VideoKind::Webm, "WebM Video"),
+        "mov" | "qt" => (VideoKind::Mov, "QuickTime Movie (MOV)"),
+        "avi" | "divx" => (VideoKind::Avi, "AVI Video"),
+        "wmv" | "asf" => (VideoKind::Wmv, "Windows Media Video (WMV)"),
+        "flv" | "f4v" => (VideoKind::Flv, "Flash Video (FLV)"),
+        "m4v" => (VideoKind::M4v, "MPEG-4 Video (M4V)"),
+        "mpg" | "mpeg" | "m2v" | "mpv" | "mpe" => (VideoKind::Mpeg, "MPEG Video"),
+        "m2ts" | "mts" => (VideoKind::TransportStream, "MPEG Transport Stream"),
+        "3gp" | "3g2" => (VideoKind::ThreeGp, "3GPP Mobile Video"),
+        "ogv" | "ogm" => (VideoKind::Ogv, "Ogg Video (OGV)"),
+        "vob" | "ifo" => (VideoKind::Vob, "DVD Video Object (VOB)"),
+        "rm" | "rmvb" | "mxf" | "roq" | "nsv" | "bik" | "y4m" | "gifv" => {
+            (VideoKind::OtherVideo, "Video File")
+        }
+        _ => return None,
+    };
+    Some(video(kind, name))
 }

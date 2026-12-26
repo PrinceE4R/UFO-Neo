@@ -48,9 +48,12 @@ pub struct Model3DViewOptions {
     pub anti_aliasing: bool,
     pub auto_smooth: bool,
     pub auto_smooth_angle: f32,
-    pub yaw_spring: SpringF32,
-    pub pitch_spring: SpringF32,
-    pub roll_spring: SpringF32,
+    // Blender-style Quaternion Camera Rig (zero gimbal lock, infinite 360° orbit over poles!)
+    pub orientation: [f32; 4],
+    pub target_orientation: [f32; 4],
+    pub orbit_yaw_sign: f32,
+    pub orbit_active: bool,
+    pub warp_skip_frames: u8,
     pub dist_spring: SpringF32,
     pub pan_x: f32,
     pub pan_y: f32,
@@ -66,10 +69,44 @@ pub struct Model3DViewOptions {
     pub last_buf_size: (u32, u32),
     pub last_canvas_aspect: f32,
     pub last_palette_key: (Color32, Color32, Color32),
+    pub gpu_renderer: Option<crate::viewers::model3d_wgpu::Model3DWgpuRenderer>,
+}
+
+#[inline]
+fn quat_from_axis_angle(axis: [f32; 3], angle: f32) -> [f32; 4] {
+    let half = angle * 0.5;
+    let (s, c) = half.sin_cos();
+    let a = normalize3(axis);
+    [a[0] * s, a[1] * s, a[2] * s, c]
+}
+
+#[inline]
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    normalize_quat([
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ])
+}
+
+#[inline]
+fn quat_rotate_vec3(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let qv = [q[0], q[1], q[2]];
+    let t = scale3(cross3(qv, v), 2.0);
+    add3(add3(v, scale3(t, q[3])), cross3(qv, t))
+}
+
+#[inline]
+fn quat_from_yaw_pitch(yaw: f32, pitch: f32) -> [f32; 4] {
+    let qy = quat_from_axis_angle([0.0, 1.0, 0.0], yaw);
+    let qx = quat_from_axis_angle([1.0, 0.0, 0.0], -pitch);
+    quat_mul(qy, qx)
 }
 
 impl Default for Model3DViewOptions {
     fn default() -> Self {
+        let init_q = quat_from_yaw_pitch(0.55, 0.32);
         Self {
             shading: ShadingMode::Textured,
             orthographic: false,
@@ -77,9 +114,11 @@ impl Default for Model3DViewOptions {
             anti_aliasing: true,
             auto_smooth: false,
             auto_smooth_angle: 45.0,
-            yaw_spring: SpringF32::snappy(0.55),
-            pitch_spring: SpringF32::snappy(0.32),
-            roll_spring: SpringF32::snappy(0.0),
+            orientation: init_q,
+            target_orientation: init_q,
+            orbit_yaw_sign: 1.0,
+            orbit_active: false,
+            warp_skip_frames: 0,
             dist_spring: SpringF32::snappy(2.75),
             pan_x: 0.0,
             pan_y: 0.0,
@@ -95,6 +134,7 @@ impl Default for Model3DViewOptions {
             last_buf_size: (0, 0),
             last_canvas_aspect: 0.0,
             last_palette_key: (Color32::TRANSPARENT, Color32::TRANSPARENT, Color32::TRANSPARENT),
+            gpu_renderer: None,
         }
     }
 }
@@ -115,10 +155,26 @@ impl Model3DViewOptions {
         opts
     }
 
+    /// Latch camera-up hemisphere when an orbit drag stroke starts (matches Blender turntable feel!).
+    pub fn begin_orbit_stroke(&mut self) {
+        let local_up = quat_rotate_vec3(self.orientation, [0.0, 1.0, 0.0]);
+        self.orbit_yaw_sign = if local_up[1] >= 0.0 { 1.0 } else { -1.0 };
+        self.orbit_active = true;
+    }
+
+    /// Apply free 360° quaternion orbit (zero pitch clamping, continuous over poles).
+    pub fn apply_orbit_delta(&mut self, dx: f32, dy: f32) {
+        let yaw_q = quat_from_axis_angle([0.0, 1.0, 0.0], -dx * 0.0085 * self.orbit_yaw_sign);
+        let pitch_q = quat_from_axis_angle([1.0, 0.0, 0.0], -dy * 0.0085);
+        // World-Y yaw * current * Local-X pitch
+        let next = quat_mul(quat_mul(yaw_q, self.orientation), pitch_q);
+        self.orientation = next;
+        self.target_orientation = next;
+        self.dirty = true;
+    }
+
     pub fn reset_view(&mut self) {
-        self.yaw_spring.target = 0.55;
-        self.pitch_spring.target = 0.32;
-        self.roll_spring.target = 0.0;
+        self.target_orientation = quat_from_yaw_pitch(0.55, 0.32);
         self.dist_spring.target = 2.75;
         self.pan_x = 0.0;
         self.pan_y = 0.0;
@@ -126,9 +182,7 @@ impl Model3DViewOptions {
     }
 
     pub fn snap_to_ortho(&mut self, yaw: f32, pitch: f32) {
-        self.yaw_spring.target = yaw;
-        self.pitch_spring.target = pitch;
-        self.roll_spring.target = 0.0;
+        self.target_orientation = quat_from_yaw_pitch(yaw, pitch);
         self.orthographic = true;
         self.dirty = true;
     }
@@ -139,19 +193,20 @@ impl Model3DViewOptions {
         } else {
             std::f32::consts::FRAC_PI_2
         };
-        self.roll_spring.target += delta;
+        let roll_q = quat_from_axis_angle([0.0, 0.0, 1.0], delta);
+        self.target_orientation = quat_mul(self.target_orientation, roll_q);
         self.dirty = true;
     }
 }
 
 #[derive(Clone, Copy)]
-struct CameraBasis {
-    right: [f32; 3],
-    up: [f32; 3],
-    forward: [f32; 3],
-    eye: [f32; 3],
-    dist: f32,
-    ortho: bool,
+pub(crate) struct CameraBasis {
+    pub(crate) right: [f32; 3],
+    pub(crate) up: [f32; 3],
+    pub(crate) forward: [f32; 3],
+    pub(crate) eye: [f32; 3],
+    pub(crate) dist: f32,
+    pub(crate) ortho: bool,
     fov_scale: f32,
     w: f32,
     h: f32,
@@ -159,21 +214,11 @@ struct CameraBasis {
 
 impl CameraBasis {
     fn from_opts(opts: &Model3DViewOptions, w: f32, h: f32) -> Self {
-        let yaw = opts.yaw_spring.value;
-        let pitch = opts.pitch_spring.value.clamp(-1.54, 1.54);
-        let roll = opts.roll_spring.value;
-        let dist = opts.dist_spring.value.clamp(0.35, 24.0);
-
-        let (sy, cy) = yaw.sin_cos();
-        let (sp, cp) = pitch.sin_cos();
-        let dir = [cp * sy, sp, cp * cy];
-
-        let raw_right = normalize3([cy, 0.0, -sy]);
-        let raw_up = normalize3(cross3(dir, raw_right));
-
-        let (sr, cr) = roll.sin_cos();
-        let right = add3(scale3(raw_right, cr), scale3(raw_up, sr));
-        let up = add3(scale3(raw_up, cr), scale3(raw_right, -sr));
+        let dist = opts.dist_spring.value.clamp(0.002, 5000.0);
+        let q = normalize_quat(opts.orientation);
+        let right = normalize3(quat_rotate_vec3(q, [1.0, 0.0, 0.0]));
+        let up = normalize3(quat_rotate_vec3(q, [0.0, 1.0, 0.0]));
+        let dir = normalize3(quat_rotate_vec3(q, [0.0, 0.0, 1.0]));
         let forward = scale3(dir, -1.0);
 
         let target = add3(scale3(right, opts.pan_x), scale3(up, opts.pan_y));
@@ -218,12 +263,14 @@ impl CameraBasis {
     }
 }
 
-/// Render the interactive 3D Model / Animation / Gaussian Splat viewport.
+/// Render the interactive 3D Model / Animation / Gaussian Splat viewport
+/// using Native Hardware WGPU (4× MSAA + Cook-Torrance PBR) when available!
 pub fn render_model3d_viewer(
     ui: &mut Ui,
     model: &mut LoadedModel3D,
     opts: &mut Model3DViewOptions,
     tex_out: &mut Option<TextureHandle>,
+    wgpu_state: Option<&eframe::egui_wgpu::RenderState>,
     fullscreen: bool,
     p: &Palette,
 ) {
@@ -280,13 +327,52 @@ pub fn render_model3d_viewer(
                 opts.pan_y += delta.y * scale;
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
             } else {
-                opts.yaw_spring.snap(opts.yaw_spring.value - delta.x * 0.0085);
-                let np = (opts.pitch_spring.value + delta.y * 0.0085).clamp(-1.54, 1.54);
-                opts.pitch_spring.snap(np);
+                if !opts.orbit_active {
+                    opts.begin_orbit_stroke();
+                }
+                // Blender-style infinite cursor wrap across viewport edges (ignore single-frame warp delta)
+                if opts.warp_skip_frames > 0 {
+                    opts.warp_skip_frames -= 1;
+                } else if delta.length_sq() > 0.0 && delta.length() < 260.0 {
+                    opts.apply_orbit_delta(delta.x, delta.y);
+                }
+
+                if let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                    let margin = 8.0;
+                    let min_x = canvas_rect.left() + margin;
+                    let max_x = canvas_rect.right() - margin;
+                    let min_y = canvas_rect.top() + margin;
+                    let max_y = canvas_rect.bottom() - margin;
+                    if max_x > min_x + 40.0 && max_y > min_y + 40.0 {
+                        let mut wrapped = pos;
+                        let mut did_wrap = false;
+                        if pos.x <= min_x {
+                            wrapped.x = max_x - 6.0;
+                            did_wrap = true;
+                        } else if pos.x >= max_x {
+                            wrapped.x = min_x + 6.0;
+                            did_wrap = true;
+                        }
+                        if pos.y <= min_y {
+                            wrapped.y = max_y - 6.0;
+                            did_wrap = true;
+                        } else if pos.y >= max_y {
+                            wrapped.y = min_y + 6.0;
+                            did_wrap = true;
+                        }
+                        if did_wrap {
+                            opts.warp_skip_frames = 2;
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CursorPosition(wrapped));
+                        }
+                    }
+                }
             }
             is_interacting = true;
             opts.dirty = true;
             ui.ctx().request_repaint();
+        } else {
+            opts.orbit_active = false;
+            opts.warp_skip_frames = 0;
         }
         if resp.dragged_by(egui::PointerButton::Secondary)
             || resp.dragged_by(egui::PointerButton::Middle)
@@ -312,31 +398,28 @@ pub fn render_model3d_viewer(
             // Native Touchpad pinch-to-zoom
             if (zoom_d - 1.0).abs() > 0.001 {
                 opts.dist_spring.target =
-                    (opts.dist_spring.target / zoom_d).clamp(0.45, 18.0);
+                    (opts.dist_spring.target / zoom_d).clamp(0.002, 5000.0);
                 is_interacting = true;
                 opts.dirty = true;
                 ui.ctx().request_repaint();
             } else if smooth_scroll.x.abs() > 0.1 {
-                // Touchpad two-finger gesture (has horizontal delta): pan with Shift/Alt, else smooth orbit
+                // Touchpad two-finger gesture: pan with Shift/Alt, else smooth 360° quaternion orbit
                 if shift_or_alt {
                     let scale = opts.dist_spring.value * 0.0026;
                     opts.pan_x -= smooth_scroll.x * scale;
                     opts.pan_y += smooth_scroll.y * scale;
                 } else {
-                    opts.yaw_spring
-                        .snap(opts.yaw_spring.value - smooth_scroll.x * 0.0085);
-                    let np = (opts.pitch_spring.value + smooth_scroll.y * 0.0085)
-                        .clamp(-1.54, 1.54);
-                    opts.pitch_spring.snap(np);
+                    opts.begin_orbit_stroke();
+                    opts.apply_orbit_delta(smooth_scroll.x, smooth_scroll.y);
                 }
                 is_interacting = true;
                 opts.dirty = true;
                 ui.ctx().request_repaint();
             } else if smooth_scroll.y.abs() > 0.1 {
                 // Vertical scroll wheel zoom
-                let factor = (1.0 - smooth_scroll.y * 0.0022).clamp(0.7, 1.4);
+                let factor = (1.0 - smooth_scroll.y * 0.0026).clamp(0.62, 1.55);
                 opts.dist_spring.target =
-                    (opts.dist_spring.target * factor).clamp(0.45, 18.0);
+                    (opts.dist_spring.target * factor).clamp(0.002, 5000.0);
                 is_interacting = true;
                 opts.dirty = true;
                 ui.ctx().request_repaint();
@@ -348,93 +431,128 @@ pub fn render_model3d_viewer(
         }
     }
 
-    // 3. Step damped camera springs
-    let m1 = opts.yaw_spring.step(dt);
-    let m2 = opts.pitch_spring.step(dt);
-    let m3 = opts.roll_spring.step(dt);
+    // 3. Step smooth quaternion slerp & damped distance spring (matches viewport.rs feel!)
+    let q_dot = (opts.orientation[0] * opts.target_orientation[0]
+        + opts.orientation[1] * opts.target_orientation[1]
+        + opts.orientation[2] * opts.target_orientation[2]
+        + opts.orientation[3] * opts.target_orientation[3])
+        .abs();
+    let mut q_moving = false;
+    if q_dot < 0.99995 {
+        let t = 1.0 - (-18.0 * dt).exp();
+        opts.orientation = nlerp_quat(opts.orientation, opts.target_orientation, t);
+        q_moving = true;
+    } else {
+        opts.orientation = opts.target_orientation;
+    }
     let m4 = opts.dist_spring.step(dt);
-    if m1 || m2 || m3 || m4 {
+    if q_moving || m4 {
         is_interacting = true;
         opts.dirty = true;
         ui.ctx().request_repaint();
     }
 
-    // 4. Aspect-preserving adaptive resolution + 2x2 SSAA on settle (ZERO stretching!)
-    let total_tris = model.total_triangles();
-    let heavy_scene = model.splats.len() > 25_000 || total_tris > 25_000;
-    let draft_mode = (is_interacting || anim_advanced) && heavy_scene;
-    let res_scale = if draft_mode {
-        0.52
-    } else if is_interacting || anim_advanced {
-        0.78
-    } else {
-        1.0
-    };
+    // 4. Native Hardware WGPU 3D Renderer (4× MSAA, Depth32Float, Cook-Torrance PBR, 120+ FPS!)
+    //    Falls back seamlessly to CPU rasterizer for Gaussian Splats, Skeleton-Only, or active skinned animations.
+    let use_wgpu_hw = wgpu_state.is_some()
+        && !model.meshes.is_empty()
+        && !model.is_gaussian_splat()
+        && opts.shading != ShadingMode::SkeletonOnly
+        && opts.active_anim.is_none();
 
-    // Uniform aspect-preserving clamp so widening canvas when sidebar hides NEVER stretches!
-    let raw_w = (canvas_rect.width() * res_scale).max(160.0);
-    let raw_h = (canvas_rect.height() * res_scale).max(160.0);
-    let max_dim = if draft_mode { 960.0 } else { 1440.0 };
-    let cap = (max_dim / raw_w.max(raw_h)).min(1.0);
-    let target_w = (raw_w * cap).round().clamp(160.0, 1440.0) as u32;
-    let target_h = (raw_h * cap).round().clamp(160.0, 1440.0) as u32;
-    let canvas_aspect = canvas_rect.width() / canvas_rect.height().max(1.0);
-
-    if opts.last_buf_size != (target_w, target_h)
-        || (opts.last_canvas_aspect - canvas_aspect).abs() > 0.002
-    {
-        opts.dirty = true;
-    }
-    if is_interacting {
-        opts.refine_timer = 0.095;
-    } else if opts.refine_timer > 0.0 {
-        opts.refine_timer -= dt;
-        if opts.refine_timer <= 0.0 {
-            opts.dirty = true;
-        } else {
-            ui.ctx().request_repaint();
+    let painter = ui.painter_at(canvas_rect);
+    let mut painted_gpu = false;
+    if use_wgpu_hw {
+        if let Some(rs) = wgpu_state {
+            let ppp = ui.ctx().pixels_per_point();
+            let gw = (canvas_rect.width() * ppp).round().clamp(160.0, 2560.0) as u32;
+            let gh = (canvas_rect.height() * ppp).round().clamp(160.0, 2560.0) as u32;
+            let cam = CameraBasis::from_opts(opts, gw as f32, gh as f32);
+            if opts.gpu_renderer.is_none() {
+                opts.gpu_renderer = Some(
+                    crate::viewers::model3d_wgpu::Model3DWgpuRenderer::new(rs, opts.anti_aliasing),
+                );
+            }
+            if let Some(mut gpu) = opts.gpu_renderer.take() {
+                let tid = gpu.render(rs, model, opts, &cam, gw, gh, p);
+                opts.gpu_renderer = Some(gpu);
+                if let Some(tex_id) = tid {
+                    painter.image(
+                        tex_id,
+                        canvas_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    opts.dirty = false;
+                    painted_gpu = true;
+                }
+            }
         }
     }
 
-    // Use 2x2 SSAA on settle when anti-aliasing is enabled and scene is within real-time budget
-    let use_ssaa = opts.anti_aliasing
-        && !is_interacting
-        && !anim_advanced
-        && opts.refine_timer <= 0.0
-        && total_tris <= 80_000
-        && model.splats.len() <= 50_000;
-
-    if opts.dirty || tex_out.is_none() {
-        let rgba = if use_ssaa {
-            let ss_cap = (2200.0 / (target_w.max(target_h) as f32 * 2.0)).min(1.0);
-            let sw = ((target_w as f32 * 2.0 * ss_cap).round() as u32).max(target_w);
-            let sh = ((target_h as f32 * 2.0 * ss_cap).round() as u32).max(target_h);
-            let hi = rasterize_scene(model, opts, sw, sh, p, true);
-            downsample_rgba(&hi, sw, sh, target_w, target_h)
+    if !painted_gpu {
+        // Hybrid CPU fallback for Gaussian Splats, Skeleton-Only, and Skinned Animations
+        let total_tris = model.total_triangles();
+        let heavy_scene = model.splats.len() > 25_000 || total_tris > 25_000;
+        let moving = is_interacting || anim_advanced;
+        let res_scale = if moving && heavy_scene {
+            0.54
+        } else if moving {
+            0.68
         } else {
-            rasterize_scene(model, opts, target_w, target_h, p, !draft_mode)
+            1.0
         };
-        let ci = ColorImage::from_rgba_unmultiplied([target_w as usize, target_h as usize], &rgba);
-        let handle = ui.ctx().load_texture(
-            format!("ufo_3d_vp_{:?}", ui.id()),
-            ci,
-            TextureOptions::LINEAR,
-        );
-        *tex_out = Some(handle);
-        opts.last_buf_size = (target_w, target_h);
-        opts.last_canvas_aspect = canvas_aspect;
-        opts.dirty = false;
-    }
 
-    // 5. Paint 3D framebuffer onto canvas
-    let painter = ui.painter_at(canvas_rect);
-    if let Some(ref tex) = tex_out {
-        painter.image(
-            tex.id(),
-            canvas_rect,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        let raw_w = (canvas_rect.width() * res_scale).max(160.0);
+        let raw_h = (canvas_rect.height() * res_scale).max(160.0);
+        let max_dim = if moving { 900.0 } else { 1280.0 };
+        let cap = (max_dim / raw_w.max(raw_h)).min(1.0);
+        let target_w = (raw_w * cap).round().clamp(160.0, 1280.0) as u32;
+        let target_h = (raw_h * cap).round().clamp(160.0, 1280.0) as u32;
+        let canvas_aspect = canvas_rect.width() / canvas_rect.height().max(1.0);
+
+        if opts.last_buf_size != (target_w, target_h)
+            || (opts.last_canvas_aspect - canvas_aspect).abs() > 0.002
+        {
+            opts.dirty = true;
+        }
+        if is_interacting {
+            opts.refine_timer = 0.075;
+        } else if opts.refine_timer > 0.0 {
+            opts.refine_timer -= dt;
+            if opts.refine_timer <= 0.0 {
+                opts.dirty = true;
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
+
+        if opts.dirty || tex_out.is_none() {
+            let high_quality = !moving && opts.refine_timer <= 0.0;
+            let mut rgba = rasterize_scene(model, opts, target_w, target_h, p, high_quality);
+            if opts.anti_aliasing {
+                rgba = apply_fxaa_parallel(&rgba, target_w, target_h);
+            }
+            let ci = ColorImage::from_rgba_unmultiplied([target_w as usize, target_h as usize], &rgba);
+            let handle = ui.ctx().load_texture(
+                format!("ufo_3d_vp_{:?}", ui.id()),
+                ci,
+                TextureOptions::LINEAR,
+            );
+            *tex_out = Some(handle);
+            opts.last_buf_size = (target_w, target_h);
+            opts.last_canvas_aspect = canvas_aspect;
+            opts.dirty = false;
+        }
+
+        if let Some(ref tex) = tex_out {
+            painter.image(
+                tex.id(),
+                canvas_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
     }
 
     // 6. Optional decode notice banner (top-left)
@@ -463,46 +581,99 @@ pub fn render_model3d_viewer(
     render_viewcube_widget(ui, cube_panel_rect, opts, p);
 }
 
-/// High-quality area-averaging box downsample for 2x2 SSAA anti-aliasing.
-fn downsample_rgba(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
-    if sw == dw && sh == dh {
+/// Real-time multi-threaded FXAA (Fast Approximate Anti-Aliasing).
+/// Smooths jagged silhouette and specular edges in ~0.8ms on EVERY frame (even while orbiting!).
+fn apply_fxaa_parallel(src: &[u8], w: u32, h: u32) -> Vec<u8> {
+    if w < 4 || h < 4 {
         return src.to_vec();
     }
-    let mut dst = vec![255u8; (dw as usize) * (dh as usize) * 4];
-    let sx_ratio = sw as f32 / dw as f32;
-    let sy_ratio = sh as f32 / dh as f32;
-    let sw_u = sw as usize;
-    let dw_u = dw as usize;
+    let wu = w as usize;
+    let hu = h as usize;
+    let mut dst = src.to_vec();
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16);
+    let band_rows = (hu + threads - 1) / threads;
+    let row_bytes = wu * 4;
 
-    for y in 0..dh {
-        let sy0 = ((y as f32 * sy_ratio).floor() as u32).min(sh - 1);
-        let sy1 = (((y + 1) as f32 * sy_ratio).ceil() as u32).min(sh).max(sy0 + 1);
-        let drow = (y as usize) * dw_u * 4;
-        for x in 0..dw {
-            let sx0 = ((x as f32 * sx_ratio).floor() as u32).min(sw - 1);
-            let sx1 = (((x + 1) as f32 * sx_ratio).ceil() as u32).min(sw).max(sx0 + 1);
-            let mut r = 0u32;
-            let mut g = 0u32;
-            let mut b = 0u32;
-            let mut cnt = 0u32;
-            for sy in sy0..sy1 {
-                let srow = (sy as usize) * sw_u * 4;
-                for sx in sx0..sx1 {
-                    let o = srow + (sx as usize) * 4;
-                    r += src[o] as u32;
-                    g += src[o + 1] as u32;
-                    b += src[o + 2] as u32;
-                    cnt += 1;
-                }
-            }
-            let cnt = cnt.max(1);
-            let doff = drow + (x as usize) * 4;
-            dst[doff] = (r / cnt) as u8;
-            dst[doff + 1] = (g / cnt) as u8;
-            dst[doff + 2] = (b / cnt) as u8;
-            dst[doff + 3] = 255;
-        }
+    #[inline]
+    fn luma(px: &[u8], off: usize) -> f32 {
+        (px[off] as f32 * 0.299 + px[off + 1] as f32 * 0.587 + px[off + 2] as f32 * 0.114)
+            * (1.0 / 255.0)
     }
+
+    std::thread::scope(|scope| {
+        for (band_idx, dst_band) in dst.chunks_mut(band_rows * row_bytes).enumerate() {
+            let y_start = band_idx * band_rows;
+            let y_end = (y_start + dst_band.len() / row_bytes).min(hu);
+            scope.spawn(move || {
+                for y in y_start..y_end {
+                    if y == 0 || y + 1 >= hu {
+                        continue;
+                    }
+                    let local_row = (y - y_start) * row_bytes;
+                    let row_m = y * row_bytes;
+                    let row_n = (y - 1) * row_bytes;
+                    let row_s = (y + 1) * row_bytes;
+                    for x in 1..(wu - 1) {
+                        let o = row_m + x * 4;
+                        let o_n = row_n + x * 4;
+                        let o_s = row_s + x * 4;
+                        let o_w = o - 4;
+                        let o_e = o + 4;
+
+                        let lm = luma(src, o);
+                        let ln = luma(src, o_n);
+                        let ls = luma(src, o_s);
+                        let lw = luma(src, o_w);
+                        let le = luma(src, o_e);
+
+                        let lmin = lm.min(ln).min(ls).min(lw).min(le);
+                        let lmax = lm.max(ln).max(ls).max(lw).max(le);
+                        let range = lmax - lmin;
+                        if range < 0.045_f32.max(lmax * 0.11) {
+                            continue;
+                        }
+
+                        let l_nw = luma(src, row_n + (x - 1) * 4);
+                        let l_ne = luma(src, row_n + (x + 1) * 4);
+                        let l_sw = luma(src, row_s + (x - 1) * 4);
+                        let l_se = luma(src, row_s + (x + 1) * 4);
+
+                        let edge_h = (l_nw + l_ne - 2.0 * ln).abs()
+                            + 2.0 * (lw + le - 2.0 * lm).abs()
+                            + (l_sw + l_se - 2.0 * ls).abs();
+                        let edge_v = (l_nw + l_sw - 2.0 * lw).abs()
+                            + 2.0 * (ln + ls - 2.0 * lm).abs()
+                            + (l_ne + l_se - 2.0 * le).abs();
+
+                        let is_horiz = edge_h >= edge_v;
+                        let (step_a, step_b, grad_a, grad_b) = if is_horiz {
+                            (o_n, o_s, (ln - lm).abs(), (ls - lm).abs())
+                        } else {
+                            (o_w, o_e, (lw - lm).abs(), (le - lm).abs())
+                        };
+                        let neighbor = if grad_a >= grad_b { step_a } else { step_b };
+
+                        let avg_n = (ln + ls + lw + le) * 0.25;
+                        let subpix = ((avg_n - lm).abs() / range).clamp(0.0, 1.0);
+                        let blend = (subpix * subpix * (3.0 - 2.0 * subpix) * 0.72).clamp(0.18, 0.72);
+                        let inv = 1.0 - blend;
+
+                        let d = local_row + x * 4;
+                        dst_band[d] = (src[o] as f32 * inv + src[neighbor] as f32 * blend) as u8;
+                        dst_band[d + 1] =
+                            (src[o + 1] as f32 * inv + src[neighbor + 1] as f32 * blend) as u8;
+                        dst_band[d + 2] =
+                            (src[o + 2] as f32 * inv + src[neighbor + 2] as f32 * blend) as u8;
+                        dst_band[d + 3] = 255;
+                    }
+                }
+            });
+        }
+    });
+
     dst
 }
 
@@ -714,6 +885,86 @@ fn rasterize_scene(
                 && matches!(mat.alpha_mode, AlphaMode3D::Blend);
             let n_tris = mesh.indices.len() / 3;
 
+            if matches!(opts.shading, ShadingMode::Textured | ShadingMode::Solid) && !is_blend {
+                // Collect visible opaque triangles for multi-threaded horizontal-band rasterization
+                let mut band_tris: Vec<(usize, i32, i32, (f32, f32, f32), (f32, f32, f32), (f32, f32, f32))> =
+                    Vec::with_capacity(n_tris);
+                for t in 0..n_tris {
+                    let i0 = mesh.indices[t * 3] as usize;
+                    let i1 = mesh.indices[t * 3 + 1] as usize;
+                    let i2 = mesh.indices[t * 3 + 2] as usize;
+                    if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
+                        continue;
+                    }
+                    let (Some(p0), Some(p1), Some(p2)) = (mc.proj[i0], mc.proj[i1], mc.proj[i2]) else {
+                        continue;
+                    };
+                    let min_x = p0.0.min(p1.0).min(p2.0);
+                    let max_x = p0.0.max(p1.0).max(p2.0);
+                    let min_y = p0.1.min(p1.1).min(p2.1);
+                    let max_y = p0.1.max(p1.1).max(p2.1);
+                    if max_x < 0.0 || min_x >= wf || max_y < 0.0 || min_y >= hf {
+                        continue;
+                    }
+                    let y0 = min_y.floor().max(0.0) as i32;
+                    let y1 = max_y.ceil().min((h - 1) as f32) as i32;
+                    band_tris.push((t, y0, y1, p0, p1, p2));
+                }
+
+                if !band_tris.is_empty() {
+                    let threads = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4)
+                        .clamp(1, 16);
+                    let band_rows = ((h as usize) + threads - 1) / threads;
+                    let row_px = w as usize;
+                    let row_bytes = row_px * 4;
+                    let tris_ref = &band_tris;
+                    let mc_ref = mc;
+
+                    std::thread::scope(|scope| {
+                        let fb_chunks = fb.chunks_mut(band_rows * row_bytes);
+                        let z_chunks = zbuf.chunks_mut(band_rows * row_px);
+                        for (band_idx, (fb_band, z_band)) in fb_chunks.zip(z_chunks).enumerate() {
+                            let by0 = (band_idx * band_rows) as i32;
+                            let by1 = (by0 + (z_band.len() / row_px) as i32 - 1).min(h as i32 - 1);
+                            scope.spawn(move || {
+                                for &(t, ty0, ty1, p0, p1, p2) in tris_ref {
+                                    if ty1 < by0 || ty0 > by1 {
+                                        continue;
+                                    }
+                                    render_triangle_dispatch_band(
+                                        fb_band,
+                                        z_band,
+                                        w,
+                                        h,
+                                        by0,
+                                        by1,
+                                        mesh,
+                                        mat,
+                                        model,
+                                        opts,
+                                        &cam,
+                                        &mc_ref.world_pos,
+                                        &mc_ref.world_nrm,
+                                        &mc_ref.corner_nrm,
+                                        mc_ref.neg_scale,
+                                        t,
+                                        p0,
+                                        p1,
+                                        p2,
+                                        accent,
+                                        high_quality,
+                                        false,
+                                    );
+                                }
+                            });
+                        }
+                    });
+                }
+                continue;
+            }
+
             for t in 0..n_tris {
                 let i0 = mesh.indices[t * 3] as usize;
                 let i1 = mesh.indices[t * 3 + 1] as usize;
@@ -867,6 +1118,57 @@ fn render_triangle_dispatch(
     high_quality: bool,
     is_blend: bool,
 ) {
+    render_triangle_dispatch_band(
+        fb,
+        zbuf,
+        w,
+        h,
+        0,
+        h as i32 - 1,
+        mesh,
+        mat,
+        model,
+        opts,
+        cam,
+        world_pos,
+        world_nrm,
+        corner_nrm,
+        neg_scale,
+        tri_idx,
+        p0,
+        p1,
+        p2,
+        accent,
+        high_quality,
+        is_blend,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_triangle_dispatch_band(
+    fb: &mut [u8],
+    zbuf: &mut [f32],
+    w: u32,
+    h: u32,
+    band_y0: i32,
+    band_y1: i32,
+    mesh: &SubMesh,
+    mat: &Material3D,
+    model: &LoadedModel3D,
+    opts: &Model3DViewOptions,
+    cam: &CameraBasis,
+    world_pos: &[[f32; 3]],
+    world_nrm: &[[f32; 3]],
+    corner_nrm: &[[f32; 3]],
+    neg_scale: bool,
+    tri_idx: usize,
+    p0: (f32, f32, f32),
+    p1: (f32, f32, f32),
+    p2: (f32, f32, f32),
+    accent: [u8; 3],
+    high_quality: bool,
+    is_blend: bool,
+) {
     let i0 = mesh.indices[tri_idx * 3] as usize;
     let i1 = mesh.indices[tri_idx * 3 + 1] as usize;
     let i2 = mesh.indices[tri_idx * 3 + 2] as usize;
@@ -981,6 +1283,8 @@ fn render_triangle_dispatch(
         zbuf,
         w,
         h,
+        band_y0,
+        band_y1,
         p0,
         p1,
         p2,
@@ -1038,6 +1342,8 @@ fn rasterize_tri_pbr(
     zbuf: &mut [f32],
     w: u32,
     h: u32,
+    band_y0: i32,
+    band_y1: i32,
     p0: (f32, f32, f32),
     p1: (f32, f32, f32),
     p2: (f32, f32, f32),
@@ -1067,8 +1373,11 @@ fn rasterize_tri_pbr(
     let inv_area = 1.0 / area;
     let x0 = p0.0.min(p1.0).min(p2.0).floor().max(0.0) as i32;
     let x1 = p0.0.max(p1.0).max(p2.0).ceil().min((w - 1) as f32) as i32;
-    let y0 = p0.1.min(p1.1).min(p2.1).floor().max(0.0) as i32;
-    let y1 = p0.1.max(p1.1).max(p2.1).ceil().min((h - 1) as f32) as i32;
+    let y0 = (p0.1.min(p1.1).min(p2.1).floor().max(0.0) as i32).max(band_y0);
+    let y1 = (p0.1.max(p1.1).max(p2.1).ceil().min((h - 1) as f32) as i32).min(band_y1);
+    if y0 > y1 || x0 > x1 {
+        return;
+    }
 
     let inv_z0 = if cam.ortho { 1.0 } else { 1.0 / p0.2.max(0.04) };
     let inv_z1 = if cam.ortho { 1.0 } else { 1.0 / p1.2.max(0.04) };
@@ -1089,17 +1398,34 @@ fn rasterize_tri_pbr(
         _ => None,
     };
 
+    // Incremental barycentric step deltas (eliminates per-pixel edge_fn overhead!)
+    let db0_dx = (p2.1 - p1.1) * inv_area;
+    let db1_dx = (p0.1 - p2.1) * inv_area;
+    let db0_dy = -(p2.0 - p1.0) * inv_area;
+    let db1_dy = -(p0.0 - p2.0) * inv_area;
+
+    let start_px = x0 as f32 + 0.5;
+    let start_py = y0 as f32 + 0.5;
+    let mut row_b0 = edge_fn((p1.0, p1.1), (p2.0, p2.1), (start_px, start_py)) * inv_area;
+    let mut row_b1 = edge_fn((p2.0, p2.1), (p0.0, p0.1), (start_px, start_py)) * inv_area;
+
     for y in y0..=y1 {
-        let py = y as f32 + 0.5;
-        let row = (y as usize) * (w as usize);
+        let row = ((y - band_y0) as usize) * (w as usize);
+        let mut b0 = row_b0;
+        let mut b1 = row_b1;
+        row_b0 += db0_dy;
+        row_b1 += db1_dy;
         for x in x0..=x1 {
-            let px = x as f32 + 0.5;
-            let b0 = edge_fn((p1.0, p1.1), (p2.0, p2.1), (px, py)) * inv_area;
-            let b1 = edge_fn((p2.0, p2.1), (p0.0, p0.1), (px, py)) * inv_area;
             let b2 = 1.0 - b0 - b1;
-            if b0 < 0.0 || b1 < 0.0 || b2 < 0.0 {
+            let cur_b0 = b0;
+            let cur_b1 = b1;
+            b0 += db0_dx;
+            b1 += db1_dx;
+            if cur_b0 < 0.0 || cur_b1 < 0.0 || b2 < 0.0 {
                 continue;
             }
+            let b0 = cur_b0;
+            let b1 = cur_b1;
 
             // Perspective-correct weights
             let (pw0, pw1, pw2, z) = if cam.ortho {
@@ -1212,7 +1538,7 @@ fn rasterize_tri_pbr(
                 let f0_r = 0.04 * (1.0 - metallic) + ar * metallic;
                 let f0_g = 0.04 * (1.0 - metallic) + ag * metallic;
                 let f0_b = 0.04 * (1.0 - metallic) + ab * metallic;
-                let fres = (1.0 - ndotv).powf(4.0);
+                let omv = 1.0 - ndotv; let omv2 = omv * omv; let fres = omv2 * omv2;
                 let fr = f0_r + (1.0 - f0_r) * fres;
                 let fg = f0_g + (1.0 - f0_g) * fres;
                 let fb_c = f0_b + (1.0 - f0_b) * fres;

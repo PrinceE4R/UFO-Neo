@@ -2,6 +2,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -98,6 +99,7 @@ pub fn try_forward_to_existing_instance(files: &[PathBuf]) -> bool {
 pub struct InstanceServer {
     pub rx: Receiver<PathBuf>,
     inst_file: Option<PathBuf>,
+    port: u16,
 }
 
 impl InstanceServer {
@@ -121,6 +123,7 @@ impl InstanceServer {
             return Self {
                 rx,
                 inst_file: None,
+                port: 0,
             };
         };
         let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
@@ -150,7 +153,18 @@ impl InstanceServer {
         Self {
             rx,
             inst_file: Some(inst_file),
+            port,
         }
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Returns true if at least one other live UFO-Neo window instance is currently running.
+    pub fn has_other_instances(&self) -> bool {
+        let entries = list_instances();
+        entries.iter().any(|e| e.port != self.port)
     }
 }
 
@@ -162,13 +176,47 @@ impl Drop for InstanceServer {
     }
 }
 
-/// Spawn a detached new UFO-Neo window opening `file_path` (Chrome-style tab tear-off).
+/// Spawn a detached new UFO-Neo window opening `file_path` asynchronously so the UI never stalls.
 pub fn spawn_new_window_with_file(file_path: &Path) -> Result<(), String> {
+    if file_path.as_os_str().is_empty() {
+        return Err("Empty file path".to_string());
+    }
     let exe = std::env::current_exe().map_err(|e| format!("Cannot locate executable: {}", e))?;
-    std::process::Command::new(exe)
-        .arg("--new-window")
-        .arg(file_path)
-        .spawn()
-        .map_err(|e| format!("Failed to spawn new window: {}", e))?;
+    let path_owned = fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+    thread::spawn(move || {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--new-window")
+            .arg(&path_owned)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _ = cmd.spawn();
+    });
     Ok(())
+}
+
+/// Send a file tab back to the default (primary) or oldest other running UFO-Neo window.
+pub fn send_file_to_oldest_other_instance(file_path: &Path, my_port: u16) -> Result<(), String> {
+    let abs = fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+    let entries = list_instances();
+    for inst in entries {
+        if inst.port == my_port {
+            continue;
+        }
+        let addr = format!("127.0.0.1:{}", inst.port);
+        if let Ok(mut stream) = TcpStream::connect_timeout(
+            &addr.parse().unwrap(),
+            Duration::from_millis(200),
+        ) {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+            let line = format!("OPEN\t{}\n", abs.display());
+            if stream.write_all(line.as_bytes()).is_ok() {
+                let _ = stream.flush();
+                return Ok(());
+            }
+        } else {
+            let _ = fs::remove_file(&inst.file);
+        }
+    }
+    Err("No other running UFO-Neo window found".to_string())
 }

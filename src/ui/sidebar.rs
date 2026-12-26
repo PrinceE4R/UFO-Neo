@@ -8,7 +8,10 @@ use crate::viewers::image_decode::{ChannelView, LoadedImage, ToneMapMode};
 use crate::viewers::image_viewer::ImageViewOptions;
 use crate::viewers::model3d_decode::LoadedModel3D;
 use crate::viewers::model3d_viewer::{Model3DViewOptions, ShadingMode};
+use crate::viewers::audio_viewer::{AudioPlayer, LoopMode, VizStyle};
+use crate::viewers::media_probe::format_timecode;
 use crate::viewers::pdf_viewer::{LoadedPdf, PdfColorFilter, PdfViewOptions};
+use crate::viewers::video_viewer::{CrtMode, VideoPlayer};
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Margin, Pos2, Rect, ScrollArea, Sense, Stroke,
     TextureHandle, Ui, Vec2,
@@ -38,6 +41,8 @@ pub fn render_sidebar(
     pdf_thumb: Option<&TextureHandle>,
     active_model3d: Option<&mut LoadedModel3D>,
     model3d_opts: Option<&mut Model3DViewOptions>,
+    active_audio: Option<&mut AudioPlayer>,
+    active_video: Option<&mut VideoPlayer>,
     recent_files: &[PathBuf],
     os_reg_status: Option<&str>,
     p: &Palette,
@@ -181,6 +186,10 @@ pub fn render_sidebar(
                                 mopts,
                                 p,
                             );
+                        } else if let Some(aud) = active_audio {
+                            render_audio_metadata_and_controls(ui, meta, fmt, aud, p);
+                        } else if let Some(vid) = active_video {
+                            render_video_metadata_and_controls(ui, meta, fmt, vid, p);
                         } else {
                             render_metadata_fields(ui, meta, fmt, preview_lines, p);
                         }
@@ -275,7 +284,7 @@ fn render_system_fields(
     p: &Palette,
 ) {
     major_block(ui, "STATUS", "IDLE / READY", p);
-    major_block(ui, "ENGINE", "UFO NEO v0.6.0 // WGPU", p);
+    major_block(ui, "ENGINE", "UFO NEO v0.7.6 // WGPU", p);
 
     ui.label(
         egui::RichText::new("RECENT FILES")
@@ -1128,13 +1137,13 @@ fn sidebar_toggle_chip(ui: &mut Ui, label: &str, active: bool, p: &Palette) -> b
             p.sidebar_fg,
         )
     };
-    let btn = egui::Button::new(
-        egui::RichText::new(label)
-            .monospace()
-            .size(10.0)
-            .color(fg)
-            .strong(),
-    )
+    let has_icon = label.chars().any(|c| (c as u32) >= 0xE000);
+    let rt = egui::RichText::new(label)
+        .size(if has_icon { 11.0 } else { 10.0 })
+        .color(fg)
+        .strong();
+    let rt = if has_icon { rt } else { rt.monospace() };
+    let btn = egui::Button::new(rt)
     .fill(fill)
     .stroke(Stroke::new(1.0, p.sidebar_fg))
     .corner_radius(CornerRadius::same(6));
@@ -1381,13 +1390,12 @@ fn sidebar_toggle_chip_tip(
             p.sidebar_fg,
         )
     };
-    let btn = egui::Button::new(
-        egui::RichText::new(label)
-            .monospace()
-            .size(10.0)
-            .color(fg)
-            .strong(),
-    )
+    let has_icon = label.chars().any(|c| (c as u32) >= 0xE000);
+    let mut rt = egui::RichText::new(label).size(10.0).color(fg).strong();
+    if !has_icon {
+        rt = rt.monospace();
+    }
+    let btn = egui::Button::new(rt)
     .fill(fill)
     .stroke(Stroke::new(1.0, p.sidebar_fg))
     .corner_radius(CornerRadius::same(6));
@@ -1506,9 +1514,9 @@ fn render_model3d_metadata_and_controls(
         ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
         if sidebar_toggle_chip_tip(
             ui,
-            if opts.anti_aliasing { "AA 2× SSAA: ON" } else { "AA 2× SSAA: OFF" },
+            if opts.anti_aliasing { "AA MSAA 4×: ON" } else { "AA MSAA 4×: OFF" },
             opts.anti_aliasing,
-            "TOGGLE 2× SUPERSAMPLED ANTI-ALIASING",
+            "TOGGLE HARDWARE 4× MSAA / REAL-TIME FXAA",
             p,
         ) {
             opts.anti_aliasing = !opts.anti_aliasing;
@@ -1901,4 +1909,391 @@ fn meta_two_col(
 
 fn meta_hash(ui: &mut Ui, label: &str, hash: &str, p: &Palette) {
     tagged_meta_row(ui, label, &truncate_end(hash, 32), "HASH", p);
+}
+
+fn render_audio_metadata_and_controls(
+    ui: &mut Ui,
+    meta: &FileMetadata,
+    fmt: &FileFormat,
+    player: &mut AudioPlayer,
+    p: &Palette,
+) {
+    tagged_meta_row(ui, "FILE NAME", &meta.file_name.to_uppercase(), "[FN]", p);
+    tagged_meta_row(ui, "FORMAT", &fmt.type_label(&meta.extension), "[FT]", p);
+    if let Some(ref title) = player.info.title {
+        tagged_meta_row(ui, "TITLE", &title.to_uppercase(), "[ID3]", p);
+    }
+    if let Some(ref artist) = player.info.artist {
+        tagged_meta_row(ui, "ARTIST", &artist.to_uppercase(), "[ART]", p);
+    }
+    if let Some(ref album) = player.info.album {
+        tagged_meta_row(ui, "ALBUM", &album.to_uppercase(), "[ALB]", p);
+    }
+    let dur_str = format_timecode(player.info.duration_secs);
+    let codec_str = format!(
+        "{} · {} KBPS",
+        player.info.audio_codec.as_deref().unwrap_or("PCM"),
+        player.info.bitrate_kbps
+    );
+    tagged_meta_row(ui, "DURATION", &dur_str, "[DUR]", p);
+    tagged_meta_row(ui, "CODEC / BITRATE", &codec_str, "[AUD]", p);
+    let sr_str = format!(
+        "{} HZ · {} CH · {}",
+        player.info.sample_rate.max(44100),
+        player.info.channels.max(2),
+        player.backend_label
+    );
+    tagged_meta_row(ui, "STREAM", &sr_str, "[DSP]", p);
+    tagged_meta_row(ui, "FILE SIZE", &meta.size_human, "[SZ]", p);
+
+    draw_heavy_rule(ui, p.sidebar_rule);
+    ui.add_space(10.0);
+
+    ui.label(
+        egui::RichText::new("VISUALIZER & PLAYBACK")
+            .size(10.0)
+            .color(p.sidebar_muted)
+            .strong(),
+    );
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        for style in [VizStyle::Bars, VizStyle::Wave, VizStyle::Dual] {
+            let active = player.viz_style == style;
+            let btn = ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new(style.label())
+                            .monospace()
+                            .size(9.5)
+                            .strong()
+                            .color(if active { p.sidebar_bg } else { p.sidebar_fg }),
+                    )
+                    .fill(if active { p.sidebar_fg } else { Color32::TRANSPARENT })
+                    .stroke(Stroke::new(1.0, p.sidebar_fg))
+                    .corner_radius(CornerRadius::same(10)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if btn.clicked() {
+                player.viz_style = style;
+            }
+        }
+    });
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        for lm in [LoopMode::Off, LoopMode::All, LoopMode::One] {
+            let active = player.loop_mode == lm;
+            let btn = ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new(lm.label())
+                            .monospace()
+                            .size(9.5)
+                            .strong()
+                            .color(if active { p.sidebar_bg } else { p.sidebar_fg }),
+                    )
+                    .fill(if active { p.sidebar_fg } else { Color32::TRANSPARENT })
+                    .stroke(Stroke::new(1.0, p.sidebar_fg))
+                    .corner_radius(CornerRadius::same(10)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if btn.clicked() {
+                player.loop_mode = lm;
+            }
+        }
+    });
+
+    if player.playlist.len() > 1 {
+        ui.add_space(12.0);
+        draw_heavy_rule(ui, p.sidebar_rule);
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(format!("FOLDER QUEUE ({})", player.playlist.len()))
+                .size(10.0)
+                .color(p.sidebar_muted)
+                .strong(),
+        );
+        ui.add_space(6.0);
+        let mut switch_to: Option<PathBuf> = None;
+        for (i, track_path) in player.playlist.iter().enumerate() {
+            let is_cur = i == player.playlist_idx;
+            let name = track_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("TRACK")
+                .to_uppercase();
+            let prefix = if is_cur { "▶ " } else { "   " };
+            let resp = ui
+                .add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("{}{}", prefix, truncate_end(&name, 24)))
+                            .monospace()
+                            .size(10.5)
+                            .color(p.sidebar_fg)
+                            .strong(),
+                    )
+                    .sense(Sense::click()),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.clicked() && !is_cur {
+                switch_to = Some(track_path.clone());
+            }
+        }
+        if let Some(p_next) = switch_to {
+            player.load_track(&p_next);
+        }
+    }
+}
+
+fn render_video_metadata_and_controls(
+    ui: &mut Ui,
+    meta: &FileMetadata,
+    fmt: &FileFormat,
+    player: &mut VideoPlayer,
+    p: &Palette,
+) {
+    tagged_meta_row(ui, "FILE NAME", &meta.file_name.to_uppercase(), "[FN]", p);
+    tagged_meta_row(ui, "FORMAT", &fmt.type_label(&meta.extension), "[FT]", p);
+    let res_str = format!(
+        "{} × {} @ {:.2} FPS",
+        player.info.width, player.info.height, player.info.fps
+    );
+    tagged_meta_row(ui, "RESOLUTION", &res_str, "[VID]", p);
+    let codec_str = format!(
+        "{} / {}",
+        player.info.video_codec.as_deref().unwrap_or("VIDEO"),
+        player.info.audio_codec.as_deref().unwrap_or("NO AUDIO")
+    );
+    tagged_meta_row(ui, "CODECS", &codec_str, "[ENC]", p);
+    tagged_meta_row(
+        ui,
+        "DURATION",
+        &format_timecode(player.info.duration_secs),
+        "[DUR]",
+        p,
+    );
+    tagged_meta_row(ui, "FILE SIZE", &meta.size_human, "[SZ]", p);
+
+    draw_heavy_rule(ui, p.sidebar_rule);
+    ui.add_space(10.0);
+
+    // Themed Alien CRT Terminal Filter Controls!
+    ui.label(
+        egui::RichText::new("THEMED CRT TERMINAL FILTER")
+            .size(10.0)
+            .color(p.sidebar_muted)
+            .strong(),
+    );
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        for mode in [CrtMode::Off, CrtMode::ThemedCrt, CrtMode::PhosphorColor] {
+            let active = player.crt.mode == mode;
+            let btn = ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new(mode.label())
+                            .monospace()
+                            .size(9.5)
+                            .strong()
+                            .color(if active { p.sidebar_bg } else { p.sidebar_fg }),
+                    )
+                    .fill(if active { p.sidebar_fg } else { Color32::TRANSPARENT })
+                    .stroke(Stroke::new(1.0, p.sidebar_fg))
+                    .corner_radius(CornerRadius::same(10)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if btn.clicked() {
+                player.crt.mode = mode;
+            }
+        }
+    });
+
+    if player.crt.mode != CrtMode::Off {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+            if sidebar_toggle_chip_tip(
+                ui,
+                if player.crt.animated_scanlines {
+                    "ANIM SCANLINES: ON"
+                } else {
+                    "ANIM SCANLINES: OFF"
+                },
+                player.crt.animated_scanlines,
+                "TOGGLE ROLLING ANIMATED CRT SCANLINES",
+                p,
+            ) {
+                player.crt.animated_scanlines = !player.crt.animated_scanlines;
+            }
+            if sidebar_toggle_chip_tip(
+                ui,
+                &format!("{} RESET", egui_phosphor::regular::ARROW_COUNTER_CLOCKWISE),
+                false,
+                "RESET ALL CRT SLIDERS TO DEFAULT",
+                p,
+            ) {
+                player.crt.reset_sliders();
+            }
+        });
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("FISHEYE CURVATURE").monospace().size(9.5).color(p.sidebar_fg));
+        ui.add(egui::Slider::new(&mut player.crt.curvature, 0.0..=0.45).show_value(true));
+
+        ui.label(egui::RichText::new("THEMED PHOSPHOR BLOOM").monospace().size(9.5).color(p.sidebar_fg));
+        ui.add(egui::Slider::new(&mut player.crt.bloom, 0.0..=1.5).show_value(true));
+
+        ui.label(egui::RichText::new("CRT SCANLINES").monospace().size(9.5).color(p.sidebar_fg));
+        ui.add(egui::Slider::new(&mut player.crt.scanlines, 0.0..=1.0).show_value(true));
+
+        ui.label(egui::RichText::new("EDGE CHROMA / GLITCH").monospace().size(9.5).color(p.sidebar_fg));
+        ui.add(egui::Slider::new(&mut player.crt.chroma, 0.0..=1.0).show_value(true));
+
+        ui.label(egui::RichText::new("TUBE VIGNETTE").monospace().size(9.5).color(p.sidebar_fg));
+        ui.add(egui::Slider::new(&mut player.crt.vignette, 0.0..=1.0).show_value(true));
+    }
+
+    // Audio track selector (for multi-language MKV / MP4 movies)
+    if player.info.audio_tracks.len() > 1 {
+        ui.add_space(10.0);
+        draw_heavy_rule(ui, p.sidebar_rule);
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new("AUDIO TRACKS")
+                .size(10.0)
+                .color(p.sidebar_muted)
+                .strong(),
+        );
+        ui.add_space(4.0);
+        let mut pick_audio = None;
+        for tr in &player.info.audio_tracks {
+            let active = tr.audio_ord == player.active_audio_track;
+            let lbl = if tr.title.is_empty() {
+                format!("#{} {} · {} ({}CH)", tr.audio_ord + 1, tr.language, tr.codec, tr.channels)
+            } else {
+                format!("#{} {} · {}", tr.audio_ord + 1, tr.language, truncate_end(&tr.title, 18))
+            };
+            let btn = ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new(lbl)
+                            .monospace()
+                            .size(9.5)
+                            .color(if active { p.sidebar_bg } else { p.sidebar_fg }),
+                    )
+                    .fill(if active { p.sidebar_fg } else { Color32::TRANSPARENT })
+                    .stroke(Stroke::new(1.0, p.sidebar_fg))
+                    .corner_radius(CornerRadius::same(8)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if btn.clicked() && !active {
+                pick_audio = Some(tr.audio_ord);
+            }
+        }
+        if let Some(ord) = pick_audio {
+            player.switch_audio_track(ord);
+        }
+    }
+
+    // Subtitle track selector
+    if !player.info.subtitle_tracks.is_empty() {
+        ui.add_space(10.0);
+        draw_heavy_rule(ui, p.sidebar_rule);
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new("SUBTITLES")
+                .size(10.0)
+                .color(p.sidebar_muted)
+                .strong(),
+        );
+        ui.add_space(4.0);
+        let mut pick_sub: Option<Option<usize>> = None;
+        let off_active = !player.subtitles_enabled;
+        if ui
+            .add(
+                egui::Button::new(
+                    egui::RichText::new("OFF")
+                        .monospace()
+                        .size(9.5)
+                        .color(if off_active { p.sidebar_bg } else { p.sidebar_fg }),
+                )
+                .fill(if off_active { p.sidebar_fg } else { Color32::TRANSPARENT })
+                .stroke(Stroke::new(1.0, p.sidebar_fg))
+                .corner_radius(CornerRadius::same(8)),
+            )
+            .clicked()
+        {
+            pick_sub = Some(None);
+        }
+        for st in &player.info.subtitle_tracks {
+            if !st.is_text {
+                continue;
+            }
+            let active = player.subtitles_enabled && player.active_sub_track == Some(st.sub_ord);
+            let lbl = if st.title.is_empty() {
+                format!("#{} {} ({})", st.sub_ord + 1, st.language, st.codec)
+            } else {
+                format!("#{} {} · {}", st.sub_ord + 1, st.language, truncate_end(&st.title, 18))
+            };
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new(lbl)
+                            .monospace()
+                            .size(9.5)
+                            .color(if active { p.sidebar_bg } else { p.sidebar_fg }),
+                    )
+                    .fill(if active { p.sidebar_fg } else { Color32::TRANSPARENT })
+                    .stroke(Stroke::new(1.0, p.sidebar_fg))
+                    .corner_radius(CornerRadius::same(8)),
+                )
+                .clicked()
+            {
+                pick_sub = Some(Some(st.sub_ord));
+            }
+        }
+        if let Some(choice) = pick_sub {
+            player.switch_subtitle_track(choice);
+        }
+    }
+
+    // Folder episode/video queue
+    if player.playlist.len() > 1 {
+        ui.add_space(10.0);
+        draw_heavy_rule(ui, p.sidebar_rule);
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(format!("FOLDER VIDEOS ({})", player.playlist.len()))
+                .size(10.0)
+                .color(p.sidebar_muted)
+                .strong(),
+        );
+        ui.add_space(6.0);
+        let mut switch_to: Option<PathBuf> = None;
+        for (i, vp) in player.playlist.iter().enumerate() {
+            let is_cur = i == player.playlist_idx;
+            let name = vp
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("VIDEO")
+                .to_uppercase();
+            let prefix = if is_cur { "▶ " } else { "   " };
+            let resp = ui
+                .add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("{}{}", prefix, truncate_end(&name, 24)))
+                            .monospace()
+                            .size(10.5)
+                            .color(p.sidebar_fg)
+                            .strong(),
+                    )
+                    .sense(Sense::click()),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.clicked() && !is_cur {
+                switch_to = Some(vp.clone());
+            }
+        }
+        if let Some(p_next) = switch_to {
+            player.load_video(&p_next);
+        }
+    }
 }
