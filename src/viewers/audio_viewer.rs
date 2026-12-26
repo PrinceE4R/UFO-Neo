@@ -123,6 +123,8 @@ pub struct AudioPlayer {
     pub info: MediaProbeInfo,
     pub playlist: Vec<PathBuf>,
     pub playlist_idx: usize,
+    pub folder_search_open: bool,
+    pub folder_search_query: String,
     pub playing: bool,
     pub position_secs: f64,
     pub scrub_preview_secs: Option<f64>,
@@ -155,6 +157,10 @@ pub struct AudioPlayer {
 
 impl AudioPlayer {
     pub fn open(path: &Path) -> Self {
+        Self::open_at(path, None, false)
+    }
+
+    pub fn open_at(path: &Path, seek_secs: Option<f64>, start_paused: bool) -> Self {
         let info = probe_media(path).unwrap_or_default();
         let cover_rgba = extract_embedded_cover_art(path);
         let playlist = discover_sibling_playlist(path, is_audio_path);
@@ -170,6 +176,8 @@ impl AudioPlayer {
             info,
             playlist,
             playlist_idx,
+            folder_search_open: false,
+            folder_search_query: String::new(),
             playing: false,
             position_secs: 0.0,
             scrub_preview_secs: None,
@@ -199,7 +207,7 @@ impl AudioPlayer {
         };
 
         if player.error_msg.is_none() {
-            player.start_from(0.0, true);
+            player.start_from(seek_secs.unwrap_or(0.0).max(0.0), !start_paused);
         }
         player
     }
@@ -781,33 +789,18 @@ pub fn render_audio_viewer(
     let shown_secs = player.scrub_preview_secs.unwrap_or(player.position_secs);
     let frac = (shown_secs / dur).clamp(0.0, 1.0) as f32;
     let active_scrub = scrub_resp.hovered() || scrub_resp.dragged();
-    let track_h = if active_scrub { 7.0 } else { 6.0 };
-    let track_rect = Rect::from_center_size(
-        scrub_rect.center(),
-        Vec2::new(scrub_rect.width(), track_h),
-    );
-    painter.rect(
-        track_rect,
-        CornerRadius::same(4),
-        p.bg_surface,
-        Stroke::new(1.0, p.border_subtle),
-        StrokeKind::Inside,
-    );
-    let knob_x = track_rect.left() + track_rect.width() * frac;
-    if frac > 0.001 {
-        let fill_w = (knob_x - track_rect.left()).max(0.0);
-        let filled_rect = Rect::from_min_size(track_rect.min, Vec2::new(fill_w, track_h));
-        painter.rect_filled(filled_rect, CornerRadius::same(3), p.accent);
-    }
-    // 2D vertical capsule / stadium handle
-    let cap_sz = if active_scrub { Vec2::new(9.0, 18.0) } else { Vec2::new(8.0, 16.0) };
-    let cap_rect = Rect::from_center_size(Pos2::new(knob_x, track_rect.center().y), cap_sz);
-    painter.rect(
-        cap_rect,
-        CornerRadius::same(5),
+    crate::theme::paint_morphing_stadium_bar(
+        ui,
+        egui::Id::new(("ufo_audio_thumb", ui.id())),
+        scrub_rect,
+        frac,
+        active_scrub,
+        p.accent,
+        if scrub_resp.dragged() { p.accent } else { p.text_primary },
         p.bg_canvas,
-        Stroke::new(1.8, if scrub_resp.dragged() { p.accent } else { p.text_primary }),
-        StrokeKind::Inside,
+        p.bg_surface,
+        p.border_subtle,
+        false,
     );
 
     // Timecodes below scrubber

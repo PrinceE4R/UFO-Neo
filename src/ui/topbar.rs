@@ -153,26 +153,16 @@ pub fn render_topbar(
                         actions.toggle_fullscreen = true;
                     }
 
-                    // Dark / Light mode toggle with Phosphor Sun / Moon icon
-                    let theme_label = match theme_cfg.mode {
-                        ThemeMode::Dark => format!("{} DARK", egui_phosphor::regular::MOON),
-                        ThemeMode::Light => format!("{} LIGHT", egui_phosphor::regular::SUN),
-                    };
-                    let theme_resp = pill_button(ui, &theme_label, false, p);
-                    track_tooltip(&theme_resp, "SWITCH DARK / LIGHT");
-                    if theme_resp.clicked() {
-                        actions.toggle_theme = true;
-                    }
-
-                    // Dual Major + Minor Theme Color Picker Pill
-                    let col_resp = accent_picker_pill(
+                    // Unified THEME pill (Dark/Light + Major/Minor Colors + System Fonts)
+                    let col_resp = unified_theme_pill(
                         ui,
+                        theme_cfg.mode,
                         theme_cfg.active_major(),
                         theme_cfg.active_minor(),
                         color_picker_open,
                         p,
                     );
-                    track_tooltip(&col_resp, "MAJOR & MINOR COLORS");
+                    track_tooltip(&col_resp, "THEME, COLORS & FONTS");
                     if col_resp.clicked() {
                         actions.toggle_color_picker = true;
                     }
@@ -688,6 +678,61 @@ fn accent_picker_pill(
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+
+fn unified_theme_pill(
+    ui: &mut Ui,
+    mode: ThemeMode,
+    major: Color32,
+    minor: Color32,
+    active: bool,
+    p: &Palette,
+) -> egui::Response {
+    let mode_icon = match mode {
+        ThemeMode::Dark => egui_phosphor::regular::MOON,
+        ThemeMode::Light => egui_phosphor::regular::SUN,
+    };
+    let desired = Vec2::new(108.0, 26.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let fill = if active {
+        p.accent
+    } else if resp.hovered() {
+        p.bg_surface_alt
+    } else {
+        p.bg_surface
+    };
+    let fg = if active { p.on_accent } else { p.text_primary };
+    let border = if active {
+        p.accent
+    } else if resp.hovered() {
+        p.border_strong
+    } else {
+        p.border_subtle
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(13),
+        fill,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    // Two swatch dots (Major + Minor)
+    let c1 = Pos2::new(rect.left() + 14.0, rect.center().y);
+    let c2 = Pos2::new(rect.left() + 26.0, rect.center().y);
+    ui.painter().circle_filled(c1, 5.0, major);
+    ui.painter().circle_stroke(c1, 5.0, Stroke::new(1.0, fg));
+    ui.painter().circle_filled(c2, 5.0, minor);
+    ui.painter().circle_stroke(c2, 5.0, Stroke::new(1.0, fg));
+    ui.painter().text(
+        Pos2::new(rect.left() + 36.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        format!("THEME {}", mode_icon),
+        egui::FontId::proportional(11.0),
+        fg,
+    );
+    resp
+}
+
 /// Floating Theme Color Picker panel supporting independent Dark/Light Major (Accent) and Minor (Canvas) colors.
 pub fn render_color_picker_window(
     ctx: &egui::Context,
@@ -695,20 +740,24 @@ pub fn render_color_picker_window(
     theme_cfg: &mut ThemeConfig,
     color_slot: &mut ColorSlot,
     hex_buf: &mut String,
+    system_fonts: &[crate::theme::SystemFontEntry],
+    active_font_role: &mut crate::theme::FontRole,
+    font_search: &mut String,
     p: &Palette,
-) -> bool {
+) -> (bool, bool) {
     let mut changed = false;
+    let mut fonts_changed = false;
     if !*open {
-        return false;
+        return (false, false);
     }
 
-    egui::Window::new(format!("{} THEME & COLORS", egui_phosphor::regular::PALETTE))
+    egui::Window::new(format!("{} THEME & FONTS", egui_phosphor::regular::PALETTE))
         .open(open)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-324.0, 56.0))
         .show(ctx, |ui| {
-            ui.set_width(278.0);
+            ui.set_width(304.0);
 
             // Row 1: Dark / Light Mode
             ui.horizontal(|ui| {
@@ -832,9 +881,124 @@ pub fn render_color_picker_window(
                     }
                 });
             });
+
+            // ── Typography Section: Display / Body / Coding installed system fonts ──
+            ui.add_space(12.0);
+            let (sep_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+            ui.painter().rect_filled(sep_r, CornerRadius::ZERO, p.border_subtle);
+            ui.add_space(8.0);
+
+            ui.label(
+                egui::RichText::new("TYPOGRAPHY (INSTALLED SYSTEM FONTS)")
+                    .monospace()
+                    .size(10.0)
+                    .color(p.text_muted),
+            );
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                for (role, lbl) in [
+                    (crate::theme::FontRole::Display, "DISPLAY"),
+                    (crate::theme::FontRole::Body, "BODY"),
+                    (crate::theme::FontRole::Coding, "CODING"),
+                ] {
+                    if pill_button(ui, lbl, *active_font_role == role, p).clicked() {
+                        *active_font_role = role;
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+            let (cur_owned, def_name) = match *active_font_role {
+                crate::theme::FontRole::Display => (theme_cfg.display_font_path.clone(), "Default (Syne / Zen Dots)"),
+                crate::theme::FontRole::Body => (theme_cfg.body_font_path.clone(), "Default (Space Grotesk)"),
+                crate::theme::FontRole::Coding => (theme_cfg.coding_font_path.clone(), "Default (Roboto Mono)"),
+            };
+            let cur_lbl = crate::theme::font_label_for_path(cur_owned.as_deref(), def_name);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("ACTIVE: {}", cur_lbl))
+                        .monospace()
+                        .size(10.0)
+                        .color(p.accent),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if pill_button(ui, "DEFAULT", cur_owned.is_none(), p).clicked() {
+                        match *active_font_role {
+                            crate::theme::FontRole::Display => theme_cfg.display_font_path = None,
+                            crate::theme::FontRole::Body => theme_cfg.body_font_path = None,
+                            crate::theme::FontRole::Coding => theme_cfg.coding_font_path = None,
+                        }
+                        changed = true;
+                        fonts_changed = true;
+                    }
+                });
+            });
+
+            ui.add_space(4.0);
+            styled_text_input(ui, font_search, "Search installed fonts...", ui.available_width(), false, p);
+            ui.add_space(4.0);
+
+            let fq = font_search.trim().to_ascii_lowercase();
+            egui::Frame::NONE
+                .fill(p.bg_canvas)
+                .stroke(Stroke::new(1.0, p.border_subtle))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(4))
+                .show(ui, |ui| {
+                    if system_fonts.is_empty() {
+                        ui.label(
+                            egui::RichText::new("No .ttf/.otf system fonts found")
+                                .monospace()
+                                .size(10.0)
+                                .color(p.text_muted),
+                        );
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("ufo_sys_font_list")
+                            .max_height(132.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let mut shown = 0usize;
+                                for f in system_fonts {
+                                    if !fq.is_empty() && !f.name.to_ascii_lowercase().contains(&fq) {
+                                        continue;
+                                    }
+                                    let path_str = f.path.to_string_lossy().to_string();
+                                    let is_cur = cur_owned.as_deref() == Some(path_str.as_str());
+                                    let resp = ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(&f.name)
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(if is_cur { p.on_accent } else { p.text_primary }),
+                                            )
+                                            .fill(if is_cur { p.accent } else { Color32::TRANSPARENT })
+                                            .corner_radius(CornerRadius::same(4))
+                                            .min_size(Vec2::new(ui.available_width(), 20.0)),
+                                        )
+                                        .on_hover_cursor(CursorIcon::PointingHand);
+                                    if resp.clicked() {
+                                        match *active_font_role {
+                                            crate::theme::FontRole::Display => theme_cfg.display_font_path = Some(path_str),
+                                            crate::theme::FontRole::Body => theme_cfg.body_font_path = Some(path_str),
+                                            crate::theme::FontRole::Coding => theme_cfg.coding_font_path = Some(path_str),
+                                        }
+                                        changed = true;
+                                        fonts_changed = true;
+                                    }
+                                    shown += 1;
+                                    if shown >= 150 {
+                                        break;
+                                    }
+                                }
+                            });
+                    }
+                });
         });
 
-    changed
+    (changed, fonts_changed)
 }
 
 /// Bottom viewer status & controls bar (shown when viewing an open file).
@@ -1435,31 +1599,18 @@ fn render_capsule_volume_slider(ui: &mut Ui, val: &mut f32, p: &Palette) -> bool
     track_tooltip(&resp, &format!("VOLUME {}%", pct));
 
     let active = resp.hovered() || resp.dragged();
-    let track_h = if active { 6.5 } else { 5.5 };
-    let track = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), track_h));
-    ui.painter().rect(
-        track,
-        CornerRadius::same(3),
-        p.bg_surface,
-        Stroke::new(1.0, p.border_subtle),
-        StrokeKind::Inside,
-    );
-    let kx = track.left() + track.width() * val.clamp(0.0, 1.0);
-    if *val > 0.002 {
-        ui.painter().rect_filled(
-            Rect::from_min_size(track.min, Vec2::new((kx - track.left()).max(0.0), track_h)),
-            CornerRadius::same(3),
-            p.accent,
-        );
-    }
-    let cap_sz = if active { Vec2::new(8.5, 16.0) } else { Vec2::new(7.5, 14.5) };
-    let cap_rect = Rect::from_center_size(Pos2::new(kx, track.center().y), cap_sz);
-    ui.painter().rect(
-        cap_rect,
-        CornerRadius::same(4),
+    crate::theme::paint_morphing_stadium_bar(
+        ui,
+        resp.id.with("vol_morph"),
+        rect,
+        val.clamp(0.0, 1.0),
+        active,
+        p.accent,
+        if resp.dragged() { p.accent } else { p.text_primary },
         p.bg_canvas,
-        Stroke::new(1.8, if resp.dragged() { p.accent } else { p.text_primary }),
-        StrokeKind::Inside,
+        p.bg_surface,
+        p.border_subtle,
+        true,
     );
     changed
 }
@@ -1639,32 +1790,18 @@ pub fn render_video_bottom_bar(
                 track_tooltip(&scrub_resp, "CLICK OR DRAG TO SEEK VIDEO");
             }
 
-            let track_h = if active_scrub { 7.0 } else { 6.0 };
-            let track = Rect::from_center_size(scrub_rect.center(), Vec2::new(scrub_rect.width(), track_h));
-            ui.painter().rect(
-                track,
-                CornerRadius::same(4),
-                p.bg_surface,
-                Stroke::new(1.0, p.border_subtle),
-                StrokeKind::Inside,
-            );
-            let kx = track.left() + track.width() * frac;
-            if frac > 0.001 {
-                ui.painter().rect_filled(
-                    Rect::from_min_size(track.min, Vec2::new((kx - track.left()).max(0.0), track_h)),
-                    CornerRadius::same(3),
-                    p.accent,
-                );
-            }
-            // 2D vertical capsule / stadium seekbar handle
-            let cap_sz = if active_scrub { Vec2::new(9.0, 18.0) } else { Vec2::new(8.0, 16.0) };
-            let cap_rect = Rect::from_center_size(Pos2::new(kx, track.center().y), cap_sz);
-            ui.painter().rect(
-                cap_rect,
-                CornerRadius::same(5),
+            crate::theme::paint_morphing_stadium_bar(
+                ui,
+                egui::Id::new(("ufo_vid_bot_thumb", ui.id())),
+                scrub_rect,
+                frac,
+                active_scrub,
+                p.accent,
+                if scrub_resp.dragged() { p.accent } else { p.text_primary },
                 p.bg_canvas,
-                Stroke::new(1.8, if scrub_resp.dragged() { p.accent } else { p.text_primary }),
-                StrokeKind::Inside,
+                p.bg_surface,
+                p.border_subtle,
+                false,
             );
 
             ui.add_space(4.0);
@@ -1709,13 +1846,23 @@ pub fn render_video_bottom_bar(
                 badge_pill(ui, &format!("{}x{}", player.info.width, player.info.height), p);
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Dedicated CCTV Surveillance Filter toggle pill right beside CRT!
+                    let cctv_on = player.crt.mode == CrtMode::Cctv;
+                    let cctv_lbl = format!("{} CCTV", egui_phosphor::regular::EYE);
+                    let cctv_r = pill_button(ui, &cctv_lbl, cctv_on, p);
+                    track_tooltip(&cctv_r, "TOGGLE SURVEILLANCE CCTV CAMERA MODE");
+                    if cctv_r.clicked() {
+                        player.crt.mode = if cctv_on { CrtMode::Off } else { CrtMode::Cctv };
+                    }
+
                     // Themed Alien CRT Terminal Filter toggle pill!
+                    let crt_is_on = matches!(player.crt.mode, CrtMode::ThemedCrt | CrtMode::PhosphorColor);
                     let crt_lbl = format!(
                         "{} CRT: {}",
                         egui_phosphor::regular::TELEVISION_SIMPLE,
-                        player.crt.mode.label()
+                        if crt_is_on { player.crt.mode.label() } else { "OFF" }
                     );
-                    let crt_r = pill_button(ui, &crt_lbl, player.crt.mode != CrtMode::Off, p);
+                    let crt_r = pill_button(ui, &crt_lbl, crt_is_on, p);
                     track_tooltip(
                         &crt_r,
                         "CYCLE THEMED CRT TERMINAL FILTER (OFF / ALIEN CRT / COLOR CRT)",

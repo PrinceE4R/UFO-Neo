@@ -32,6 +32,7 @@ pub enum CrtMode {
     Off,
     ThemedCrt,
     PhosphorColor,
+    Cctv,
 }
 
 impl CrtMode {
@@ -40,6 +41,7 @@ impl CrtMode {
             Self::Off => Self::ThemedCrt,
             Self::ThemedCrt => Self::PhosphorColor,
             Self::PhosphorColor => Self::Off,
+            Self::Cctv => Self::ThemedCrt,
         }
     }
 
@@ -48,6 +50,7 @@ impl CrtMode {
             Self::Off => "OFF",
             Self::ThemedCrt => "ALIEN CRT",
             Self::PhosphorColor => "COLOR CRT",
+            Self::Cctv => "CCTV",
         }
     }
 }
@@ -61,6 +64,7 @@ pub struct CrtConfig {
     pub chroma: f32,     // 0.0..1.0  (edge chromatic aberration)
     pub vignette: f32,   // 0.0..1.0  (tube edge darkening)
     pub animated_scanlines: bool, // Rolling CRT cathode refresh scanlines
+    pub edge_glow: bool, // Optional outer drop-shadow edge glow (OFF by default)
 }
 
 impl Default for CrtConfig {
@@ -73,6 +77,7 @@ impl Default for CrtConfig {
             chroma: 0.35,
             vignette: 0.55,
             animated_scanlines: true,
+            edge_glow: false,
         }
     }
 }
@@ -285,6 +290,8 @@ pub struct VideoPlayer {
     pub info: MediaProbeInfo,
     pub playlist: Vec<PathBuf>,
     pub playlist_idx: usize,
+    pub folder_search_open: bool,
+    pub folder_search_query: String,
     pub out_w: u32,
     pub out_h: u32,
     pub playing: bool,
@@ -305,7 +312,7 @@ pub struct VideoPlayer {
     // Framebuffers & Texture
     raw_frame: Option<Vec<u8>>,
     frame_dirty: bool,
-    last_crt_key: (u8, u32, u32, u32, u32, u32, Color32, Color32),
+    last_crt_key: (u8, u32, u32, u32, u32, u32, bool, Color32, Color32),
     crt_lut: Option<CrtLut>,
     pub video_tex: Option<TextureHandle>,
 
@@ -324,6 +331,10 @@ pub struct VideoPlayer {
 
 impl VideoPlayer {
     pub fn open(path: &Path) -> Self {
+        Self::open_at(path, None, false)
+    }
+
+    pub fn open_at(path: &Path, seek_secs: Option<f64>, start_paused: bool) -> Self {
         let ffmpeg_missing = find_tool("ffmpeg").is_none();
         let info = probe_media(path).unwrap_or_else(|| {
             let mut d = MediaProbeInfo::default();
@@ -359,6 +370,8 @@ impl VideoPlayer {
             info,
             playlist,
             playlist_idx,
+            folder_search_open: false,
+            folder_search_query: String::new(),
             out_w,
             out_h,
             playing: false,
@@ -381,7 +394,7 @@ impl VideoPlayer {
             ffmpeg_missing,
             raw_frame: None,
             frame_dirty: true,
-            last_crt_key: (0, 0, 0, 0, 0, 0, Color32::TRANSPARENT, Color32::TRANSPARENT),
+            last_crt_key: (0, 0, 0, 0, 0, 0, false, Color32::TRANSPARENT, Color32::TRANSPARENT),
             crt_lut: None,
             video_tex: None,
             video_worker: None,
@@ -397,7 +410,8 @@ impl VideoPlayer {
         };
 
         if !ffmpeg_missing {
-            player.start_from(0.0, true);
+            let start_pos = seek_secs.unwrap_or(0.0).max(0.0);
+            player.start_from(start_pos, !start_paused);
         }
         player
     }
@@ -592,7 +606,11 @@ impl VideoPlayer {
     }
 
     pub fn prev_video(&mut self) -> Option<PathBuf> {
-        if self.playlist.len() <= 1 {
+        let dur = self.info.duration_secs;
+        let finished = dur > 0.0 && self.position_secs >= (dur - 0.6).max(0.0);
+        // YouTube-style Previous: if past 3 seconds OR finished, restart current video first!
+        if self.position_secs > 3.0 || finished || self.playlist.len() <= 1 {
+            self.start_from(0.0, true);
             return None;
         }
         let prev_idx = if self.playlist_idx == 0 {
@@ -834,8 +852,12 @@ fn apply_crt_filter_parallel(
                         let d = local_row + x * 4;
                         let (sx, sy, vig_u8) = lut_ref[lut_row + x];
                         if sx == u16::MAX {
-                            // Seamless void background + subtle organic phosphor halo radiating from the curved glass
-                            let amb = (vig_u8 as f32 * (1.0 / 255.0)) * (0.14 * bloom_gain.clamp(0.0, 1.5));
+                            // Clean void background; optional outer drop-shadow edge glow only when toggled ON
+                            let amb = if cfg.edge_glow && cfg.mode != CrtMode::Cctv {
+                                (vig_u8 as f32 * (1.0 / 255.0)) * (0.14 * bloom_gain.clamp(0.0, 1.5))
+                            } else {
+                                0.0
+                            };
                             let r = (canvas_rgb[0] + maj[0] * amb).clamp(0.0, 1.0);
                             let g = (canvas_rgb[1] + maj[1] * amb).clamp(0.0, 1.0);
                             let b = (canvas_rgb[2] + maj[2] * amb).clamp(0.0, 1.0);
@@ -872,7 +894,24 @@ fn apply_crt_filter_parallel(
 
                         let vig = 1.0 - vig_strength * (1.0 - vig_u8 as f32 * (1.0 / 255.0));
 
-                        let (mut fr, mut fg, mut fb) = if themed_only {
+                        let (mut fr, mut fg, mut fb) = if cfg.mode == CrtMode::Cctv {
+                            // Surveillance CCTV: high-contrast desaturated night-cam grade + sensor grain + interlacing
+                            let lum = (r_raw * 0.299 + g_raw * 0.587 + b_raw * 0.114).clamp(0.0, 1.0);
+                            let contrast = ((lum - 0.5) * 1.28 + 0.52).clamp(0.0, 1.0);
+                            // Fast deterministic per-pixel static sensor grain
+                            let seed = (x as u32)
+                                .wrapping_mul(374761393)
+                                .wrapping_add((y as u32).wrapping_mul(668265263))
+                                .wrapping_add((flicker_phase * 97.0) as u32);
+                            let hash = ((seed ^ (seed >> 13)).wrapping_mul(1274126177) >> 24) as f32 / 255.0;
+                            let grain = (hash - 0.5) * 0.075;
+                            let c = (contrast + grain).clamp(0.0, 1.0);
+                            // Cool security-cam monochrome with faint green/cyan low-light tint
+                            let r = (c * 0.88 + r_raw * 0.12) * 0.90 * scan_mod * vig;
+                            let g = (c * 0.92 + g_raw * 0.08) * 1.03 * scan_mod * vig;
+                            let b = (c * 0.88 + b_raw * 0.12) * 0.94 * scan_mod * vig;
+                            (r, g, b)
+                        } else if themed_only {
                             // Alien CRT Terminal: map luminance into Minor -> Major phosphor gradient + hot core
                             let lum = (r_raw * 0.299 + g_raw * 0.587 + b_raw * 0.114).clamp(0.0, 1.0);
                             // High-contrast cathode-ray phosphor curve
@@ -976,6 +1015,7 @@ pub fn render_video_viewer(
         player.crt.scanlines.to_bits(),
         player.crt.chroma.to_bits(),
         player.crt.vignette.to_bits(),
+        player.crt.edge_glow,
         p.accent,
         p.bg_canvas,
     );
@@ -1062,7 +1102,55 @@ pub fn render_video_viewer(
         );
     }
 
-    // Borderless immersive CRT: curved tube glows organically out of p.bg_canvas with zero rectangular frame
+    // CCTV Surveillance HUD overlay (corner viewfinder brackets, blinking REC, CAM-01, live timestamp)
+    if player.crt.mode == CrtMode::Cctv {
+        let hud = draw_rect.intersect(avail).shrink(18.0);
+        if hud.width() > 140.0 && hud.height() > 90.0 {
+            let hud_col = Color32::from_rgba_unmultiplied(230, 245, 232, 215);
+            let hud_dim = Color32::from_rgba_unmultiplied(180, 210, 185, 165);
+            let br = Stroke::new(1.5, hud_dim);
+            let arm = 18.0;
+            // Four corner viewfinder L-brackets
+            painter.line_segment([hud.left_top(), Pos2::new(hud.left() + arm, hud.top())], br);
+            painter.line_segment([hud.left_top(), Pos2::new(hud.left(), hud.top() + arm)], br);
+            painter.line_segment([hud.right_top(), Pos2::new(hud.right() - arm, hud.top())], br);
+            painter.line_segment([hud.right_top(), Pos2::new(hud.right(), hud.top() + arm)], br);
+            painter.line_segment([hud.left_bottom(), Pos2::new(hud.left() + arm, hud.bottom())], br);
+            painter.line_segment([hud.left_bottom(), Pos2::new(hud.left(), hud.bottom() - arm)], br);
+            painter.line_segment([hud.right_bottom(), Pos2::new(hud.right() - arm, hud.bottom())], br);
+            painter.line_segment([hud.right_bottom(), Pos2::new(hud.right(), hud.bottom() - arm)], br);
+
+            // Blinking red ● REC top-left
+            let blink_on = ((ui.input(|i| i.time) * 2.0) as i64) % 2 == 0;
+            if blink_on {
+                painter.circle_filled(Pos2::new(hud.left() + 18.0, hud.top() + 18.0), 5.0, Color32::from_rgb(235, 45, 45));
+            }
+            painter.text(
+                Pos2::new(hud.left() + 30.0, hud.top() + 18.0),
+                egui::Align2::LEFT_CENTER,
+                "REC  CAM-01 // LIVE",
+                FontId::monospace(12.0),
+                hud_col,
+            );
+            // Resolution & FPS top-right
+            painter.text(
+                Pos2::new(hud.right() - 12.0, hud.top() + 18.0),
+                egui::Align2::RIGHT_CENTER,
+                format!("{}x{}  {:.0}FPS", player.info.width, player.info.height, player.info.fps),
+                FontId::monospace(11.0),
+                hud_dim,
+            );
+            // Live wall-clock + timecode bottom-left
+            let now_str = chrono::Local::now().format("%Y-%m-%d  %H:%M:%S").to_string();
+            painter.text(
+                Pos2::new(hud.left() + 14.0, hud.bottom() - 16.0),
+                egui::Align2::LEFT_CENTER,
+                format!("{}   TC {}", now_str, format_timecode(player.position_secs)),
+                FontId::monospace(11.5),
+                hud_col,
+            );
+        }
+    }
 
     // Click canvas to toggle Play/Pause
     if resp.clicked() {
@@ -1182,31 +1270,18 @@ pub fn render_video_viewer(
             let shown_secs = player.scrub_preview_secs.unwrap_or(player.position_secs);
             let frac = (shown_secs / dur).clamp(0.0, 1.0) as f32;
             let active_s = scrub_resp.hovered() || scrub_resp.dragged();
-            let track_h = if active_s { 7.0 } else { 6.0 };
-            let track = Rect::from_center_size(scrub_rect.center(), Vec2::new(scrub_rect.width(), track_h));
-            painter.rect(
-                track,
-                CornerRadius::same(4),
-                p.bg_surface,
-                Stroke::new(1.0, p.border_subtle),
-                StrokeKind::Inside,
-            );
-            let kx = track.left() + track.width() * frac;
-            if frac > 0.001 {
-                painter.rect_filled(
-                    Rect::from_min_size(track.min, Vec2::new((kx - track.left()).max(0.0), track_h)),
-                    CornerRadius::same(3),
-                    p.accent,
-                );
-            }
-            let cap_sz = if active_s { Vec2::new(9.0, 18.0) } else { Vec2::new(8.0, 16.0) };
-            let cap_rect = Rect::from_center_size(Pos2::new(kx, track.center().y), cap_sz);
-            painter.rect(
-                cap_rect,
-                CornerRadius::same(5),
+            crate::theme::paint_morphing_stadium_bar(
+                ui,
+                egui::Id::new(("ufo_fs_vid_thumb", ui.id())),
+                scrub_rect,
+                frac,
+                active_s,
+                p.accent,
+                if scrub_resp.dragged() { p.accent } else { p.text_primary },
                 p.bg_canvas,
-                Stroke::new(1.8, if scrub_resp.dragged() { p.accent } else { p.text_primary }),
-                StrokeKind::Inside,
+                p.bg_surface,
+                p.border_subtle,
+                false,
             );
 
             // Timecode on right

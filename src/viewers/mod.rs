@@ -1,4 +1,6 @@
 pub mod audio_viewer;
+pub mod binary_viewer;
+pub mod web_dev_viewer;
 pub mod figma_decode;
 pub mod media_probe;
 pub mod video_viewer;
@@ -37,6 +39,7 @@ pub fn render_document_body(
     text_content: Option<&str>,
     lines: &[String],
     image_cache: &mut ImageCache,
+    notebook_textures: &mut std::collections::HashMap<String, egui::TextureHandle>,
     opts: &mut TextViewOptions,
     p: &Palette,
 ) -> ViewerAction {
@@ -56,6 +59,11 @@ pub fn render_document_body(
                         | TextKind::Typst
                         | TextKind::Rtf
                         | TextKind::FictionBook
+                        | TextKind::JupyterNotebook
+                        | TextKind::HttpArchive
+                        | TextKind::FeedXml
+                        | TextKind::HttpRequest
+                        | TextKind::JsonData
                 );
                 render_source_lines(ui, lines, language, opts, p, syntax);
                 return ViewerAction::default();
@@ -95,6 +103,26 @@ pub fn render_document_body(
                 | TextKind::FictionBook
                 | TextKind::WebArchive => {
                     structured::render_structured(ui, text, *kind, opts, p);
+                    ViewerAction::default()
+                }
+                TextKind::JupyterNotebook => {
+                    web_dev_viewer::render_jupyter_notebook(ui, text, p, notebook_textures);
+                    ViewerAction::default()
+                }
+                TextKind::HttpArchive => {
+                    web_dev_viewer::render_har_viewer(ui, text, p);
+                    ViewerAction::default()
+                }
+                TextKind::FeedXml => {
+                    web_dev_viewer::render_feed_viewer(ui, text, p);
+                    ViewerAction::default()
+                }
+                TextKind::HttpRequest => {
+                    web_dev_viewer::render_http_request_viewer(ui, text, p);
+                    ViewerAction::default()
+                }
+                TextKind::JsonData => {
+                    web_dev_viewer::render_json_rich_viewer(ui, text, p);
                     ViewerAction::default()
                 }
                 TextKind::PlainText | TextKind::Nfo | TextKind::SourceCode => {
@@ -141,6 +169,17 @@ pub fn render_document_body(
             ui.centered_and_justified(|ui| {
                 ui.label(
                     egui::RichText::new(format!("{} — video player unavailable", format_name))
+                        .monospace()
+                        .size(13.0)
+                        .color(p.text_secondary),
+                );
+            });
+            ViewerAction::default()
+        }
+        FileFormat::Binary { format_name, .. } => {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{} — binary inspector unavailable", format_name))
                         .monospace()
                         .size(13.0)
                         .color(p.text_secondary),

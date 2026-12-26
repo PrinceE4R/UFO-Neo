@@ -13,33 +13,147 @@ pub fn display_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("display".into()))
 }
 
-/// Install UFO-Neo fonts + Phosphor icons into the egui context.
-/// If `assets/fonts/ZenDots-Regular.ttf` is present on disk, it is automatically loaded as the display font.
-pub fn setup_fonts(ctx: &egui::Context) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontRole {
+    Display,
+    Body,
+    Coding,
+}
+
+#[derive(Debug, Clone)]
+pub struct SystemFontEntry {
+    pub name: String,
+    pub path: std::path::PathBuf,
+}
+
+/// Scan standard OS font directories for installed `.ttf` and `.otf` fonts.
+pub fn scan_system_fonts() -> Vec<SystemFontEntry> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        dirs.push(std::path::PathBuf::from(r"C:\Windows\Fonts"));
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push(std::path::PathBuf::from(local).join("Microsoft").join("Windows").join("Fonts"));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        dirs.push(std::path::PathBuf::from("/usr/share/fonts"));
+        dirs.push(std::path::PathBuf::from("/usr/local/share/fonts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            let h = std::path::PathBuf::from(home);
+            dirs.push(h.join(".local/share/fonts"));
+            dirs.push(h.join(".fonts"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(std::path::PathBuf::from("/System/Library/Fonts"));
+        dirs.push(std::path::PathBuf::from("/Library/Fonts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(std::path::PathBuf::from(home).join("Library/Fonts"));
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut stack = dirs;
+    let mut seen_names = std::collections::HashSet::new();
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if stack.len() < 128 {
+                    stack.push(p);
+                }
+                continue;
+            }
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext != "ttf" && ext != "otf" {
+                continue;
+            }
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if stem.is_empty() {
+                continue;
+            }
+            // Clean display name (replace underscores/hyphens with spaces)
+            let nice = stem.replace('_', " ").replace('-', " ");
+            let key = nice.to_ascii_lowercase();
+            if seen_names.insert(key) {
+                out.push(SystemFontEntry { name: nice, path: p });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    out
+}
+
+pub fn font_label_for_path(path: Option<&str>, default_label: &str) -> String {
+    match path {
+        Some(p) if !p.trim().is_empty() => std::path::Path::new(p)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.replace('_', " ").replace('-', " "))
+            .unwrap_or_else(|| default_label.to_string()),
+        _ => default_label.to_string(),
+    }
+}
+
+/// Install UFO-Neo fonts + Phosphor icons into the egui context, honoring custom user-selected system fonts.
+pub fn setup_fonts(ctx: &egui::Context, cfg: &ThemeConfig) {
     let mut fonts = FontDefinitions::default();
 
-    // Allow drop-in ZenDots-Regular.ttf override from assets/fonts/ or next to executable
-    let zen_bytes = std::fs::read("assets/fonts/ZenDots-Regular.ttf").ok().or_else(|| {
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("assets/fonts/ZenDots-Regular.ttf")))
-            .and_then(|p| std::fs::read(p).ok())
-    });
-
-    let display_data = match zen_bytes {
+    // 1. Display font: custom path > drop-in ZenDots > bundled Syne-Bold
+    let display_bytes = cfg
+        .display_font_path
+        .as_deref()
+        .and_then(|p| std::fs::read(p).ok())
+        .or_else(|| std::fs::read("assets/fonts/ZenDots-Regular.ttf").ok())
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("assets/fonts/ZenDots-Regular.ttf")))
+                .and_then(|p| std::fs::read(p).ok())
+        });
+    let display_data = match display_bytes {
         Some(b) => Arc::new(FontData::from_owned(b)),
         None => Arc::new(FontData::from_static(DISPLAY_FONT_BYTES)),
     };
 
+    // 2. Body (UI) font: custom path > bundled SpaceGrotesk
+    let body_data = match cfg
+        .body_font_path
+        .as_deref()
+        .and_then(|p| std::fs::read(p).ok())
+    {
+        Some(b) => Arc::new(FontData::from_owned(b)),
+        None => Arc::new(FontData::from_static(UI_FONT_BYTES)),
+    };
+
+    // 3. Coding (Monospace) font: custom path > bundled RobotoMono
+    let mono_data = match cfg
+        .coding_font_path
+        .as_deref()
+        .and_then(|p| std::fs::read(p).ok())
+    {
+        Some(b) => Arc::new(FontData::from_owned(b)),
+        None => Arc::new(FontData::from_static(MONO_FONT_BYTES)),
+    };
+
     fonts.font_data.insert("ufo_display".to_owned(), display_data);
-    fonts.font_data.insert(
-        "ufo_ui".to_owned(),
-        Arc::new(FontData::from_static(UI_FONT_BYTES)),
-    );
-    fonts.font_data.insert(
-        "ufo_mono".to_owned(),
-        Arc::new(FontData::from_static(MONO_FONT_BYTES)),
-    );
+    fonts.font_data.insert("ufo_ui".to_owned(), body_data);
+    fonts.font_data.insert("ufo_mono".to_owned(), mono_data);
 
     // Register Phosphor Regular icons first so icon glyphs resolve cleanly across proportional/display text
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
@@ -121,13 +235,16 @@ pub enum ColorSlot {
     Minor,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ThemeConfig {
     pub mode: ThemeMode,
     pub dark_major: Color32,
     pub dark_minor: Color32,
     pub light_major: Color32,
     pub light_minor: Color32,
+    pub display_font_path: Option<String>,
+    pub body_font_path: Option<String>,
+    pub coding_font_path: Option<String>,
 }
 
 impl Default for ThemeConfig {
@@ -138,6 +255,9 @@ impl Default for ThemeConfig {
             dark_minor: DEFAULT_DARK_MINOR,
             light_major: DEFAULT_LIGHT_MAJOR,
             light_minor: DEFAULT_LIGHT_MINOR,
+            display_font_path: None,
+            body_font_path: None,
+            coding_font_path: None,
         }
     }
 }
@@ -212,6 +332,21 @@ impl ThemeConfig {
                             cfg.light_minor = c;
                         }
                     }
+                    "display_font" => {
+                        if !v.is_empty() {
+                            cfg.display_font_path = Some(v.to_string());
+                        }
+                    }
+                    "body_font" => {
+                        if !v.is_empty() {
+                            cfg.body_font_path = Some(v.to_string());
+                        }
+                    }
+                    "coding_font" => {
+                        if !v.is_empty() {
+                            cfg.coding_font_path = Some(v.to_string());
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -232,12 +367,15 @@ impl ThemeConfig {
             ThemeMode::Light => "light",
         };
         let body = format!(
-            "# UFO-Neo Theme Configuration\nmode={}\ndark_major={}\ndark_minor={}\nlight_major={}\nlight_minor={}\n",
+            "# UFO-Neo Theme Configuration\nmode={}\ndark_major={}\ndark_minor={}\nlight_major={}\nlight_minor={}\ndisplay_font={}\nbody_font={}\ncoding_font={}\n",
             mode_str,
             color_to_hex(self.dark_major),
             color_to_hex(self.dark_minor),
             color_to_hex(self.light_major),
             color_to_hex(self.light_minor),
+            self.display_font_path.as_deref().unwrap_or(""),
+            self.body_font_path.as_deref().unwrap_or(""),
+            self.coding_font_path.as_deref().unwrap_or(""),
         );
         let _ = std::fs::write(&path, body);
     }
@@ -716,4 +854,82 @@ pub fn styled_text_input(
         );
     }
     resp
+}
+
+/// Paint a sleek recessed track with a morphing 2D stadium/capsule thumb:
+/// - Resting: vertical hollow capsule (8x16) with crisp thick border.
+/// - Hovered / Dragged: smoothly expands horizontally into a wide horizontal stadium (24x15).
+/// - Clamped strictly inside `[track_rect.left() + half_w, track_rect.right() - half_w]` so it
+///   never overflows past the left or right edge of the bar, and fill stops cleanly at the left edge.
+pub fn paint_morphing_stadium_bar(
+    ui: &Ui,
+    id: egui::Id,
+    track_rect: Rect,
+    frac: f32,
+    active_hover: bool,
+    fill_color: Color32,
+    border_color: Color32,
+    interior_color: Color32,
+    groove_bg: Color32,
+    groove_border: Color32,
+    compact: bool,
+) {
+    let frac = frac.clamp(0.0, 1.0);
+    let expand = ui.ctx().animate_bool_with_time(id, active_hover, 0.14);
+
+    let (rest_w, exp_w, rest_h, exp_h, track_h) = if compact {
+        (7.0_f32, 18.0_f32, 14.0_f32, 13.0_f32, 5.0_f32)
+    } else {
+        (8.0_f32, 24.0_f32, 16.0_f32, 15.0_f32, 5.5_f32)
+    };
+    let thumb_w = rest_w + (exp_w - rest_w) * expand;
+    let thumb_h = rest_h + (exp_h - rest_h) * expand;
+    let half_w = thumb_w * 0.5;
+    let half_h = thumb_h * 0.5;
+    let stroke_w = 2.0 + 0.5 * expand;
+
+    let cy = track_rect.center().y;
+    let min_x = track_rect.left() + half_w + 1.0;
+    let max_x = (track_rect.right() - half_w - 1.0).max(min_x);
+    let thumb_x = min_x + (max_x - min_x) * frac;
+
+    let painter = ui.painter();
+
+    // Recessed background groove
+    let groove_rect = Rect::from_min_max(
+        Pos2::new(track_rect.left(), cy - track_h * 0.5),
+        Pos2::new(track_rect.right(), cy + track_h * 0.5),
+    );
+    painter.rect(
+        groove_rect,
+        CornerRadius::same((track_h * 0.5).ceil() as u8),
+        groove_bg,
+        Stroke::new(1.0, groove_border),
+        StrokeKind::Inside,
+    );
+
+    // Filled progress stops cleanly at the left edge of the hollow stadium thumb (zero bleed!)
+    let fill_right = (thumb_x - half_w + 1.0).clamp(track_rect.left(), track_rect.right());
+    if fill_right > track_rect.left() + 0.5 {
+        let fill_rect = Rect::from_min_max(
+            Pos2::new(track_rect.left(), cy - track_h * 0.5),
+            Pos2::new(fill_right, cy + track_h * 0.5),
+        );
+        painter.rect_filled(
+            fill_rect,
+            CornerRadius::same((track_h * 0.5).ceil() as u8),
+            fill_color,
+        );
+    }
+
+    // Morphing 2D hollow stadium/capsule thumb
+    let thumb_rect = Rect::from_center_size(Pos2::new(thumb_x, cy), Vec2::new(thumb_w, thumb_h));
+    let thumb_rad = (half_w.min(half_h)).round().clamp(3.0, 12.0) as u8;
+    painter.rect(
+        thumb_rect,
+        CornerRadius::same(thumb_rad),
+        interior_color,
+        Stroke::new(stroke_w, border_color),
+        StrokeKind::Inside,
+    );
 }

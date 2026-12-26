@@ -1,6 +1,6 @@
 [package]
 name = "ufo-neo"
-version = "0.7.6"
+version = "0.8.0"
 edition = "2021"
 description = "Universal File Opener (UFO) - Neo: Fast native WGPU universal file viewer built with egui"
 

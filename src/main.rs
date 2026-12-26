@@ -16,11 +16,24 @@ use std::path::PathBuf;
 
 fn main() -> eframe::Result<()> {
     let mut new_window = false;
-    let mut initial_files: Vec<PathBuf> = Vec::new();
+    let mut initial_seek: Option<f64> = None;
+    let mut start_paused = false;
+    let mut raw_paths: Vec<PathBuf> = Vec::new();
 
-    for arg in std::env::args().skip(1) {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--new-window" => new_window = true,
+            "--paused" => start_paused = true,
+            "--seek" => {
+                if let Some(val) = args.next() {
+                    if let Ok(s) = val.parse::<f64>() {
+                        if s.is_finite() && s >= 0.0 {
+                            initial_seek = Some(s);
+                        }
+                    }
+                }
+            }
             "--register-open-with" => {
                 match os_integration::register_open_with() {
                     Ok(msg) => println!("{}", msg),
@@ -35,14 +48,24 @@ fn main() -> eframe::Result<()> {
                 }
                 return Ok(());
             }
-            _ => initial_files.push(PathBuf::from(arg)),
+            _ => raw_paths.push(PathBuf::from(arg)),
         }
     }
 
+    let initial_requests: Vec<ipc::OpenRequest> = raw_paths
+        .into_iter()
+        .enumerate()
+        .map(|(i, path)| ipc::OpenRequest {
+            path,
+            seek_secs: if i == 0 { initial_seek } else { None },
+            start_paused: if i == 0 { start_paused } else { false },
+        })
+        .collect();
+
     // When opened via Explorer / Linux "Open With" (without --new-window),
     // route files to the default (primary) instance, or oldest running instance if primary closed!
-    if !new_window && !initial_files.is_empty() {
-        if ipc::try_forward_to_existing_instance(&initial_files) {
+    if !new_window && !initial_requests.is_empty() {
+        if ipc::try_forward_to_existing_instance(&initial_requests) {
             return Ok(());
         }
     }
@@ -73,6 +96,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "UFO-Neo",
         options,
-        Box::new(move |cc| Ok(Box::new(UfoApp::new(cc, initial_files, instance_server)))),
+        Box::new(move |cc| Ok(Box::new(UfoApp::new(cc, initial_requests, instance_server)))),
     )
 }

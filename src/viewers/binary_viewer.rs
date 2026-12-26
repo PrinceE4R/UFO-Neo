@@ -1,5 +1,6 @@
 use crate::detector::BinaryKind;
-use crate::theme::{track_tooltip, Palette};
+use crate::spring::track_tooltip;
+use crate::theme::Palette;
 use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, FontId, Margin, Rect, RichText, ScrollArea, Sense,
     Stroke, StrokeKind, Ui, Vec2,

@@ -22,6 +22,7 @@ use crate::viewers::image_viewer::{render_image_viewer, ImageScaleMode, ImageVie
 use crate::viewers::model3d_decode::{decode_model3d_file, LoadedModel3D};
 use crate::viewers::model3d_viewer::{render_model3d_viewer, Model3DViewOptions};
 use crate::viewers::pdf_viewer::{render_pdf_viewer, LoadedPdf, PdfScaleMode, PdfViewOptions};
+use crate::viewers::binary_viewer::{render_binary_viewer, BinaryViewerState};
 use crate::viewers::render_document_body;
 use crate::viewers::text_common::TextViewOptions;
 use eframe::egui::{
@@ -51,6 +52,8 @@ pub struct OpenTab {
     pub model3d_tex: Option<TextureHandle>,
     pub audio_player: Option<AudioPlayer>,
     pub video_player: Option<VideoPlayer>,
+    pub binary_state: Option<BinaryViewerState>,
+    pub notebook_textures: std::collections::HashMap<String, TextureHandle>,
 }
 
 pub struct UfoApp {
@@ -65,6 +68,10 @@ pub struct UfoApp {
     color_slot: ColorSlot,
     color_picker_open: bool,
     hex_input: String,
+    system_fonts: Vec<crate::theme::SystemFontEntry>,
+    system_fonts_scanned: bool,
+    active_font_role: crate::theme::FontRole,
+    font_search: String,
     sidebar_open: bool,
     sidebar_width_spring: SpringF32,
     paste_mode: bool,
@@ -90,12 +97,12 @@ pub struct UfoApp {
 impl UfoApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        initial_files: Vec<PathBuf>,
+        initial_files: Vec<crate::ipc::OpenRequest>,
         instance_server: crate::ipc::InstanceServer,
     ) -> Self {
-        setup_fonts(&cc.egui_ctx);
-        let logo_texture = load_logo_texture(&cc.egui_ctx);
         let theme_cfg = ThemeConfig::load_saved();
+        setup_fonts(&cc.egui_ctx, &theme_cfg);
+        let logo_texture = load_logo_texture(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, &theme_cfg);
 
         let mut app = Self {
@@ -110,6 +117,10 @@ impl UfoApp {
             theme_cfg,
             color_slot: ColorSlot::Major,
             color_picker_open: false,
+            system_fonts: Vec::new(),
+            system_fonts_scanned: false,
+            active_font_role: crate::theme::FontRole::Display,
+            font_search: String::new(),
             sidebar_open: true,
             sidebar_width_spring: SpringF32::snappy(SIDEBAR_WIDTH),
             paste_mode: false,
@@ -132,23 +143,58 @@ impl UfoApp {
             wgpu_state: cc.wgpu_render_state.clone(),
         };
 
-        for path in initial_files {
-            app.open_file(&path);
+        for req in initial_files {
+            app.open_request(req);
         }
 
         app
     }
 
     pub fn open_file(&mut self, path: &Path) {
+        self.open_file_with_state(path, None, false);
+    }
+
+    pub fn open_request(&mut self, req: crate::ipc::OpenRequest) {
+        self.open_file_with_state(&req.path, req.seek_secs, req.start_paused);
+    }
+
+    pub fn open_file_with_state(&mut self, path: &Path, seek_secs: Option<f64>, start_paused: bool) {
         self.error_banner = None;
 
         if let Some(existing) = self.tabs.iter().position(|t| t.metadata.full_path == path) {
             self.active_tab = Some(existing);
+            if let Some(s) = seek_secs {
+                if let Some(ref mut tab) = self.tabs.get_mut(existing) {
+                    if let Some(ref mut vp) = tab.video_player {
+                        vp.seek_to(s);
+                        if start_paused && vp.playing {
+                            vp.toggle_play();
+                        } else if !start_paused && !vp.playing {
+                            vp.toggle_play();
+                        }
+                    } else if let Some(ref mut ap) = tab.audio_player {
+                        ap.seek_to(s);
+                        if start_paused && ap.playing {
+                            ap.toggle_play();
+                        } else if !start_paused && !ap.playing {
+                            ap.toggle_play();
+                        }
+                    }
+                }
+            }
             return;
         }
 
-        // For audio & video files, read only the first 64 KB header so multi-GB movies open in <5ms!
-        let bytes = if crate::detector::is_media_extension(path) {
+        let ext_low = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let fast_header_only = crate::detector::is_media_extension(path)
+            || crate::detector::detect_binary_extension(&ext_low).is_some();
+
+        // For audio, video & binary executables/packages, read only the first 64 KB header so multi-GB files open in <5ms!
+        let bytes = if fast_header_only {
             match read_header_bytes(path, 65_536) {
                 Ok(b) => b,
                 Err(e) => {
@@ -172,6 +218,7 @@ impl UfoApp {
         let mut model3d_data: Option<LoadedModel3D> = None;
         let mut audio_player: Option<AudioPlayer> = None;
         let mut video_player: Option<VideoPlayer> = None;
+        let mut binary_state: Option<BinaryViewerState> = None;
         let (text_content, lines, enc, le) = match &format {
             FileFormat::Text { kind, .. } => {
                 let decoded = decode_bytes(&bytes, *kind);
@@ -225,7 +272,7 @@ impl UfoApp {
                 }
             },
             FileFormat::Audio { .. } => {
-                let ap = AudioPlayer::open(path);
+                let ap = AudioPlayer::open_at(path, seek_secs, start_paused);
                 let info = format!(
                     "{} · {} HZ",
                     ap.info.audio_codec.as_deref().unwrap_or("AUDIO"),
@@ -235,10 +282,16 @@ impl UfoApp {
                 (None, Vec::new(), Some(info), Some("AUDIO".to_string()))
             }
             FileFormat::Video { .. } => {
-                let vp = VideoPlayer::open(path);
+                let vp = VideoPlayer::open_at(path, seek_secs, start_paused);
                 let info = format!("{}x{} {:.0}FPS", vp.info.width, vp.info.height, vp.info.fps);
                 video_player = Some(vp);
                 (None, Vec::new(), Some(info), Some("VIDEO".to_string()))
+            }
+            FileFormat::Binary { kind, format_name } => {
+                let bs = BinaryViewerState::load(path, *kind, format_name.clone());
+                let info = format!("{} SECTIONS", bs.sections.len());
+                binary_state = Some(bs);
+                (None, Vec::new(), Some(info), Some("BINARY".to_string()))
             }
             FileFormat::UnsupportedPhase { .. } => (None, Vec::new(), None, None),
         };
@@ -277,6 +330,8 @@ impl UfoApp {
             model3d_tex: None,
             audio_player,
             video_player,
+            binary_state,
+            notebook_textures: std::collections::HashMap::new(),
         });
         self.active_tab = Some(self.tabs.len() - 1);
 
@@ -370,11 +425,34 @@ impl UfoApp {
         }
     }
 
+    fn extract_media_handoff(&self, idx: usize) -> (Option<f64>, bool) {
+        let Some(tab) = self.tabs.get(idx) else {
+            return (None, false);
+        };
+        if let Some(ref vp) = tab.video_player {
+            return (Some(vp.position_secs), !vp.playing);
+        }
+        if let Some(ref ap) = tab.audio_player {
+            return (Some(ap.position_secs), !ap.playing);
+        }
+        (None, false)
+    }
+
     fn tear_off_tab(&mut self, idx: usize) {
         let Some(path) = self.tabs.get(idx).map(|t| t.metadata.full_path.clone()) else {
             return;
         };
-        match crate::ipc::spawn_new_window_with_file(&path) {
+        let (seek_secs, start_paused) = self.extract_media_handoff(idx);
+        // Pause source tab immediately so there is zero audio overlap while the new window opens
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            if let Some(ref mut vp) = tab.video_player {
+                if vp.playing { vp.toggle_play(); }
+            }
+            if let Some(ref mut ap) = tab.audio_player {
+                if ap.playing { ap.toggle_play(); }
+            }
+        }
+        match crate::ipc::spawn_new_window_with_file(&path, seek_secs, start_paused) {
             Ok(()) => {
                 if self.tabs.len() > 1 {
                     self.close_tab(idx);
@@ -390,7 +468,13 @@ impl UfoApp {
         let Some(path) = self.tabs.get(idx).map(|t| t.metadata.full_path.clone()) else {
             return;
         };
-        match crate::ipc::send_file_to_oldest_other_instance(&path, self.instance_server.port()) {
+        let (seek_secs, start_paused) = self.extract_media_handoff(idx);
+        match crate::ipc::send_file_to_oldest_other_instance(
+            &path,
+            self.instance_server.port(),
+            seek_secs,
+            start_paused,
+        ) {
             Ok(()) => {
                 self.close_tab(idx);
                 if self.tabs.is_empty() {
@@ -405,8 +489,8 @@ impl UfoApp {
 
     fn poll_ipc_files(&mut self, ctx: &egui::Context) {
         let mut received_any = false;
-        while let Ok(path) = self.instance_server.rx.try_recv() {
-            self.open_file(&path);
+        while let Ok(req) = self.instance_server.rx.try_recv() {
+            self.open_request(req);
             received_any = true;
         }
         if received_any {
@@ -1448,21 +1532,32 @@ impl eframe::App for UfoApp {
             self.resave_active_tab();
         }
 
-        // 4. Floating Theme & Major/Minor Color Picker window (run before CentralPanel so live PDF filter updates same-frame!)
-        if !is_fullscreen
-            && render_color_picker_window(
+        // 4. Floating Theme, Colors & System Fonts window (run before CentralPanel so live PDF filter updates same-frame!)
+        if !is_fullscreen && self.color_picker_open && !self.system_fonts_scanned {
+            self.system_fonts = crate::theme::scan_system_fonts();
+            self.system_fonts_scanned = true;
+        }
+        if !is_fullscreen {
+            let (theme_changed, fonts_changed) = render_color_picker_window(
                 ctx,
                 &mut self.color_picker_open,
                 &mut self.theme_cfg,
                 &mut self.color_slot,
                 &mut self.hex_input,
+                &self.system_fonts,
+                &mut self.active_font_role,
+                &mut self.font_search,
                 &p,
-            )
-        {
-            apply_theme(ctx, &self.theme_cfg);
-            self.theme_cfg.save();
-            p = Palette::from_config(&self.theme_cfg);
-            ctx.request_repaint();
+            );
+            if fonts_changed {
+                setup_fonts(ctx, &self.theme_cfg);
+            }
+            if theme_changed || fonts_changed {
+                apply_theme(ctx, &self.theme_cfg);
+                self.theme_cfg.save();
+                p = Palette::from_config(&self.theme_cfg);
+                ctx.request_repaint();
+            }
         }
 
         // 5. Central canvas: Landing screen or Active File Viewer (100% edge-to-edge in F11 fullscreen)
@@ -1884,6 +1979,13 @@ impl eframe::App for UfoApp {
                                             }
                                         } else if let Some(ref mut vp) = tab.video_player {
                                             render_video_viewer(ui, vp, is_fullscreen, &p);
+                                            if vp.path != tab.metadata.full_path {
+                                                if let Ok(b) = read_header_bytes(&vp.path, 65_536) {
+                                                    tab.metadata = FileMetadata::from_file(&vp.path, &b, None, Some("VIDEO"), None);
+                                                }
+                                            }
+                                        } else if let Some(ref mut bin) = tab.binary_state {
+                                            render_binary_viewer(ui, bin, &p);
                                         } else {
                                             let act = render_document_body(
                                                 ui,
@@ -1892,6 +1994,7 @@ impl eframe::App for UfoApp {
                                                 tab.text_content.as_deref(),
                                                 &tab.lines,
                                                 &mut self.image_cache,
+                                                &mut tab.notebook_textures,
                                                 &mut tab.options,
                                                 &p,
                                             );
@@ -1947,6 +2050,13 @@ impl eframe::App for UfoApp {
                                     }
                                 } else if let Some(ref mut vp) = tab.video_player {
                                     render_video_viewer(ui, vp, is_fullscreen, &p);
+                                    if vp.path != tab.metadata.full_path {
+                                        if let Ok(b) = read_header_bytes(&vp.path, 65_536) {
+                                            tab.metadata = FileMetadata::from_file(&vp.path, &b, None, Some("VIDEO"), None);
+                                        }
+                                    }
+                                } else if let Some(ref mut bin) = tab.binary_state {
+                                    render_binary_viewer(ui, bin, &p);
                                 } else {
                                     let act = render_document_body(
                                         ui,
@@ -1955,6 +2065,7 @@ impl eframe::App for UfoApp {
                                         tab.text_content.as_deref(),
                                         &tab.lines,
                                         &mut self.image_cache,
+                                        &mut tab.notebook_textures,
                                         &mut tab.options,
                                         &p,
                                     );

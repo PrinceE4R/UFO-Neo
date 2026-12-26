@@ -22,6 +22,11 @@ pub enum TextKind {
     Mailbox,
     VCard,
     Calendar,
+    JupyterNotebook,
+    HttpArchive,
+    FeedXml,
+    HttpRequest,
+    JsonData,
     SourceCode,
 }
 
@@ -47,6 +52,11 @@ impl TextKind {
             Self::Mailbox => "Mailbox (MBOX)",
             Self::VCard => "vCard Contact",
             Self::Calendar => "iCalendar / vCalendar",
+            Self::JupyterNotebook => "Jupyter Notebook",
+            Self::HttpArchive => "HTTP Archive (HAR)",
+            Self::FeedXml => "RSS / Atom Feed",
+            Self::HttpRequest => "HTTP / REST Request",
+            Self::JsonData => "JSON / Source Map",
             Self::SourceCode => "Source / Structured Text",
         }
     }
@@ -76,6 +86,11 @@ impl TextKind {
             Self::Mailbox => "MBOX",
             Self::VCard => "VCF",
             Self::Calendar => "ICS",
+            Self::JupyterNotebook => "IPYNB",
+            Self::HttpArchive => "HAR",
+            Self::FeedXml => "FEED",
+            Self::HttpRequest => "HTTP",
+            Self::JsonData => "JSON",
             Self::SourceCode => "CODE",
         }
     }
@@ -414,6 +429,38 @@ impl VideoKind {
     }
 }
 
+/// Specific compiled code, library, bytecode, executable & package formats (Section 10 / Phase 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryKind {
+    PeExecutable,
+    ElfBinary,
+    MachO,
+    Wasm,
+    JavaClass,
+    PythonBytecode,
+    StaticLib,
+    PackageArchive,
+    DebugSymbols,
+    GenericBinary,
+}
+
+impl BinaryKind {
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::PeExecutable => "PE/EXE",
+            Self::ElfBinary => "ELF",
+            Self::MachO => "MACHO",
+            Self::Wasm => "WASM",
+            Self::JavaClass => "CLASS",
+            Self::PythonBytecode => "PYC",
+            Self::StaticLib => "LIB",
+            Self::PackageArchive => "PKG",
+            Self::DebugSymbols => "PDB",
+            Self::GenericBinary => "BIN",
+        }
+    }
+}
+
 /// High-level format classification across the UFO-Neo roadmap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileFormat {
@@ -438,6 +485,10 @@ pub enum FileFormat {
         kind: VideoKind,
         format_name: String,
     },
+    Binary {
+        kind: BinaryKind,
+        format_name: String,
+    },
     UnsupportedPhase {
         category: &'static str,
         format_name: String,
@@ -459,6 +510,7 @@ impl FileFormat {
             Self::Model3D { format_name, .. } => format!("{}{}", format_name.to_uppercase(), ext_upper),
             Self::Audio { format_name, .. } => format!("{}{}", format_name.to_uppercase(), ext_upper),
             Self::Video { format_name, .. } => format!("{}{}", format_name.to_uppercase(), ext_upper),
+            Self::Binary { format_name, .. } => format!("{}{}", format_name.to_uppercase(), ext_upper),
             Self::UnsupportedPhase { format_name, .. } => {
                 format!("{}{}", format_name.to_uppercase(), ext_upper)
             }
@@ -473,6 +525,7 @@ impl FileFormat {
             Self::Model3D { kind, .. } => kind.short_badge().to_string(),
             Self::Audio { kind, .. } => kind.short_badge().to_string(),
             Self::Video { kind, .. } => kind.short_badge().to_string(),
+            Self::Binary { kind, .. } => kind.short_badge().to_string(),
             Self::UnsupportedPhase { category, .. } => category.to_uppercase(),
         }
     }
@@ -525,6 +578,11 @@ pub fn detect_format(path: &Path, bytes: &[u8]) -> FileFormat {
         "mbox" => return text(TextKind::Mailbox, "MBOX Mailbox"),
         "vcf" => return text(TextKind::VCard, "vCard"),
         "ics" | "ical" | "vcs" => return text(TextKind::Calendar, "iCalendar"),
+        "ipynb" => return text(TextKind::JupyterNotebook, "Jupyter Notebook"),
+        "har" => return text(TextKind::HttpArchive, "HAR"),
+        "rss" | "atom" => return text(TextKind::FeedXml, "XML Feed"),
+        "http" | "rest" => return text(TextKind::HttpRequest, "HTTP"),
+        "json" | "jsonc" | "json5" | "webmanifest" | "map" => return text(TextKind::JsonData, "JSON"),
         _ => {}
     }
 
@@ -552,6 +610,11 @@ pub fn detect_format(path: &Path, bytes: &[u8]) -> FileFormat {
     // 3f. Section 8 Video & Movie formats (Phase 7)
     if let Some(vid_fmt) = detect_video_extension(&ext) {
         return vid_fmt;
+    }
+
+    // 3g. Section 10 Compiled Code, Libraries, Bytecode & Packages (Phase 8)
+    if let Some(bin_fmt) = detect_binary_extension(&ext) {
+        return bin_fmt;
     }
 
     // 4. Common source code, config, subtitle & structured text formats.
@@ -885,6 +948,12 @@ fn detect_by_magic_bytes(bytes: &[u8], ext: &str) -> Option<FileFormat> {
         if ext == "usdz" {
             return Some(model3d(Model3DKind::Usdz, "USDZ Universal Scene Archive"));
         }
+        if matches!(
+            ext,
+            "jar" | "war" | "ear" | "apk" | "aab" | "ipa" | "whl" | "egg" | "nupkg" | "msix" | "appx" | "appxbundle" | "rlib"
+        ) {
+            return Some(binary(BinaryKind::PackageArchive, "Compiled Package Archive"));
+        }
         let (cat, name, phase) = match ext {
             "docx" | "docm" | "dotx" | "dotm" => ("Document", "Microsoft Word (OOXML)", "Phase 3 (Rich Binary Documents)"),
             "odt" | "ods" | "odp" => ("Document", "OpenDocument Container", "Phase 3 (Rich Binary Documents)"),
@@ -902,18 +971,33 @@ fn detect_by_magic_bytes(bytes: &[u8], ext: &str) -> Option<FileFormat> {
         });
     }
     if bytes.starts_with(b"\x7FELF") {
-        return Some(FileFormat::UnsupportedPhase {
-            category: "Executable",
-            format_name: "ELF Binary".into(),
-            planned_phase: "Phase 5 (Binary & Hex Inspector)",
-        });
+        return Some(binary(BinaryKind::ElfBinary, "ELF Executable / Object"));
     }
-    if bytes.starts_with(b"MZ") && matches!(ext, "exe" | "dll" | "sys" | "ocx" | "scr" | "com") {
-        return Some(FileFormat::UnsupportedPhase {
-            category: "Executable",
-            format_name: "Windows PE Executable".into(),
-            planned_phase: "Phase 5 (Binary & Hex Inspector)",
-        });
+    if bytes.starts_with(b"MZ") && matches!(ext, "exe" | "dll" | "sys" | "ocx" | "scr" | "com" | "pyd" | "cpl" | "drv" | "") {
+        return Some(binary(BinaryKind::PeExecutable, "Windows PE Executable / DLL"));
+    }
+    if bytes.starts_with(b"\0asm") {
+        return Some(binary(BinaryKind::Wasm, "WebAssembly Binary (WASM)"));
+    }
+    if bytes.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE]) && ext == "class" {
+        return Some(binary(BinaryKind::JavaClass, "Java Bytecode (.class)"));
+    }
+    if bytes.len() >= 4
+        && matches!(
+            &bytes[0..4],
+            [0xFE, 0xED, 0xFA, 0xCE]
+                | [0xFE, 0xED, 0xFA, 0xCF]
+                | [0xCE, 0xFA, 0xED, 0xFE]
+                | [0xCF, 0xFA, 0xED, 0xFE]
+                | [0xCA, 0xFE, 0xBA, 0xBF]
+        )
+    {
+        return Some(binary(BinaryKind::MachO, "macOS Mach-O Binary"));
+    }
+    if bytes.starts_with(b"!<arch>\n") {
+        let name = if ext == "deb" { "Debian Package (.deb)" } else { "Static Archive Library" };
+        let kind = if ext == "deb" { BinaryKind::PackageArchive } else { BinaryKind::StaticLib };
+        return Some(binary(kind, name));
     }
     if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
         let brand = &bytes[8..12];
@@ -1037,6 +1121,56 @@ fn detect_source_language(ext: &str, filename: &str) -> Option<&'static str> {
         "cmake" | "mk" | "gradle" => "Build Script",
         "reg" | "inf" | "service" | "desktop" => "System Config",
         "pem" | "crt" | "csr" | "pub" => "Certificate / Key",
+        // Section 9 Programming Languages
+        "dart" => "Dart",
+        "pl" | "pm" => "Perl",
+        "r" => "R",
+        "m" | "mlx" => "MATLAB / Objective-C",
+        "mm" => "Objective-C++",
+        "sc" | "scala" => "Scala",
+        "groovy" => "Groovy",
+        "clj" | "cljs" => "Clojure",
+        "hs" | "lhs" => "Haskell",
+        "ml" | "mli" => "OCaml",
+        "fs" | "fsi" | "fsx" => "F#",
+        "vb" | "vbs" => "Visual Basic",
+        "bas" => "BASIC",
+        "awk" => "AWK",
+        "sed" => "sed",
+        "tcl" => "Tcl",
+        "v" | "sv" | "vh" => "Verilog / SystemVerilog",
+        "vhd" | "vhdl" => "VHDL",
+        "asm" | "s" | "inc" => "Assembly",
+        "f" | "for" | "f90" | "f95" | "f03" | "f08" => "Fortran",
+        "pas" | "pp" => "Pascal",
+        "d" => "D",
+        "nim" => "Nim",
+        "odin" => "Odin",
+        "ex" | "exs" => "Elixir",
+        "erl" | "hrl" => "Erlang",
+        "el" | "lisp" | "lsp" => "Lisp",
+        "scm" => "Scheme",
+        "rkt" => "Racket",
+        "pro" => "Prolog",
+        "sol" => "Solidity",
+        "move" => "Move",
+        "wat" => "WebAssembly Text (WAT)",
+        "cshtml" | "razor" => "ASP.NET Razor",
+        "resx" => ".NET Resources",
+        // Section 11 Web Development & Internet Data
+        "vue" => "Vue",
+        "svelte" => "Svelte",
+        "astro" => "Astro",
+        "dtd" => "XML DTD",
+        "avsc" => "Avro Schema",
+        "thrift" => "Thrift IDL",
+        "wsdl" => "WSDL",
+        "prisma" => "Prisma Schema",
+        "make" => "Makefile",
+        "pom" => "Maven POM",
+        "lock" => "Lockfile",
+        "sum" => "Checksums",
+        "manifest" => "Application Manifest",
         _ => return None,
     };
     Some(lang)
@@ -1153,4 +1287,46 @@ pub fn detect_video_extension(ext: &str) -> Option<FileFormat> {
         _ => return None,
     };
     Some(video(kind, name))
+}
+
+fn binary(kind: BinaryKind, format_name: &str) -> FileFormat {
+    FileFormat::Binary {
+        kind,
+        format_name: format_name.into(),
+    }
+}
+
+pub fn detect_binary_extension(ext: &str) -> Option<FileFormat> {
+    let (kind, name) = match ext {
+        "exe" => (BinaryKind::PeExecutable, "Windows Executable (EXE)"),
+        "com" => (BinaryKind::PeExecutable, "DOS Executable (COM)"),
+        "dll" => (BinaryKind::PeExecutable, "Windows Dynamic-Link Library (DLL)"),
+        "pyd" => (BinaryKind::PeExecutable, "Python Native Extension (PYD)"),
+        "so" => (BinaryKind::ElfBinary, "Unix Shared Object (SO)"),
+        "elf" => (BinaryKind::ElfBinary, "ELF Executable"),
+        "out" => (BinaryKind::ElfBinary, "Unix Executable Output"),
+        "o" => (BinaryKind::ElfBinary, "Compiled Object File"),
+        "dylib" => (BinaryKind::MachO, "macOS Dynamic Library (DYLIB)"),
+        "wasm" => (BinaryKind::Wasm, "WebAssembly Binary (WASM)"),
+        "class" => (BinaryKind::JavaClass, "Java Bytecode (.class)"),
+        "pyc" | "pyo" => (BinaryKind::PythonBytecode, "Python Bytecode"),
+        "a" | "lib" | "rlib" => (BinaryKind::StaticLib, "Static / Rust Library"),
+        "jar" | "war" | "ear" => (BinaryKind::PackageArchive, "Java Archive Package"),
+        "apk" | "aab" => (BinaryKind::PackageArchive, "Android Application Package"),
+        "ipa" => (BinaryKind::PackageArchive, "iOS Application Archive"),
+        "msi" | "msp" => (BinaryKind::PackageArchive, "Windows Installer Package"),
+        "msix" | "appx" | "appxbundle" => (BinaryKind::PackageArchive, "Windows App Package"),
+        "deb" => (BinaryKind::PackageArchive, "Debian Package (DEB)"),
+        "rpm" => (BinaryKind::PackageArchive, "RPM Package"),
+        "dmg" | "pkg" => (BinaryKind::PackageArchive, "macOS Installer / Disk Image"),
+        "flatpak" | "snap" | "appimage" => (BinaryKind::PackageArchive, "Linux Application Package"),
+        "whl" | "egg" => (BinaryKind::PackageArchive, "Python Wheel / Egg Package"),
+        "nupkg" => (BinaryKind::PackageArchive, "NuGet Package"),
+        "gem" => (BinaryKind::PackageArchive, "Ruby Gem Package"),
+        "crate" => (BinaryKind::PackageArchive, "Rust Crate Package"),
+        "pdb" | "sym" => (BinaryKind::DebugSymbols, "Debug Symbols Database"),
+        "bin" => (BinaryKind::GenericBinary, "Binary Data (BIN)"),
+        _ => return None,
+    };
+    Some(binary(kind, name))
 }

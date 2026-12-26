@@ -110,15 +110,15 @@ pub fn render_sidebar(
     };
     render_window_controls(&mut controls_ui, p.sidebar_fg, hover_tint);
 
-    // 90-degree clockwise rotated vertical display title ("SYSTEM" / "METADATA")
-    let vertical_label = if active_meta.is_some() {
-        "M E T A D A T A"
+    // 90-degree clockwise rotated vertical display title ("SYSTEM" / "METADATA & OPTIONS")
+    let (vertical_label, rail_size) = if active_meta.is_some() {
+        ("M E T A D A T A  &  O P T I O N S", 12.5)
     } else {
-        "S Y S T E M"
+        ("S Y S T E M", 15.5)
     };
     let galley = ui.painter().layout_no_wrap(
         vertical_label.to_string(),
-        display_font(15.5),
+        display_font(rail_size),
         p.sidebar_fg,
     );
     let text_shape = egui::epaint::TextShape::new(
@@ -284,7 +284,7 @@ fn render_system_fields(
     p: &Palette,
 ) {
     major_block(ui, "STATUS", "IDLE / READY", p);
-    major_block(ui, "ENGINE", "UFO NEO v0.7.6 // WGPU", p);
+    major_block(ui, "ENGINE", "UFO NEO v0.8.0 // WGPU", p);
 
     ui.label(
         egui::RichText::new("RECENT FILES")
@@ -2006,21 +2006,64 @@ fn render_audio_metadata_and_controls(
         ui.add_space(12.0);
         draw_heavy_rule(ui, p.sidebar_rule);
         ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new(format!("FOLDER QUEUE ({})", player.playlist.len()))
-                .size(10.0)
-                .color(p.sidebar_muted)
-                .strong(),
-        );
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("FOLDER QUEUE ({})", player.playlist.len()))
+                    .size(10.0)
+                    .color(p.sidebar_muted)
+                    .strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let s_btn = ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(egui_phosphor::regular::MAGNIFYING_GLASS)
+                                .size(11.0)
+                                .color(if player.folder_search_open { p.sidebar_bg } else { p.sidebar_fg }),
+                        )
+                        .fill(if player.folder_search_open { p.sidebar_fg } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::new(1.0, p.sidebar_fg))
+                        .corner_radius(CornerRadius::same(6)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                track_tooltip(&s_btn, "SEARCH FOLDER AUDIO FILES");
+                if s_btn.clicked() {
+                    player.folder_search_open = !player.folder_search_open;
+                    if !player.folder_search_open {
+                        player.folder_search_query.clear();
+                    }
+                }
+            });
+        });
+        if player.folder_search_open {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut player.folder_search_query)
+                        .hint_text("Filter tracks...")
+                        .desired_width((ui.available_width() - 24.0).max(90.0))
+                        .font(egui::FontId::monospace(10.5)),
+                );
+                if !player.folder_search_query.is_empty() {
+                    if ui.small_button("×").clicked() {
+                        player.folder_search_query.clear();
+                    }
+                }
+            });
+        }
         ui.add_space(6.0);
+        let fq = player.folder_search_query.trim().to_ascii_lowercase();
         let mut switch_to: Option<PathBuf> = None;
         for (i, track_path) in player.playlist.iter().enumerate() {
             let is_cur = i == player.playlist_idx;
-            let name = track_path
+            let raw_name = track_path
                 .file_name()
                 .and_then(|s| s.to_str())
-                .unwrap_or("TRACK")
-                .to_uppercase();
+                .unwrap_or("TRACK");
+            if !fq.is_empty() && !raw_name.to_ascii_lowercase().contains(&fq) {
+                continue;
+            }
+            let name = raw_name.to_uppercase();
             let prefix = if is_cur { "▶ " } else { "   " };
             let resp = ui
                 .add(
@@ -2031,6 +2074,7 @@ fn render_audio_metadata_and_controls(
                             .color(p.sidebar_fg)
                             .strong(),
                     )
+                    .selectable(false)
                     .sense(Sense::click()),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -2076,16 +2120,16 @@ fn render_video_metadata_and_controls(
     draw_heavy_rule(ui, p.sidebar_rule);
     ui.add_space(10.0);
 
-    // Themed Alien CRT Terminal Filter Controls!
+    // Themed Alien CRT & CCTV Surveillance Filter Controls!
     ui.label(
-        egui::RichText::new("THEMED CRT TERMINAL FILTER")
+        egui::RichText::new("CRT / CCTV TERMINAL FILTER")
             .size(10.0)
             .color(p.sidebar_muted)
             .strong(),
     );
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
-        for mode in [CrtMode::Off, CrtMode::ThemedCrt, CrtMode::PhosphorColor] {
+        for mode in [CrtMode::Off, CrtMode::ThemedCrt, CrtMode::PhosphorColor, CrtMode::Cctv] {
             let active = player.crt.mode == mode;
             let btn = ui
                 .add(
@@ -2123,6 +2167,19 @@ fn render_video_metadata_and_controls(
                 p,
             ) {
                 player.crt.animated_scanlines = !player.crt.animated_scanlines;
+            }
+            if sidebar_toggle_chip_tip(
+                ui,
+                if player.crt.edge_glow {
+                    "EDGE GLOW: ON"
+                } else {
+                    "EDGE GLOW: OFF"
+                },
+                player.crt.edge_glow,
+                "TOGGLE OUTER CRT SCREEN DROP-SHADOW EDGE GLOW (OFF BY DEFAULT)",
+                p,
+            ) {
+                player.crt.edge_glow = !player.crt.edge_glow;
             }
             if sidebar_toggle_chip_tip(
                 ui,
@@ -2260,21 +2317,64 @@ fn render_video_metadata_and_controls(
         ui.add_space(10.0);
         draw_heavy_rule(ui, p.sidebar_rule);
         ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new(format!("FOLDER VIDEOS ({})", player.playlist.len()))
-                .size(10.0)
-                .color(p.sidebar_muted)
-                .strong(),
-        );
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("FOLDER VIDEOS ({})", player.playlist.len()))
+                    .size(10.0)
+                    .color(p.sidebar_muted)
+                    .strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let s_btn = ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(egui_phosphor::regular::MAGNIFYING_GLASS)
+                                .size(11.0)
+                                .color(if player.folder_search_open { p.sidebar_bg } else { p.sidebar_fg }),
+                        )
+                        .fill(if player.folder_search_open { p.sidebar_fg } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::new(1.0, p.sidebar_fg))
+                        .corner_radius(CornerRadius::same(6)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                track_tooltip(&s_btn, "SEARCH FOLDER VIDEO FILES");
+                if s_btn.clicked() {
+                    player.folder_search_open = !player.folder_search_open;
+                    if !player.folder_search_open {
+                        player.folder_search_query.clear();
+                    }
+                }
+            });
+        });
+        if player.folder_search_open {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut player.folder_search_query)
+                        .hint_text("Filter videos...")
+                        .desired_width((ui.available_width() - 24.0).max(90.0))
+                        .font(egui::FontId::monospace(10.5)),
+                );
+                if !player.folder_search_query.is_empty() {
+                    if ui.small_button("×").clicked() {
+                        player.folder_search_query.clear();
+                    }
+                }
+            });
+        }
         ui.add_space(6.0);
+        let fq = player.folder_search_query.trim().to_ascii_lowercase();
         let mut switch_to: Option<PathBuf> = None;
         for (i, vp) in player.playlist.iter().enumerate() {
             let is_cur = i == player.playlist_idx;
-            let name = vp
+            let raw_name = vp
                 .file_name()
                 .and_then(|s| s.to_str())
-                .unwrap_or("VIDEO")
-                .to_uppercase();
+                .unwrap_or("VIDEO");
+            if !fq.is_empty() && !raw_name.to_ascii_lowercase().contains(&fq) {
+                continue;
+            }
+            let name = raw_name.to_uppercase();
             let prefix = if is_cur { "▶ " } else { "   " };
             let resp = ui
                 .add(
@@ -2285,6 +2385,7 @@ fn render_video_metadata_and_controls(
                             .color(p.sidebar_fg)
                             .strong(),
                     )
+                    .selectable(false)
                     .sense(Sense::click()),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
