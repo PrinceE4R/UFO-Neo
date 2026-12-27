@@ -1813,7 +1813,7 @@ pub fn render_model3d_bottom_bar(
                     if model.kind == crate::detector::Model3DKind::Step {
                         let is_surf = opts.step_algo == crate::viewers::model3d_viewer::StepMeshAlgorithm::SurfaceBased;
                         let s_resp = pill_button(ui, "SURFACE BASED", is_surf, p);
-                        track_tooltip(&s_resp, "Shows Step as seperate surfaces (high res)");
+                        track_tooltip(&s_resp, "Renders each CAD surface individually as high-res trimmed NURBS with crisp seam edges (color & transparency supported)");
                         if s_resp.clicked() && !is_surf {
                             opts.step_redecode_requested =
                                 Some(crate::viewers::model3d_viewer::StepMeshAlgorithm::SurfaceBased);
@@ -1823,7 +1823,7 @@ pub fn render_model3d_bottom_bar(
                         let m_resp = pill_button(ui, "MODEL BASED", is_mod, p);
                         track_tooltip(
                             &m_resp,
-                            "Shows step as closed triangular Mesh (Low res, color and alpha supported)",
+                            "Welds faces into a closed, watertight triangular solid mesh for fast viewing (color & transparency supported)",
                         );
                         if m_resp.clicked() && !is_mod {
                             opts.step_redecode_requested =

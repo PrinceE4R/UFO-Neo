@@ -1,5 +1,6 @@
 use crate::spring::{SpringF32, SpringVec2};
 use crate::theme::Palette;
+use crate::viewers::model3d_viewer::{resolve_nav_drag_action, NavDragAction, NavPreset3D};
 use crate::viewers::image_decode::{
     render_3d_equirectangular, tonemap_hdr_rgba, ChannelView, LoadedImage, ToneMapMode,
 };
@@ -76,6 +77,7 @@ pub struct ImageViewOptions {
     pub hdr_dragging: bool,
     pub hdr_refine_timer: f32,
     pub sphere_dirty: bool,
+    pub nav_preset: NavPreset3D,
 }
 
 impl Default for ImageViewOptions {
@@ -111,6 +113,7 @@ impl Default for ImageViewOptions {
             hdr_dragging: false,
             hdr_refine_timer: 0.0,
             sphere_dirty: true,
+            nav_preset: NavPreset3D::OpenSCAD,
         }
     }
 }
@@ -845,23 +848,113 @@ fn render_3d_viewport(
 ) {
     let dt = ui.ctx().input(|i| i.unstable_dt).clamp(0.001, 0.033);
 
-    // Drag to orbit 360° equirectangular sphere with crisp 1:1 tracking
-    if resp.dragged_by(egui::PointerButton::Primary) {
-        let delta = resp.drag_delta();
-        let next_yaw = opts.yaw_spring.value - delta.x * 0.0068;
-        let next_pitch = (opts.pitch_spring.value + delta.y * 0.0068).clamp(-1.48, 1.48);
-        opts.yaw_spring.snap(next_yaw);
-        opts.pitch_spring.snap(next_pitch);
-        opts.yaw = next_yaw;
-        opts.pitch = next_pitch;
-        opts.sphere_dirty = true;
+    // Unified 3D / HDRI 360° Navigation Presets (Blender, Godot Orbit/Fly, Maya, C4D, CAD, Touchpad)
+    let lmb = resp.dragged_by(egui::PointerButton::Primary);
+    let rmb = resp.dragged_by(egui::PointerButton::Secondary);
+    let mmb = resp.dragged_by(egui::PointerButton::Middle);
+    let wants_kb = ui.ctx().wants_keyboard_input();
+    let (shift, ctrl, alt, k1, k2, k3, w_down, s_down, a_down, d_down, sp_down, q_down, e_down) =
+        ui.ctx().input(|i| {
+            (
+                i.modifiers.shift,
+                i.modifiers.ctrl || i.modifiers.command,
+                i.modifiers.alt,
+                i.key_down(egui::Key::Num1),
+                i.key_down(egui::Key::Num2),
+                i.key_down(egui::Key::Num3),
+                i.key_down(egui::Key::W),
+                i.key_down(egui::Key::S),
+                i.key_down(egui::Key::A),
+                i.key_down(egui::Key::D),
+                i.key_down(egui::Key::Space),
+                i.key_down(egui::Key::Q),
+                i.key_down(egui::Key::E),
+            )
+        });
+
+    let drag_action = resolve_nav_drag_action(
+        opts.nav_preset,
+        lmb,
+        rmb,
+        mmb,
+        shift,
+        ctrl,
+        alt,
+        k1,
+        k2,
+        k3,
+    );
+    match drag_action {
+        NavDragAction::Orbit | NavDragAction::Pan => {
+            let delta = resp.drag_delta();
+            if delta.length_sq() > 0.0 {
+                let next_yaw = opts.yaw_spring.value - delta.x * 0.0068;
+                let next_pitch = (opts.pitch_spring.value + delta.y * 0.0068).clamp(-1.48, 1.48);
+                opts.yaw_spring.snap(next_yaw);
+                opts.pitch_spring.snap(next_pitch);
+                opts.yaw = next_yaw;
+                opts.pitch = next_pitch;
+                opts.sphere_dirty = true;
+            }
+        }
+        NavDragAction::Zoom | NavDragAction::ReverseZoom => {
+            let delta = resp.drag_delta();
+            let sign = if drag_action == NavDragAction::ReverseZoom { -1.0 } else { 1.0 };
+            if delta.y.abs() > 0.01 {
+                opts.fov_spring.target =
+                    (opts.fov_spring.target + sign * delta.y * 0.25).clamp(25.0, 120.0);
+                opts.sphere_dirty = true;
+            }
+        }
+        NavDragAction::None => {}
     }
 
-    // Scroll to adjust 3D FOV smoothly
+    // Fly Navigation in 3D / HDRI 360° view: WASD + Space/Ctrl + Right-Click look
+    let fly_allowed = !wants_kb
+        && (resp.hovered() || rmb)
+        && (opts.nav_preset == NavPreset3D::GodotFly || rmb);
+    if fly_allowed {
+        let boost = if shift { 2.2 } else { 1.0 };
+        let yaw_step = ((if d_down { 1.0_f32 } else { 0.0 }) - (if a_down { 1.0_f32 } else { 0.0 }))
+            * 1.45 * boost * dt;
+        let pitch_step = ((if sp_down || e_down { 1.0_f32 } else { 0.0 })
+            - (if ctrl || q_down { 1.0_f32 } else { 0.0 }))
+            * 1.25 * boost * dt;
+        let fov_step = ((if s_down { 1.0_f32 } else { 0.0 }) - (if w_down { 1.0_f32 } else { 0.0 }))
+            * 42.0 * boost * dt;
+        if yaw_step.abs() > 0.0 || pitch_step.abs() > 0.0 || fov_step.abs() > 0.0 {
+            let next_yaw = opts.yaw_spring.value + yaw_step;
+            let next_pitch = (opts.pitch_spring.value - pitch_step).clamp(-1.48, 1.48);
+            opts.yaw_spring.snap(next_yaw);
+            opts.pitch_spring.snap(next_pitch);
+            opts.yaw = next_yaw;
+            opts.pitch = next_pitch;
+            if fov_step.abs() > 0.0 {
+                opts.fov_spring.target = (opts.fov_spring.target + fov_step).clamp(25.0, 120.0);
+            }
+            opts.sphere_dirty = true;
+            ui.ctx().request_repaint();
+        }
+    }
+
+    // Scroll / Touchpad two-finger & pinch to adjust 3D FOV or orbit smoothly
     if resp.hovered() {
-        let scroll_y = ui.ctx().input(|i| i.raw_scroll_delta.y);
-        if scroll_y.abs() > 0.1 {
-            opts.fov_spring.target = (opts.fov_spring.target - scroll_y * 0.09).clamp(25.0, 120.0);
+        let (zoom_d, smooth_scroll) = ui.ctx().input(|i| (i.zoom_delta(), i.smooth_scroll_delta));
+        if (zoom_d - 1.0).abs() > 0.001 {
+            opts.fov_spring.target = (opts.fov_spring.target / zoom_d).clamp(25.0, 120.0);
+            opts.sphere_dirty = true;
+        } else if smooth_scroll.x.abs() > 0.1 {
+            let next_yaw = opts.yaw_spring.value - smooth_scroll.x * 0.0055;
+            let next_pitch = (opts.pitch_spring.value + smooth_scroll.y * 0.0055).clamp(-1.48, 1.48);
+            opts.yaw_spring.snap(next_yaw);
+            opts.pitch_spring.snap(next_pitch);
+            opts.yaw = next_yaw;
+            opts.pitch = next_pitch;
+            opts.sphere_dirty = true;
+        } else if smooth_scroll.y.abs() > 0.1 {
+            let rev = if opts.nav_preset == NavPreset3D::Creo { -1.0 } else { 1.0 };
+            opts.fov_spring.target =
+                (opts.fov_spring.target - rev * smooth_scroll.y * 0.09).clamp(25.0, 120.0);
             opts.sphere_dirty = true;
         }
     }
@@ -956,8 +1049,8 @@ fn render_3d_viewport(
     let yaw_deg = opts.yaw.to_degrees().rem_euclid(360.0);
     let pitch_deg = opts.pitch.to_degrees();
     let hud_text = format!(
-        "3D {} VIEW  //  YAW {:.0}°  PITCH {:+.0}°  FOV {:.0}°  ·  DRAG TO ORBIT",
-        opts.shape_3d.label(), yaw_deg, pitch_deg, opts.fov_deg
+        "3D {}  //  YAW {:.0}°  PITCH {:+.0}°  FOV {:.0}°  ·  {}",
+        opts.shape_3d.label(), yaw_deg, pitch_deg, opts.fov_deg, opts.nav_preset.short_hint()
     );
     let hud_rect = Rect::from_min_size(
         Pos2::new(canvas_rect.left() + 14.0, canvas_rect.top() + 14.0),

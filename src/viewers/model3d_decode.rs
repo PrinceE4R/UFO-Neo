@@ -93,6 +93,9 @@ pub struct SubMesh {
     pub morph_targets: Vec<Vec<[f32; 3]>>,
     /// glTF default morph weights.
     pub morph_weights: Vec<f32>,
+    /// Optional per-vertex surface/face ID (e.g., STEP B-Rep ADVANCED_FACE IDs).
+    /// Enables per-surface Random Color shading in STEP Surface Based mode.
+    pub surface_ids: Vec<u32>,
 }
 
 impl SubMesh {
@@ -1482,6 +1485,7 @@ pub(crate) fn decode_gltf(
                 morph_frames: Vec::new(),
                 morph_targets,
                 morph_weights,
+                surface_ids: Vec::new(),
             });
         }
     }

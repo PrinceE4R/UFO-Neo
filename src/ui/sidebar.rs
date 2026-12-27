@@ -7,7 +7,9 @@ use crate::theme::{
 use crate::viewers::image_decode::{ChannelView, LoadedImage, ToneMapMode};
 use crate::viewers::image_viewer::{Image3DShape, ImageViewOptions};
 use crate::viewers::model3d_decode::LoadedModel3D;
-use crate::viewers::model3d_viewer::{Model3DViewOptions, PreviewPrimitive3D, ShadingMode};
+use crate::viewers::model3d_viewer::{
+    ColorOverrideMode, Model3DViewOptions, NavPreset3D, PreviewPrimitive3D, ShadingMode,
+};
 use crate::viewers::audio_viewer::{AudioPlayer, LoopMode, VizStyle};
 use crate::viewers::media_probe::format_timecode;
 use crate::viewers::pdf_viewer::{LoadedPdf, PdfColorFilter, PdfViewOptions};
@@ -628,6 +630,24 @@ fn render_image_metadata_and_controls(
                 opts.sphere_dirty = true;
             }
         });
+        ui.add_space(6.0);
+        section_label(ui, "3D NAVIGATION", p);
+        ui.add_space(3.0);
+        egui::ComboBox::from_id_salt("ufo_img_3d_nav_preset")
+            .width((ui.available_width() - 4.0).max(160.0))
+            .selected_text(opts.nav_preset.label())
+            .show_ui(ui, |ui| {
+                for preset in NavPreset3D::ALL {
+                    ui.selectable_value(&mut opts.nav_preset, preset, preset.label());
+                }
+            });
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new(opts.nav_preset.short_hint())
+                .monospace()
+                .size(9.0)
+                .color(p.sidebar_muted),
+        );
     }
 
     if img.is_hdr() {
@@ -1510,7 +1530,7 @@ fn render_model3d_metadata_and_controls(
                 ui,
                 "SURFACE BASED",
                 is_surf,
-                "Shows Step as seperate surfaces (high res)",
+                "Renders each CAD surface individually as high-res trimmed NURBS with crisp seam edges (color & transparency supported)",
                 p,
             ) && !is_surf
             {
@@ -1523,7 +1543,7 @@ fn render_model3d_metadata_and_controls(
                 ui,
                 "MODEL BASED",
                 is_mod,
-                "Shows step as closed triangular Mesh (Low res, color and alpha supported)",
+                "Welds faces into a closed, watertight triangular solid mesh for fast viewing (color & transparency supported)",
                 p,
             ) && !is_mod
             {
@@ -1545,6 +1565,7 @@ fn render_model3d_metadata_and_controls(
             let tip = match mode {
                 ShadingMode::Textured => "LIT TEXTURED / VERTEX COLOR SHADING",
                 ShadingMode::Solid => "STUDIO CLAY SOLID SHADING",
+                ShadingMode::Zebra => "CAD CLASS-A ZEBRA CURVATURE & CONTINUITY ANALYZER",
                 ShadingMode::Wireframe => "WIREFRAME EDGE VIEW",
                 ShadingMode::XRay => "TRANSLUCENT X-RAY FRESNEL VIEW",
                 ShadingMode::Points => "VERTEX / SPLAT POINT CLOUD",
@@ -1557,6 +1578,81 @@ fn render_model3d_metadata_and_controls(
             }
         }
     });
+    ui.add_space(6.0);
+
+    // 1b. Color Override (Default / Theme / Custom / Random + Themed Palette & Zebra)
+    section_label(ui, "OBJECT COLOR & ZEBRA STYLE", p);
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+        for cmode in ColorOverrideMode::ALL {
+            let active = opts.color_override == cmode;
+            let tip = match cmode {
+                ColorOverrideMode::Default => "USE ORIGINAL MATERIAL / DEFAULT WHITE COLOR",
+                ColorOverrideMode::Theme => "OVERRIDE OBJECT WITH ACTIVE THEME ACCENT COLOR",
+                ColorOverrideMode::Custom => "OVERRIDE OBJECT WITH CUSTOM PICKED COLOR",
+                ColorOverrideMode::Random => "RANDOM COLORS PER CAD SURFACE (SURFACE VIEW), WHOLE OBJECT (MODEL VIEW), OR DISCONNECTED MESH (GLB/OBJ/FBX) · CLICK AGAIN TO RE-ROLL",
+            };
+            if sidebar_toggle_chip_tip(ui, cmode.label(), active, tip, p) {
+                if cmode == ColorOverrideMode::Random && opts.color_override == ColorOverrideMode::Random {
+                    opts.random_seed = opts.random_seed.wrapping_add(1);
+                } else {
+                    opts.color_override = cmode;
+                }
+                opts.dirty = true;
+                ui.ctx().request_repaint();
+            }
+        }
+        if sidebar_toggle_chip_tip(
+            ui,
+            if opts.themed_color_mode { "THEMED: ON" } else { "THEMED: OFF" },
+            opts.themed_color_mode,
+            "USE THEME COLOR SHADES FOR RANDOM COLORS & THEMED ZEBRA STRIPES",
+            p,
+        ) {
+            opts.themed_color_mode = !opts.themed_color_mode;
+            opts.dirty = true;
+            ui.ctx().request_repaint();
+        }
+    });
+    if opts.color_override == ColorOverrideMode::Custom {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("CUSTOM COLOR")
+                    .monospace()
+                    .size(10.0)
+                    .color(p.sidebar_fg),
+            );
+            if ui.color_edit_button_srgb(&mut opts.custom_color).changed() {
+                opts.dirty = true;
+                ui.ctx().request_repaint();
+            }
+        });
+    }
+    ui.add_space(6.0);
+
+    // 1c. 3D Navigation Presets (Blender, Godot Orbit/Fly, Maya, C4D, CAD, Touchpad)
+    section_label(ui, "3D NAVIGATION", p);
+    ui.add_space(4.0);
+    egui::ComboBox::from_id_salt("ufo_model3d_nav_preset")
+        .width((ui.available_width() - 4.0).max(160.0))
+        .selected_text(opts.nav_preset.label())
+        .show_ui(ui, |ui| {
+            for preset in NavPreset3D::ALL {
+                if ui.selectable_value(&mut opts.nav_preset, preset, preset.label()).changed() {
+                    opts.dirty = true;
+                    ui.ctx().request_repaint();
+                }
+            }
+        });
+    ui.add_space(2.0);
+    ui.label(
+        egui::RichText::new(opts.nav_preset.short_hint())
+            .monospace()
+            .size(9.0)
+            .color(p.sidebar_muted),
+    );
     ui.add_space(6.0);
 
     // Unified Skeleton Overlay toggle (view skeleton along with mesh!)

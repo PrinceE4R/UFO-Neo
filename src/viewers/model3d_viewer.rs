@@ -13,6 +13,7 @@ use eframe::egui::{
 pub enum ShadingMode {
     Textured,
     Solid,
+    Zebra,
     Wireframe,
     XRay,
     Points,
@@ -24,6 +25,7 @@ impl ShadingMode {
         match self {
             Self::Textured => "TEXTURED",
             Self::Solid => "SOLID",
+            Self::Zebra => "ZEBRA",
             Self::Wireframe => "WIREFRAME",
             Self::XRay => "X-RAY",
             Self::Points => "POINTS",
@@ -31,14 +33,540 @@ impl ShadingMode {
         }
     }
 
-    pub const ALL: [ShadingMode; 6] = [
+    pub const ALL: [ShadingMode; 7] = [
         ShadingMode::Textured,
         ShadingMode::Solid,
+        ShadingMode::Zebra,
         ShadingMode::Wireframe,
         ShadingMode::XRay,
         ShadingMode::Points,
         ShadingMode::SkeletonOnly,
     ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorOverrideMode {
+    #[default]
+    Default,
+    Theme,
+    Custom,
+    Random,
+}
+
+impl ColorOverrideMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "DEFAULT",
+            Self::Theme => "THEME",
+            Self::Custom => "CUSTOM",
+            Self::Random => "RANDOM",
+        }
+    }
+
+    pub const ALL: [ColorOverrideMode; 4] = [
+        ColorOverrideMode::Default,
+        ColorOverrideMode::Theme,
+        ColorOverrideMode::Custom,
+        ColorOverrideMode::Random,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NavPreset3D {
+    #[default]
+    OpenSCAD,
+    Blender,
+    GodotOrbit,
+    GodotFly,
+    Maya,
+    Cinema4D,
+    Fusion,
+    Onshape,
+    SolidWorks,
+    Creo,
+    Catia,
+    Nx,
+    Inventor,
+    Alias,
+    Tinkercad,
+    FreeCAD,
+    Hfss,
+    Touchpad,
+}
+
+impl NavPreset3D {
+    pub const ALL: [NavPreset3D; 18] = [
+        NavPreset3D::OpenSCAD,
+        NavPreset3D::Blender,
+        NavPreset3D::GodotOrbit,
+        NavPreset3D::GodotFly,
+        NavPreset3D::Maya,
+        NavPreset3D::Cinema4D,
+        NavPreset3D::Fusion,
+        NavPreset3D::Onshape,
+        NavPreset3D::SolidWorks,
+        NavPreset3D::Creo,
+        NavPreset3D::Catia,
+        NavPreset3D::Nx,
+        NavPreset3D::Inventor,
+        NavPreset3D::Alias,
+        NavPreset3D::Tinkercad,
+        NavPreset3D::FreeCAD,
+        NavPreset3D::Hfss,
+        NavPreset3D::Touchpad,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenSCAD => "OpenSCAD (Left-drag orbit)",
+            Self::Blender => "Blender (Middle orbit, Shift pan)",
+            Self::GodotOrbit => "Godot (Middle orbit, Shift pan)",
+            Self::GodotFly => "Godot / Fly (Right-click + WASD/Space/Ctrl)",
+            Self::Maya => "Maya (Alt mouse navigation)",
+            Self::Cinema4D => "Cinema 4D (Alt mouse + 1/2/3)",
+            Self::Fusion => "Fusion (Middle pan, Shift orbit)",
+            Self::Onshape => "Onshape (Right-drag orbit)",
+            Self::SolidWorks => "SolidWorks (Middle orbit, Shift zoom)",
+            Self::Creo => "Creo (Reverse middle-drag zoom)",
+            Self::Catia => "CATIA (Middle pan, two-button orbit)",
+            Self::Nx => "NX (Two-button pan and zoom)",
+            Self::Inventor => "Inventor (Middle pan, Ctrl zoom)",
+            Self::Alias => "Alias (Shift+Alt mouse navigation)",
+            Self::Tinkercad => "Tinkercad (Right orbit, Shift pan)",
+            Self::FreeCAD => "FreeCAD (Middle pan, Middle+button orbit)",
+            Self::Hfss => "HFSS (Alt+left pan)",
+            Self::Touchpad => "Touchpad",
+        }
+    }
+
+    pub fn short_hint(self) -> &'static str {
+        match self {
+            Self::OpenSCAD => "LMB ORBIT · RMB/MMB PAN · SCROLL ZOOM",
+            Self::Blender => "MMB ORBIT · SHIFT+MMB PAN · CTRL+MMB ZOOM",
+            Self::GodotOrbit => "MMB ORBIT · SHIFT+MMB PAN · RMB+WASD FLY",
+            Self::GodotFly => "RMB LOOK · WASD MOVE · SPACE UP · CTRL DOWN",
+            Self::Maya => "ALT+LMB ORBIT · ALT+MMB PAN · ALT+RMB ZOOM",
+            Self::Cinema4D => "ALT+MOUSE OR 1/2/3+LMB (PAN/ZOOM/ORBIT)",
+            Self::Fusion => "MMB PAN · SHIFT+MMB ORBIT · SCROLL ZOOM",
+            Self::Onshape => "RMB ORBIT · MMB PAN · SCROLL ZOOM",
+            Self::SolidWorks => "MMB ORBIT · SHIFT+MMB ZOOM · CTRL+MMB PAN",
+            Self::Creo => "MMB ORBIT · SHIFT+MMB PAN · CTRL+MMB REV-ZOOM",
+            Self::Catia => "MMB PAN · MMB+LMB/RMB ORBIT · SCROLL ZOOM",
+            Self::Nx => "MMB ORBIT · MMB+RMB PAN · MMB+LMB ZOOM",
+            Self::Inventor => "MMB PAN · SHIFT+MMB ORBIT · CTRL+MMB ZOOM",
+            Self::Alias => "SHIFT+ALT+LMB ORBIT · MMB PAN · RMB ZOOM",
+            Self::Tinkercad => "RMB ORBIT · SHIFT+RMB/MMB PAN · SCROLL ZOOM",
+            Self::FreeCAD => "MMB PAN · MMB+LMB/RMB ORBIT · SCROLL ZOOM",
+            Self::Hfss => "ALT+LMB PAN · MMB/ALT+RMB ORBIT · SCROLL ZOOM",
+            Self::Touchpad => "LMB/2-FINGER ORBIT · SHIFT PAN · PINCH ZOOM",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavDragAction {
+    None,
+    Orbit,
+    Pan,
+    Zoom,
+    ReverseZoom,
+}
+
+/// Resolve drag action (Orbit / Pan / Zoom) for the active 3D navigation preset.
+/// Shared by both the 3D Model Viewer and the Image / HDRI 3D 360° Viewer.
+pub fn resolve_nav_drag_action(
+    preset: NavPreset3D,
+    lmb: bool,
+    rmb: bool,
+    mmb: bool,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    key_1: bool,
+    key_2: bool,
+    key_3: bool,
+) -> NavDragAction {
+    if !lmb && !rmb && !mmb {
+        return NavDragAction::None;
+    }
+    match preset {
+        NavPreset3D::OpenSCAD => {
+            if lmb {
+                if shift || alt { NavDragAction::Pan } else { NavDragAction::Orbit }
+            } else {
+                NavDragAction::Pan
+            }
+        }
+        NavPreset3D::Blender => {
+            if mmb {
+                if ctrl {
+                    NavDragAction::Zoom
+                } else if shift {
+                    NavDragAction::Pan
+                } else {
+                    NavDragAction::Orbit
+                }
+            } else if alt && lmb {
+                if shift { NavDragAction::Pan } else { NavDragAction::Orbit }
+            } else {
+                NavDragAction::None
+            }
+        }
+        NavPreset3D::GodotOrbit => {
+            if rmb {
+                NavDragAction::Orbit
+            } else if mmb {
+                if ctrl {
+                    NavDragAction::Zoom
+                } else if shift {
+                    NavDragAction::Pan
+                } else {
+                    NavDragAction::Orbit
+                }
+            } else if alt && lmb {
+                NavDragAction::Orbit
+            } else {
+                NavDragAction::None
+            }
+        }
+        NavPreset3D::GodotFly => {
+            if rmb {
+                NavDragAction::Orbit
+            } else if mmb {
+                if shift { NavDragAction::Orbit } else { NavDragAction::Pan }
+            } else if lmb {
+                if shift { NavDragAction::Pan } else { NavDragAction::Orbit }
+            } else {
+                NavDragAction::None
+            }
+        }
+        NavPreset3D::Maya => {
+            if alt {
+                if lmb {
+                    NavDragAction::Orbit
+                } else if mmb {
+                    NavDragAction::Pan
+                } else if rmb {
+                    NavDragAction::Zoom
+                } else {
+                    NavDragAction::None
+                }
+            } else {
+                NavDragAction::None
+            }
+        }
+        NavPreset3D::Cinema4D => {
+            if lmb && key_1 {
+                NavDragAction::Pan
+            } else if lmb && key_2 {
+                NavDragAction::Zoom
+            } else if lmb && key_3 {
+                NavDragAction::Orbit
+            } else if alt {
+                if lmb {
+                    NavDragAction::Orbit
+                } else if mmb {
+                    NavDragAction::Pan
+                } else if rmb {
+                    NavDragAction::Zoom
+                } else {
+                    NavDragAction::None
+                }
+            } else {
+                NavDragAction::None
+            }
+        }
+        NavPreset3D::Fusion => {
+            if mmb {
+                if shift {
+                    NavDragAction::Orbit
+                } else if ctrl {
+                    NavDragAction::Zoom
+                } else {
+                    NavDragAction::Pan
+                }
+            } else {
+                NavDragAction::None
+            }
+        }
+        NavPreset3D::Onshape => {
+            if rmb {
+                if shift { NavDragAction::Zoom } else { NavDragAction::Orbit }
+            } else if mmb {
+                NavDragAction::Pan
+            } else {
+                NavDragAction::None
+            }
+        }
+        NavPreset3D::SolidWorks => {
+            if mmb {
+                if shift {
+                    NavDragAction::Zoom
+                } else if ctrl {
+                    NavDragAction::Pan
+                } else {
+                    NavDragAction::Orbit
+                }
+            } else {
+                NavDragAction::None
+            }
+        }
+        NavPreset3D::Creo => {
+            if mmb {
+                if ctrl {
+                    NavDragAction::ReverseZoom
+                } else if shift {
+                    NavDragAction::Pan
+                } else {
+                    NavDragAction::Orbit
+                }
+            } else {
+                NavDragAction::None
+            }
+        }
+        NavPreset3D::Catia => {
+            if mmb && (lmb || rmb) {
+                NavDragAction::Orbit
+            } else if mmb {
+                if ctrl { NavDragAction::Zoom } else { NavDragAction::Pan }
+            } else {
+                NavDragAction::None
+            }
+        }
+        NavPreset3D::Nx => {
+            if mmb && rmb {
+                NavDragAction::Pan
+            } else if mmb && lmb {
+                NavDragAction::Zoom
+            } else if mmb {
+                if shift {
+                    NavDragAction::Pan
+                } else if ctrl {
+                    NavDragAction::Zoom
+                } else {
+                    NavDragAction::Orbit
+                }
+            } else {
+                NavDragAction::None
+            }
+        }
+        NavPreset3D::Inventor => {
+            if mmb {
+                if ctrl {
+                    NavDragAction::Zoom
+                } else if shift {
+                    NavDragAction::Orbit
+                } else {
+                    NavDragAction::Pan
+                }
+            } else {
+                NavDragAction::None
+            }
+        }
+        NavPreset3D::Alias => {
+            if shift && alt {
+                if lmb {
+                    NavDragAction::Orbit
+                } else if mmb {
+                    NavDragAction::Pan
+                } else if rmb {
+                    NavDragAction::Zoom
+                } else {
+                    NavDragAction::None
+                }
+            } else {
+                NavDragAction::None
+            }
+        }
+        NavPreset3D::Tinkercad => {
+            if rmb {
+                if shift { NavDragAction::Pan } else { NavDragAction::Orbit }
+            } else if mmb {
+                NavDragAction::Pan
+            } else {
+                NavDragAction::None
+            }
+        }
+        NavPreset3D::FreeCAD => {
+            if mmb && (lmb || rmb) {
+                NavDragAction::Orbit
+            } else if mmb {
+                NavDragAction::Pan
+            } else if alt && lmb {
+                NavDragAction::Orbit
+            } else {
+                NavDragAction::None
+            }
+        }
+        NavPreset3D::Hfss => {
+            if alt && lmb {
+                if shift { NavDragAction::Zoom } else { NavDragAction::Pan }
+            } else if (alt && rmb) || mmb {
+                NavDragAction::Orbit
+            } else {
+                NavDragAction::None
+            }
+        }
+        NavPreset3D::Touchpad => {
+            if lmb {
+                if shift || alt { NavDragAction::Pan } else { NavDragAction::Orbit }
+            } else {
+                NavDragAction::Pan
+            }
+        }
+    }
+}
+
+/// Deterministic splitmix64 hash for crisp, well-separated random surface/island colors.
+#[inline]
+fn hash_u64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let h = h.rem_euclid(1.0) * 6.0;
+    let i = h.floor() as i32;
+    let f = h - i as f32;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - f * s);
+    let t = v * (1.0 - (1.0 - f) * s);
+    match i.rem_euclid(6) {
+        0 => [v, t, p],
+        1 => [q, v, p],
+        2 => [p, v, t],
+        3 => [p, q, v],
+        4 => [t, p, v],
+        _ => [v, p, q],
+    }
+}
+
+#[inline]
+fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d < 1e-6 {
+        0.0
+    } else if (max - r).abs() < 1e-6 {
+        ((g - b) / d).rem_euclid(6.0) / 6.0
+    } else if (max - g).abs() < 1e-6 {
+        ((b - r) / d + 2.0) / 6.0
+    } else {
+        ((r - g) / d + 4.0) / 6.0
+    };
+    let s = if max < 1e-6 { 0.0 } else { d / max };
+    (h, s, max)
+}
+
+/// Generate a distinct random color (full vivid spectrum OR harmonious shades of theme accent).
+pub(crate) fn compute_random_color_rgb(
+    seed: u64,
+    group_id: u64,
+    themed: bool,
+    accent: Color32,
+) -> [f32; 3] {
+    let h1 = hash_u64(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) ^ group_id.wrapping_mul(0x94D0_49BB_1331_11EB));
+    let h2 = hash_u64(h1 ^ 0x517C_C1B7_2722_0A95);
+    let u0 = ((h1 & 0xFFFF_FFFF) as f32) / (u32::MAX as f32);
+    let u1 = (((h1 >> 32) & 0xFFFF_FFFF) as f32) / (u32::MAX as f32);
+    let u2 = ((h2 & 0xFFFF_FFFF) as f32) / (u32::MAX as f32);
+
+    if themed {
+        let ar = accent.r() as f32 / 255.0;
+        let ag = accent.g() as f32 / 255.0;
+        let ab = accent.b() as f32 / 255.0;
+        let (ah, asat, aval) = rgb_to_hsv(ar, ag, ab);
+        // Harmonious shades/tints around the active theme accent
+        let hue = (ah + (u0 - 0.5) * 0.08).rem_euclid(1.0);
+        let sat = (asat * (0.45 + 0.55 * u1)).clamp(0.18, 0.96);
+        let val = (aval * (0.34 + 0.66 * u2) + 0.14 * u1).clamp(0.24, 0.98);
+        hsv_to_rgb(hue, sat, val)
+    } else {
+        // Golden-ratio distributed vibrant palette so adjacent surfaces/islands pop clearly
+        let hue = (u0 + (group_id as f32) * 0.618_034).rem_euclid(1.0);
+        let sat = 0.52 + 0.34 * u1;
+        let val = 0.62 + 0.32 * u2;
+        hsv_to_rgb(hue, sat, val)
+    }
+}
+
+/// Fast O(V + T) position-welded Union-Find to find disconnected mesh islands in GLB/OBJ/FBX/STL/etc.
+pub(crate) fn compute_mesh_island_ids(mesh: &SubMesh) -> Vec<u32> {
+    let n = mesh.positions.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut parent: Vec<u32> = (0..n as u32).collect();
+    fn find(parent: &mut [u32], mut x: u32) -> u32 {
+        while parent[x as usize] != x {
+            parent[x as usize] = parent[parent[x as usize] as usize];
+            x = parent[x as usize];
+        }
+        x
+    }
+    fn union(parent: &mut [u32], a: u32, b: u32) {
+        let ra = find(parent, a);
+        let rb = find(parent, b);
+        if ra != rb {
+            parent[rb as usize] = ra;
+        }
+    }
+
+    // 1. Union vertices sharing identical quantized 3D position (handles split normals / UV seams / STL)
+    let mut bmin = [f32::INFINITY; 3];
+    let mut bmax = [f32::NEG_INFINITY; 3];
+    for p in &mesh.positions {
+        for k in 0..3 {
+            if p[k].is_finite() {
+                if p[k] < bmin[k] { bmin[k] = p[k]; }
+                if p[k] > bmax[k] { bmax[k] = p[k]; }
+            }
+        }
+    }
+    let span = ((bmax[0] - bmin[0]).max(bmax[1] - bmin[1]).max(bmax[2] - bmin[2])).max(1e-4);
+    let q_scale = 20000.0 / span;
+    let mut pos_map: std::collections::HashMap<(i32, i32, i32), u32> =
+        std::collections::HashMap::with_capacity(n.min(65536));
+    for (i, p) in mesh.positions.iter().enumerate() {
+        let key = (
+            ((p[0] - bmin[0]) * q_scale).round() as i32,
+            ((p[1] - bmin[1]) * q_scale).round() as i32,
+            ((p[2] - bmin[2]) * q_scale).round() as i32,
+        );
+        if let Some(&first) = pos_map.get(&key) {
+            union(&mut parent, first, i as u32);
+        } else {
+            pos_map.insert(key, i as u32);
+        }
+    }
+
+    // 2. Union vertices connected by triangle edges
+    for tri in mesh.indices.chunks_exact(3) {
+        let (a, b, c) = (tri[0], tri[1], tri[2]);
+        if (a as usize) < n && (b as usize) < n && (c as usize) < n {
+            union(&mut parent, a, b);
+            union(&mut parent, b, c);
+        }
+    }
+
+    // 3. Compact root IDs sequentially (0, 1, 2, ...)
+    let mut root_to_id: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut next_id = 0u32;
+    let mut out = vec![0u32; n];
+    for i in 0..n {
+        let r = find(&mut parent, i as u32);
+        let id = *root_to_id.entry(r).or_insert_with(|| {
+            let cur = next_id;
+            next_id += 1;
+            cur
+        });
+        out[i] = id;
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +599,12 @@ pub enum StepMeshAlgorithm {
 
 pub struct Model3DViewOptions {
     pub shading: ShadingMode,
+    pub color_override: ColorOverrideMode,
+    pub themed_color_mode: bool,
+    pub custom_color: [u8; 3],
+    pub random_seed: u64,
+    pub nav_preset: NavPreset3D,
+    pub fly_offset: [f32; 3],
     pub orthographic: bool,
     pub show_grid: bool,
     pub show_skeleton: bool,
@@ -143,6 +677,12 @@ impl Default for Model3DViewOptions {
         let init_q = quat_from_yaw_pitch(0.55, 0.32);
         Self {
             shading: ShadingMode::Textured,
+            color_override: ColorOverrideMode::Default,
+            themed_color_mode: false,
+            custom_color: [235, 240, 246],
+            random_seed: 1,
+            nav_preset: NavPreset3D::OpenSCAD,
+            fly_offset: [0.0, 0.0, 0.0],
             orthographic: false,
             show_grid: true,
             show_skeleton: false,
@@ -226,6 +766,7 @@ impl Model3DViewOptions {
         self.dist_spring.target = 3.15;
         self.pan_x = 0.0;
         self.pan_y = 0.0;
+        self.fly_offset = [0.0, 0.0, 0.0];
         self.dirty = true;
     }
 
@@ -289,7 +830,7 @@ impl CameraBasis {
         let dir = normalize3(quat_rotate_vec3(q, [0.0, 0.0, 1.0]));
         let forward = scale3(dir, -1.0);
 
-        let target = add3(scale3(right, opts.pan_x), scale3(up, opts.pan_y));
+        let target = add3(opts.fly_offset, add3(scale3(right, opts.pan_x), scale3(up, opts.pan_y)));
         let eye = add3(target, scale3(dir, dist));
 
         Self {
@@ -386,25 +927,53 @@ pub fn render_model3d_viewer(
 
     let mut is_interacting = false;
     if !pointer_in_cube {
-        if resp.dragged_by(egui::PointerButton::Primary) {
-            let delta = resp.drag_delta();
-            let pan_mod = ui.ctx().input(|i| i.modifiers.shift || i.modifiers.alt);
-            if pan_mod {
-                let scale = opts.dist_spring.value * 0.0022;
-                opts.pan_x -= delta.x * scale;
-                opts.pan_y += delta.y * scale;
-                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-            } else {
+        let lmb = resp.dragged_by(egui::PointerButton::Primary);
+        let rmb = resp.dragged_by(egui::PointerButton::Secondary);
+        let mmb = resp.dragged_by(egui::PointerButton::Middle);
+        let wants_kb = ui.ctx().wants_keyboard_input();
+        let (shift, ctrl, alt, k1, k2, k3, w_down, s_down, a_down, d_down, sp_down, q_down, e_down) =
+            ui.ctx().input(|i| {
+                (
+                    i.modifiers.shift,
+                    i.modifiers.ctrl || i.modifiers.command,
+                    i.modifiers.alt,
+                    i.key_down(egui::Key::Num1),
+                    i.key_down(egui::Key::Num2),
+                    i.key_down(egui::Key::Num3),
+                    i.key_down(egui::Key::W),
+                    i.key_down(egui::Key::S),
+                    i.key_down(egui::Key::A),
+                    i.key_down(egui::Key::D),
+                    i.key_down(egui::Key::Space),
+                    i.key_down(egui::Key::Q),
+                    i.key_down(egui::Key::E),
+                )
+            });
+
+        let drag_action = resolve_nav_drag_action(
+            opts.nav_preset,
+            lmb,
+            rmb,
+            mmb,
+            shift,
+            ctrl,
+            alt,
+            k1,
+            k2,
+            k3,
+        );
+
+        match drag_action {
+            NavDragAction::Orbit => {
+                let delta = resp.drag_delta();
                 if !opts.orbit_active {
                     opts.begin_orbit_stroke();
                 }
-                // Blender-style infinite cursor wrap across viewport edges (ignore single-frame warp delta)
                 if opts.warp_skip_frames > 0 {
                     opts.warp_skip_frames -= 1;
                 } else if delta.length_sq() > 0.0 && delta.length() < 260.0 {
                     opts.apply_orbit_delta(delta.x, delta.y);
                 }
-
                 if let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
                     let margin = 8.0;
                     let min_x = canvas_rect.left() + margin;
@@ -414,46 +983,78 @@ pub fn render_model3d_viewer(
                     if max_x > min_x + 40.0 && max_y > min_y + 40.0 {
                         let mut wrapped = pos;
                         let mut did_wrap = false;
-                        if pos.x <= min_x {
-                            wrapped.x = max_x - 6.0;
-                            did_wrap = true;
-                        } else if pos.x >= max_x {
-                            wrapped.x = min_x + 6.0;
-                            did_wrap = true;
-                        }
-                        if pos.y <= min_y {
-                            wrapped.y = max_y - 6.0;
-                            did_wrap = true;
-                        } else if pos.y >= max_y {
-                            wrapped.y = min_y + 6.0;
-                            did_wrap = true;
-                        }
+                        if pos.x <= min_x { wrapped.x = max_x - 6.0; did_wrap = true; }
+                        else if pos.x >= max_x { wrapped.x = min_x + 6.0; did_wrap = true; }
+                        if pos.y <= min_y { wrapped.y = max_y - 6.0; did_wrap = true; }
+                        else if pos.y >= max_y { wrapped.y = min_y + 6.0; did_wrap = true; }
                         if did_wrap {
                             opts.warp_skip_frames = 2;
                             ui.ctx().send_viewport_cmd(egui::ViewportCommand::CursorPosition(wrapped));
                         }
                     }
                 }
+                is_interacting = true;
+                opts.dirty = true;
+                ui.ctx().request_repaint();
             }
-            is_interacting = true;
-            opts.dirty = true;
-            ui.ctx().request_repaint();
-        } else {
-            opts.orbit_active = false;
-            opts.warp_skip_frames = 0;
+            NavDragAction::Pan => {
+                opts.orbit_active = false;
+                opts.warp_skip_frames = 0;
+                let delta = resp.drag_delta();
+                let scale = opts.dist_spring.value * 0.0022;
+                opts.pan_x -= delta.x * scale;
+                opts.pan_y += delta.y * scale;
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                is_interacting = true;
+                opts.dirty = true;
+                ui.ctx().request_repaint();
+            }
+            NavDragAction::Zoom | NavDragAction::ReverseZoom => {
+                opts.orbit_active = false;
+                opts.warp_skip_frames = 0;
+                let delta = resp.drag_delta();
+                let sign = if drag_action == NavDragAction::ReverseZoom { -1.0 } else { 1.0 };
+                let factor = (1.0 + sign * delta.y * 0.0085).clamp(0.75, 1.35);
+                opts.dist_spring.target = (opts.dist_spring.target * factor).clamp(0.002, 5000.0);
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+                is_interacting = true;
+                opts.dirty = true;
+                ui.ctx().request_repaint();
+            }
+            NavDragAction::None => {
+                opts.orbit_active = false;
+                opts.warp_skip_frames = 0;
+            }
         }
-        if resp.dragged_by(egui::PointerButton::Secondary)
-            || resp.dragged_by(egui::PointerButton::Middle)
-        {
-            let delta = resp.drag_delta();
-            let scale = opts.dist_spring.value * 0.0022;
-            opts.pan_x -= delta.x * scale;
-            opts.pan_y += delta.y * scale;
-            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-            is_interacting = true;
-            opts.dirty = true;
-            ui.ctx().request_repaint();
+
+        // Game-Engine Fly Navigation: WASD + Space (Up) + Ctrl (Down) + Shift (Boost)
+        // Always active in GodotFly preset when viewport hovered, and in GodotOrbit/any preset while holding Right-Click!
+        let fly_allowed = !wants_kb
+            && (resp.hovered() || rmb)
+            && (opts.nav_preset == NavPreset3D::GodotFly || rmb);
+        if fly_allowed {
+            let fwd_in = (if w_down { 1.0_f32 } else { 0.0 }) - (if s_down { 1.0_f32 } else { 0.0 });
+            let right_in = (if d_down { 1.0_f32 } else { 0.0 }) - (if a_down { 1.0_f32 } else { 0.0 });
+            let up_in = (if sp_down || e_down { 1.0_f32 } else { 0.0 })
+                - (if ctrl || q_down { 1.0_f32 } else { 0.0 });
+            if fwd_in.abs() > 0.0 || right_in.abs() > 0.0 || up_in.abs() > 0.0 {
+                let q = normalize_quat(opts.orientation);
+                let right_v = normalize3(quat_rotate_vec3(q, [1.0, 0.0, 0.0]));
+                let fwd_v = scale3(normalize3(quat_rotate_vec3(q, [0.0, 0.0, 1.0])), -1.0);
+                let up_v = [0.0, 1.0, 0.0];
+                let boost = if shift { 2.6 } else { 1.0 };
+                let speed = (opts.dist_spring.value * 0.55).clamp(0.35, 40.0) * boost * dt;
+                let step = add3(
+                    add3(scale3(fwd_v, fwd_in * speed), scale3(right_v, right_in * speed)),
+                    scale3(up_v, up_in * speed),
+                );
+                opts.fly_offset = add3(opts.fly_offset, step);
+                is_interacting = true;
+                opts.dirty = true;
+                ui.ctx().request_repaint();
+            }
         }
+
         if resp.hovered() {
             let (zoom_d, smooth_scroll, shift_or_alt) = ui.ctx().input(|i| {
                 (
@@ -484,8 +1085,9 @@ pub fn render_model3d_viewer(
                 opts.dirty = true;
                 ui.ctx().request_repaint();
             } else if smooth_scroll.y.abs() > 0.1 {
-                // Vertical scroll wheel zoom
-                let factor = (1.0 - smooth_scroll.y * 0.0026).clamp(0.62, 1.55);
+                // Vertical scroll wheel zoom (reversed in Creo preset)
+                let rev = if opts.nav_preset == NavPreset3D::Creo { -1.0 } else { 1.0 };
+                let factor = (1.0 - rev * smooth_scroll.y * 0.0026).clamp(0.62, 1.55);
                 opts.dist_spring.target =
                     (opts.dist_spring.target * factor).clamp(0.002, 5000.0);
                 is_interacting = true;
@@ -985,7 +1587,7 @@ fn rasterize_scene(
                 && matches!(mat.alpha_mode, AlphaMode3D::Blend);
             let n_tris = mesh.indices.len() / 3;
 
-            if matches!(opts.shading, ShadingMode::Textured | ShadingMode::Solid) && !is_blend {
+            if matches!(opts.shading, ShadingMode::Textured | ShadingMode::Solid | ShadingMode::Zebra) && !is_blend {
                 // Collect visible opaque triangles for multi-threaded horizontal-band rasterization
                 let mut band_tris: Vec<(usize, i32, i32, (f32, f32, f32), (f32, f32, f32), (f32, f32, f32))> =
                     Vec::with_capacity(n_tris);
@@ -1294,6 +1896,26 @@ fn render_triangle_dispatch_band(
             return;
         }
         ShadingMode::Points | ShadingMode::SkeletonOnly => return,
+        ShadingMode::Zebra => {
+            let fnrm = tri_normal(world_pos[i0], world_pos[i1], world_pos[i2]);
+            let ndv = dot3(fnrm, cam.forward).abs();
+            let rx = cam.forward[0] - 2.0 * dot3(cam.forward, fnrm) * fnrm[0];
+            let ry = cam.forward[1] - 2.0 * dot3(cam.forward, fnrm) * fnrm[1];
+            let rz = cam.forward[2] - 2.0 * dot3(cam.forward, fnrm) * fnrm[2];
+            let stripe = (ry.atan2((rx * rx + rz * rz).sqrt()) * 22.0 + rx * 3.5).sin();
+            let band = ((stripe + 0.08) / 0.16).clamp(0.0, 1.0);
+            let zcol = if opts.themed_color_mode {
+                let r = (18.0 * (1.0 - band) + accent[0] as f32 * band).clamp(0.0, 255.0) as u8;
+                let g = (18.0 * (1.0 - band) + accent[1] as f32 * band).clamp(0.0, 255.0) as u8;
+                let b = (22.0 * (1.0 - band) + accent[2] as f32 * band).clamp(0.0, 255.0) as u8;
+                [r, g, b]
+            } else {
+                let v = (16.0 + 230.0 * band).clamp(0.0, 255.0) as u8;
+                [v, v, v]
+            };
+            rasterize_tri_xray(fb, w, h, p0, p1, p2, zcol, 0.88 + 0.12 * ndv);
+            return;
+        }
         ShadingMode::Textured | ShadingMode::Solid => {}
     }
 
@@ -2494,31 +3116,27 @@ fn render_viewcube_widget(ui: &mut Ui, panel_rect: Rect, opts: &mut Model3DViewO
         }
     }
 
-    // Milled seam grooves & borderless plate separation matching view_cube.rs
-    let seam_col = if p.is_dark {
-        Color32::from_rgb(0x10, 0x10, 0x10)
-    } else {
-        Color32::from_rgb(0xBB, 0xC1, 0xC9)
-    };
+    // Theme-adaptive milled seam grooves & plate shading derived from the active Palette
+    let seam_col = vc_lerp_color(p.bg_canvas, p.border_strong, if p.is_dark { 0.40 } else { 0.55 });
     let seam_stroke = Stroke::new(1.35_f32, seam_col);
 
     let (surf_lo, surf_hi, edge_lo, edge_hi, corner_lo, corner_hi) = if p.is_dark {
         (
-            Color32::from_rgb(0x22, 0x24, 0x28),
-            Color32::from_rgb(0x36, 0x39, 0x40),
-            Color32::from_rgb(0x1A, 0x1C, 0x20),
-            Color32::from_rgb(0x2A, 0x2D, 0x33),
-            Color32::from_rgb(0x16, 0x18, 0x1B),
-            Color32::from_rgb(0x24, 0x27, 0x2C),
+            vc_lerp_color(p.bg_surface, p.accent, 0.08),
+            vc_lerp_color(p.bg_surface_alt, p.accent, 0.22),
+            vc_lerp_color(p.bg_canvas, p.accent, 0.07),
+            vc_lerp_color(p.bg_surface, p.accent, 0.16),
+            vc_lerp_color(p.bg_canvas, p.bg_surface, 0.45),
+            vc_lerp_color(p.bg_surface, p.accent, 0.12),
         )
     } else {
         (
-            Color32::from_rgb(0xD8, 0xDC, 0xE2),
-            Color32::from_rgb(0xF0, 0xF2, 0xF6),
-            Color32::from_rgb(0xC6, 0xCC, 0xD4),
-            Color32::from_rgb(0xE0, 0xE4, 0xEA),
-            Color32::from_rgb(0xB8, 0xBE, 0xC8),
-            Color32::from_rgb(0xD2, 0xD7, 0xDF),
+            vc_lerp_color(p.bg_surface, p.accent, 0.10),
+            vc_lerp_color(p.bg_surface_alt, p.accent, 0.24),
+            vc_lerp_color(p.bg_surface, p.border_strong, 0.28),
+            vc_lerp_color(p.bg_surface, p.accent, 0.18),
+            vc_lerp_color(p.bg_surface, p.border_strong, 0.40),
+            vc_lerp_color(p.bg_surface, p.accent, 0.14),
         )
     };
 
@@ -2540,7 +3158,7 @@ fn render_viewcube_widget(ui: &mut Ui, panel_rect: Rect, opts: &mut Model3DViewO
             ViewCubeFacetKind::Edge => vc_lerp_color(edge_lo, edge_hi, shade),
             ViewCubeFacetKind::Corner => vc_lerp_color(corner_lo, corner_hi, shade),
         };
-        let with_active = vc_lerp_color(base_fill, surf_hi, active_t);
+        let with_active = vc_lerp_color(base_fill, p.accent, active_t * 0.36);
         let fill = vc_lerp_color(with_active, p.accent, hover_t);
 
         // Direct triangle-fan Mesh (zero epaint miter spikes on grazing bevel slivers)

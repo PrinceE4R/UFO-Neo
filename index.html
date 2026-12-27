@@ -1,0 +1,1736 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Universal File Opener — Neo</title>
+  <meta name="description" content="A Neo Version of my old UFO. Fast, lightweight native universal file viewer built in Rust and WGPU." />
+  <link rel="icon" type="image/svg+xml" href="assets/Logo.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Roboto+Mono:wght@400;500;700&family=Space+Grotesk:wght@400;500;600;700&family=Syne:wght@700;800&family=Zen+Dots&display=swap" rel="stylesheet" />
+  <style>
+    /* =====================================================================
+       UFO - NEO DESIGN SYSTEM (Two-Color Primary / Canvas Swiss Aesthetic)
+       ===================================================================== */
+    :root,
+    [data-theme="dark"] {
+      --bg-canvas: #070709;
+      --bg-surface: #0f1014;
+      --bg-surface-alt: #16181f;
+      --border-subtle: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.18);
+      --text-primary: #f1f2f6;
+      --text-secondary: #a2a6b3;
+      --text-muted: #656a78;
+      --accent: #c8fd04;
+      --accent-soft: rgba(200, 253, 4, 0.12);
+      --on-accent: #090a0c;
+      --shadow-card: 0 24px 70px rgba(0, 0, 0, 0.55);
+      --fade-bottom: linear-gradient(to bottom, rgba(7, 7, 9, 0), rgba(7, 7, 9, 0.96) 78%, #070709 100%);
+    }
+
+    [data-theme="light"] {
+      --bg-canvas: #f4efea;
+      --bg-surface: #ece4dc;
+      --bg-surface-alt: #e3d8ce;
+      --border-subtle: rgba(45, 24, 28, 0.10);
+      --border-strong: rgba(45, 24, 28, 0.24);
+      --text-primary: #211517;
+      --text-secondary: #5c464a;
+      --text-muted: #8a7377;
+      --accent: #6b3a42;
+      --accent-soft: rgba(107, 58, 66, 0.11);
+      --on-accent: #f8f3ef;
+      --shadow-card: 0 24px 60px rgba(45, 24, 28, 0.12);
+      --fade-bottom: linear-gradient(to bottom, rgba(244, 239, 234, 0), rgba(244, 239, 234, 0.96) 78%, #f4efea 100%);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; background: var(--bg-canvas); color: var(--text-primary); }
+
+    body {
+      font-family: "Space Grotesk", -apple-system, BlinkMacSystemFont, sans-serif;
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
+      transition: background 0.28s ease, color 0.28s ease;
+    }
+
+    .mono { font-family: "Roboto Mono", ui-monospace, monospace; }
+    .display { font-family: "Zen Dots", "Syne", sans-serif; letter-spacing: 0.04em; }
+    .syne { font-family: "Syne", sans-serif; }
+
+    /* Container with generous breathing room */
+    .wrap {
+      width: 100%;
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 0 clamp(24px, 5vw, 64px);
+    }
+
+    /* =====================================================================
+       FRAMELESS FLOATING TOPBAR
+       ===================================================================== */
+    .topbar {
+      position: fixed;
+      top: 18px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: min(1220px, calc(100% - 32px));
+      z-index: 100;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 10px 14px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--bg-surface) 84%, transparent);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border: 1px solid var(--border-strong);
+      box-shadow: 0 12px 40px rgba(0, 0, 0, 0.22);
+    }
+
+    .brand-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 7px 16px;
+      border-radius: 999px;
+      background: var(--accent);
+      color: var(--on-accent);
+      text-decoration: none;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      transition: transform 0.18s ease, filter 0.18s ease;
+    }
+    .brand-pill:hover { transform: translateY(-1px); filter: brightness(1.06); }
+    .brand-pill svg { width: 22px; height: auto; display: block; }
+    .brand-pill svg path { fill: var(--on-accent); }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .nav-links a {
+      text-decoration: none;
+      color: var(--text-secondary);
+      font-family: "Roboto Mono", monospace;
+      font-size: 11.5px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      padding: 7px 14px;
+      border-radius: 999px;
+      border: 1px solid transparent;
+      transition: all 0.18s ease;
+    }
+    .nav-links a:hover {
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+      background: var(--bg-surface-alt);
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .pill-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 16px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface-alt);
+      color: var(--text-primary);
+      font-family: "Roboto Mono", monospace;
+      font-size: 11px;
+      font-weight: 500;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      cursor: pointer;
+      text-decoration: none;
+      transition: all 0.18s ease;
+    }
+    .pill-btn:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .pill-btn .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--accent);
+      display: inline-block;
+    }
+
+    /* =====================================================================
+       SECTION RULES & TELEMETRY TAGS
+       ===================================================================== */
+    section {
+      padding: clamp(96px, 13vw, 172px) 0;
+    }
+
+    .section-head {
+      margin-bottom: clamp(48px, 7vw, 84px);
+    }
+
+    .rule-bar {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+    .rule-bar .line {
+      flex: 1;
+      height: 1px;
+      background: var(--border-strong);
+    }
+    .rule-bar .tag {
+      font-family: "Roboto Mono", monospace;
+      font-size: 11px;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+    }
+    .rule-bar .tag strong {
+      color: var(--accent);
+      font-weight: 700;
+    }
+
+    .section-title {
+      font-size: clamp(32px, 4.8vw, 60px);
+      line-height: 1.08;
+      letter-spacing: -0.02em;
+      margin-bottom: 18px;
+    }
+    .section-lead {
+      max-width: 680px;
+      font-size: clamp(16px, 1.5vw, 19px);
+      color: var(--text-secondary);
+    }
+
+    /* =====================================================================
+       HERO (HOME) — HUGE NEGATIVE SPACE & BIG CENTERED LOGO
+       ===================================================================== */
+    #home {
+      padding-top: clamp(160px, 18vw, 230px);
+      padding-bottom: clamp(96px, 12vw, 160px);
+      text-align: center;
+    }
+
+    .hero-logo-wrap {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: clamp(148px, 18vw, 224px);
+      height: clamp(112px, 14vw, 164px);
+      margin: 0 auto 44px;
+      border-radius: 36px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      box-shadow: 0 0 90px var(--accent-soft), var(--shadow-card);
+      position: relative;
+    }
+    .hero-logo-wrap svg {
+      width: 64%;
+      height: auto;
+      display: block;
+    }
+    .hero-logo-wrap svg path {
+      fill: var(--accent);
+    }
+
+    .hero-kicker {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 16px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface);
+      font-family: "Roboto Mono", monospace;
+      font-size: 11.5px;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--text-secondary);
+      margin-bottom: 28px;
+    }
+    .hero-kicker .badge {
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: var(--accent);
+      color: var(--on-accent);
+      font-weight: 700;
+    }
+
+    .hero-title {
+      font-size: clamp(36px, 6.2vw, 82px);
+      line-height: 1.02;
+      letter-spacing: 0.02em;
+      margin-bottom: 24px;
+    }
+
+    .hero-tagline {
+      font-size: clamp(20px, 2.5vw, 30px);
+      font-weight: 500;
+      color: var(--accent);
+      margin-bottom: 22px;
+      letter-spacing: -0.01em;
+    }
+
+    .hero-sub {
+      max-width: 660px;
+      margin: 0 auto 44px;
+      font-size: clamp(15.5px, 1.35vw, 18px);
+      color: var(--text-secondary);
+    }
+
+    .hero-cta-row {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 14px;
+      margin-bottom: 64px;
+    }
+
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 15px 30px;
+      border-radius: 999px;
+      background: var(--accent);
+      color: var(--on-accent);
+      text-decoration: none;
+      font-family: "Roboto Mono", monospace;
+      font-size: 12.5px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      border: 1px solid var(--accent);
+      transition: transform 0.18s ease, box-shadow 0.18s ease;
+    }
+    .btn-primary:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 14px 36px var(--accent-soft);
+    }
+
+    .btn-outline {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 15px 28px;
+      border-radius: 999px;
+      background: transparent;
+      color: var(--text-primary);
+      text-decoration: none;
+      font-family: "Roboto Mono", monospace;
+      font-size: 12.5px;
+      font-weight: 500;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      border: 1px solid var(--border-strong);
+      transition: all 0.18s ease;
+    }
+    .btn-outline:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: var(--bg-surface);
+    }
+
+    .telemetry-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 1px;
+      background: var(--border-subtle);
+      border: 1px solid var(--border-strong);
+      border-radius: 20px;
+      overflow: hidden;
+      margin: 0 auto 88px;
+      max-width: 980px;
+      text-align: left;
+    }
+    .telemetry-cell {
+      background: var(--bg-surface);
+      padding: 20px 22px;
+    }
+    .telemetry-cell .k {
+      font-family: "Roboto Mono", monospace;
+      font-size: 10px;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      margin-bottom: 6px;
+    }
+    .telemetry-cell .v {
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .hero-frame {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 10px;
+      border-radius: 24px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      box-shadow: var(--shadow-card);
+    }
+    .hero-frame img {
+      width: 100%;
+      display: block;
+      border-radius: 16px;
+      cursor: zoom-in;
+    }
+
+    /* =====================================================================
+       FEATURES & SCREENSHOTS
+       ===================================================================== */
+    .feature-stack {
+      display: flex;
+      flex-direction: column;
+      gap: clamp(72px, 10vw, 132px);
+    }
+
+    .feature-block {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.45fr);
+      gap: clamp(32px, 5vw, 68px);
+      align-items: start;
+    }
+    .feature-block.reverse {
+      grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+    }
+    .feature-block.reverse .feature-copy { order: 2; }
+    .feature-block.reverse .feature-media { order: 1; }
+
+    .feature-copy {
+      position: sticky;
+      top: 112px;
+    }
+    .feature-index {
+      font-family: "Roboto Mono", monospace;
+      font-size: 11px;
+      letter-spacing: 0.14em;
+      color: var(--accent);
+      margin-bottom: 14px;
+      display: inline-block;
+    }
+    .feature-copy h3 {
+      font-size: clamp(24px, 2.8vw, 36px);
+      line-height: 1.14;
+      margin-bottom: 16px;
+      letter-spacing: -0.02em;
+    }
+    .feature-copy p {
+      color: var(--text-secondary);
+      font-size: 16px;
+      margin-bottom: 22px;
+    }
+
+    .chip-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .chip {
+      font-family: "Roboto Mono", monospace;
+      font-size: 10.5px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      padding: 6px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+    }
+
+    .feature-media {
+      display: grid;
+      gap: 18px;
+    }
+    .media-grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .shot-card {
+      margin: 0;
+      padding: 8px;
+      border-radius: 18px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      transition: border-color 0.2s ease, transform 0.2s ease;
+    }
+    .shot-card:hover {
+      border-color: var(--accent);
+      transform: translateY(-2px);
+    }
+    .shot-card img {
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      object-fit: cover;
+      border-radius: 12px;
+      display: block;
+      cursor: zoom-in;
+      background: var(--bg-canvas);
+    }
+    .shot-card figcaption {
+      padding: 10px 8px 4px;
+      font-family: "Roboto Mono", monospace;
+      font-size: 11px;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    /* Engineering Scope & Honest Notes */
+    .notes-grid {
+      margin-top: clamp(72px, 9vw, 120px);
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 20px;
+    }
+    .note-card {
+      padding: 28px;
+      border-radius: 20px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+    }
+    .note-card .tag {
+      font-family: "Roboto Mono", monospace;
+      font-size: 10.5px;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin-bottom: 12px;
+      display: block;
+    }
+    .note-card h4 {
+      font-size: 19px;
+      margin-bottom: 10px;
+    }
+    .note-card p {
+      color: var(--text-secondary);
+      font-size: 14.5px;
+    }
+
+    /* =====================================================================
+       FORMATS SUPPORTED (3-COLUMN COLLAPSIBLE TABLE)
+       ===================================================================== */
+    .key-legend {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px 24px;
+      padding: 22px 26px;
+      border-radius: 18px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      margin-bottom: 28px;
+    }
+    .key-item {
+      display: flex;
+      align-items: baseline;
+      gap: 12px;
+      font-size: 14px;
+      color: var(--text-secondary);
+    }
+    .key-item .sym {
+      font-size: 16px;
+      flex-shrink: 0;
+    }
+    .key-item strong {
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    .format-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 14px;
+      margin-bottom: 24px;
+    }
+    .format-search {
+      flex: 1 1 260px;
+      max-width: 380px;
+      padding: 12px 18px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      font-family: "Roboto Mono", monospace;
+      font-size: 13px;
+      outline: none;
+      transition: border-color 0.18s ease;
+    }
+    .format-search:focus { border-color: var(--accent); }
+
+    .filter-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .filter-pill {
+      padding: 8px 14px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      font-family: "Roboto Mono", monospace;
+      font-size: 11.5px;
+      cursor: pointer;
+      transition: all 0.16s ease;
+    }
+    .filter-pill.active,
+    .filter-pill:hover {
+      background: var(--accent);
+      color: var(--on-accent);
+      border-color: var(--accent);
+      font-weight: 700;
+    }
+
+    .formats-shell {
+      position: relative;
+      border-radius: 22px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface);
+      overflow: hidden;
+    }
+
+    .formats-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
+    .fmt-cell {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 13px 22px;
+      border-bottom: 1px solid var(--border-subtle);
+      border-right: 1px solid var(--border-subtle);
+      font-family: "Roboto Mono", monospace;
+      font-size: 13.5px;
+      transition: background 0.14s ease;
+    }
+    .fmt-cell:hover {
+      background: var(--bg-surface-alt);
+    }
+    .fmt-cell .ext {
+      color: var(--text-primary);
+      font-weight: 500;
+    }
+    .fmt-cell .st {
+      font-size: 15px;
+    }
+
+    .formats-shell.collapsed::after {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: 110px;
+      background: var(--fade-bottom);
+      pointer-events: none;
+    }
+
+    .formats-footer {
+      display: flex;
+      justify-content: center;
+      margin-top: 26px;
+    }
+
+    /* =====================================================================
+       DOWNLOAD SECTION (LIVE GITHUB RELEASES)
+       ===================================================================== */
+    .release-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 14px;
+      padding: 18px 24px;
+      border-radius: 18px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      margin-bottom: 28px;
+      font-family: "Roboto Mono", monospace;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+    }
+    .release-meta strong { color: var(--accent); }
+
+    .dl-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 20px;
+    }
+
+    .dl-card {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 22px;
+      padding: 28px;
+      border-radius: 22px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      transition: border-color 0.2s ease, transform 0.2s ease;
+    }
+    .dl-card.available:hover {
+      border-color: var(--accent);
+      transform: translateY(-3px);
+    }
+    .dl-card.soon {
+      opacity: 0.68;
+      border-style: dashed;
+    }
+
+    .dl-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .dl-os {
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .dl-arch {
+      font-family: "Roboto Mono", monospace;
+      font-size: 10.5px;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      color: var(--text-muted);
+    }
+    .dl-file {
+      font-family: "Roboto Mono", monospace;
+      font-size: 12px;
+      color: var(--text-secondary);
+      word-break: break-all;
+    }
+
+    .dl-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      width: 100%;
+      padding: 13px 18px;
+      border-radius: 999px;
+      background: var(--accent);
+      color: var(--on-accent);
+      text-decoration: none;
+      font-family: "Roboto Mono", monospace;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      transition: filter 0.18s ease;
+    }
+    .dl-btn:hover { filter: brightness(1.06); }
+
+    .dl-btn.disabled {
+      background: var(--bg-surface-alt);
+      color: var(--text-muted);
+      border: 1px solid var(--border-subtle);
+      pointer-events: none;
+    }
+
+    /* =====================================================================
+       FOOTER & LIGHTBOX
+       ===================================================================== */
+    footer {
+      border-top: 1px solid var(--border-subtle);
+      padding: 56px 0 72px;
+      font-family: "Roboto Mono", monospace;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .footer-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 16px;
+    }
+    .footer-inner a {
+      color: var(--text-secondary);
+      text-decoration: none;
+    }
+    .footer-inner a:hover { color: var(--accent); }
+
+    .lightbox {
+      position: fixed;
+      inset: 0;
+      z-index: 999;
+      background: rgba(5, 5, 8, 0.92);
+      backdrop-filter: blur(12px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      padding: 28px;
+      gap: 16px;
+    }
+    .lightbox.open { display: flex; }
+    .lightbox img {
+      max-width: min(1320px, 94vw);
+      max-height: 82vh;
+      border-radius: 16px;
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      box-shadow: 0 30px 90px rgba(0, 0, 0, 0.7);
+    }
+    .lightbox-bar {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      color: #e4e6ee;
+      font-family: "Roboto Mono", monospace;
+      font-size: 12.5px;
+    }
+    .lightbox-bar button {
+      background: rgba(255, 255, 255, 0.1);
+      color: #fff;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      border-radius: 999px;
+      padding: 7px 15px;
+      font-family: "Roboto Mono", monospace;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .lightbox-bar button:hover {
+      background: var(--accent);
+      color: var(--on-accent);
+      border-color: var(--accent);
+    }
+
+    /* =====================================================================
+       RESPONSIVE
+       ===================================================================== */
+    @media (max-width: 980px) {
+      .nav-links { display: none; }
+      .telemetry-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .feature-block,
+      .feature-block.reverse { grid-template-columns: 1fr; }
+      .feature-block.reverse .feature-copy,
+      .feature-block.reverse .feature-media { order: initial; }
+      .feature-copy { position: static; }
+      .notes-grid { grid-template-columns: 1fr; }
+      .formats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .dl-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .key-legend { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 620px) {
+      .media-grid-2 { grid-template-columns: 1fr; }
+      .formats-grid { grid-template-columns: 1fr; }
+      .dl-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- FRAMELESS FLOATING TOPBAR -->
+  <header class="topbar">
+    <a href="#home" class="brand-pill">
+      <svg viewBox="0 0 56.676 32.597" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <path d="M23.569 0.798C26.827 -0.564 31.844 -0.155 35.996 1.812C39.252 3.353 41.359 5.717 41.856 7.64C35.604 4.705 28.321 2.76 21.443 2.191C21.935 1.684 22.654 1.181 23.569 0.798ZM31.85 4.374C35.358 5.314 38.784 6.559 41.938 8.059C43.149 8.635 44.319 9.249 45.439 9.897C53.512 14.569 57.712 20.332 56.458 25.014C55.203 29.697 48.684 32.587 39.357 32.597C38.963 32.598 38.567 32.593 38.169 32.583C39.032 32.075 39.596 31.424 39.802 30.655C40.36 28.572 38.21 25.933 34.16 23.732C32.136 22.632 29.791 21.724 27.376 21.077L27.374 21.077L27.373 21.076C24.958 20.429 22.473 20.043 20.17 19.983C15.563 19.865 12.381 21.075 11.822 23.158C11.616 23.927 11.78 24.773 12.273 25.644C11.923 25.454 11.578 25.26 11.237 25.063C3.164 20.39 -1.036 14.627 0.219 9.945C1.474 5.263 7.992 2.372 17.32 2.362C18.58 2.361 19.865 2.412 21.166 2.513C24.68 2.787 28.307 3.424 31.85 4.374ZM17.206 22.141C20.447 21.596 25.714 22.416 30.251 24.172C34.789 25.928 37.566 28.22 37.129 29.85C36.692 31.48 33.141 32.077 28.334 31.328C23.526 30.58 18.555 28.656 16.021 26.564C13.486 24.472 13.965 22.686 17.206 22.141Z" fill-rule="evenodd"/>
+      </svg>
+      <span>UFO — NEO</span>
+    </a>
+
+    <nav class="nav-links" aria-label="Primary">
+      <a href="#home">Home</a>
+      <a href="#features">Features</a>
+      <a href="#formats">Formats</a>
+      <a href="#download">Download</a>
+    </nav>
+
+    <div class="topbar-actions">
+      <button id="themeToggle" class="pill-btn" type="button" aria-label="Toggle color theme">
+        <span class="dot"></span>
+        <span id="themeLabel">THEME</span>
+      </button>
+      <a id="navGithubLink" class="pill-btn" href="https://github.com/Prince-E4R/UniversalFileOpener-Neo" target="_blank" rel="noopener">
+        GITHUB ↗
+      </a>
+    </div>
+  </header>
+
+  <!-- =====================================================================
+       01 // HOME
+       ===================================================================== -->
+  <section id="home">
+    <div class="wrap">
+      <div class="hero-logo-wrap" aria-hidden="true">
+        <svg viewBox="0 0 56.676 32.597" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <path d="M23.569 0.798C26.827 -0.564 31.844 -0.155 35.996 1.812C39.252 3.353 41.359 5.717 41.856 7.64C35.604 4.705 28.321 2.76 21.443 2.191C21.935 1.684 22.654 1.181 23.569 0.798ZM31.85 4.374C35.358 5.314 38.784 6.559 41.938 8.059C43.149 8.635 44.319 9.249 45.439 9.897C53.512 14.569 57.712 20.332 56.458 25.014C55.203 29.697 48.684 32.587 39.357 32.597C38.963 32.598 38.567 32.593 38.169 32.583C39.032 32.075 39.596 31.424 39.802 30.655C40.36 28.572 38.21 25.933 34.16 23.732C32.136 22.632 29.791 21.724 27.376 21.077L27.374 21.077L27.373 21.076C24.958 20.429 22.473 20.043 20.17 19.983C15.563 19.865 12.381 21.075 11.822 23.158C11.616 23.927 11.78 24.773 12.273 25.644C11.923 25.454 11.578 25.26 11.237 25.063C3.164 20.39 -1.036 14.627 0.219 9.945C1.474 5.263 7.992 2.372 17.32 2.362C18.58 2.361 19.865 2.412 21.166 2.513C24.68 2.787 28.307 3.424 31.85 4.374ZM17.206 22.141C20.447 21.596 25.714 22.416 30.251 24.172C34.789 25.928 37.566 28.22 37.129 29.85C36.692 31.48 33.141 32.077 28.334 31.328C23.526 30.58 18.555 28.656 16.021 26.564C13.486 24.472 13.965 22.686 17.206 22.141Z" fill-rule="evenodd"/>
+        </svg>
+      </div>
+
+      <div class="hero-kicker">
+        <span class="badge" id="heroVersionBadge">v27.1</span>
+        <span>NATIVE RUST + WGPU UNIVERSAL VIEWER</span>
+      </div>
+
+      <h1 class="hero-title display">UNIVERSAL FILE OPENER</h1>
+      <p class="hero-tagline">A Neo Version of my old UFO.</p>
+      <p class="hero-sub">
+        Drop almost any file into one fast, frameless desktop window — 3D &amp; CAD models, video with live GPU CRT shaders,
+        audio spectrums, typography, archives, code, or Office decks — rendered natively without Electron bloat.
+      </p>
+
+      <div class="hero-cta-row">
+        <a href="#download" class="btn-primary">DOWNLOAD LATEST ↓</a>
+        <a href="#formats" class="btn-outline">SUPPORTED FORMATS</a>
+      </div>
+
+      <div class="telemetry-strip">
+        <div class="telemetry-cell">
+          <div class="k">[01] BUILD FOOTPRINT</div>
+          <div class="v">&lt; 4 GB Build Size</div>
+        </div>
+        <div class="telemetry-cell">
+          <div class="k">[02] ENGINE</div>
+          <div class="v">Rust · egui · WGPU</div>
+        </div>
+        <div class="telemetry-cell">
+          <div class="k">[03] DESIGN SCOPE</div>
+          <div class="v">Pure Viewer (Read-Only)</div>
+        </div>
+        <div class="telemetry-cell">
+          <div class="k">[04] DETECTION</div>
+          <div class="v" id="heroFormatCount">100+ Listed Formats</div>
+        </div>
+      </div>
+
+      <div class="hero-frame">
+        <img id="heroPreviewImg" src="assets/screenshots/landing-dark.png" alt="UFO Neo landing interface" data-caption="UFO - Neo Landing Screen — Open Anything" />
+      </div>
+    </div>
+  </section>
+
+  <!-- =====================================================================
+       02 // FEATURES & SCREENSHOTS
+       ===================================================================== -->
+  <section id="features">
+    <div class="wrap">
+      <div class="section-head">
+        <div class="rule-bar">
+          <span class="tag"><strong>[01]</strong> FEATURES &amp; SCREENSHOTS</span>
+          <span class="line"></span>
+          <span class="tag">LIVE CAPTURES</span>
+        </div>
+        <h2 class="section-title syne">Built to inspect everything.<br />Styled like precision hardware.</h2>
+        <p class="section-lead">
+          Every viewer shares the same two-color Primary / Canvas aesthetic, frameless window chrome, and spring-driven feel. Click any screenshot to inspect full-size.
+        </p>
+      </div>
+
+      <div class="feature-stack">
+
+        <!-- Feature 1: 3D & CAD -->
+        <div class="feature-block">
+          <div class="feature-copy">
+            <span class="feature-index">[ 01 // 3D &amp; CAD ENGINE ]</span>
+            <h3 class="syne">Dual STEP CAD, Gaussian Splats &amp; 18 Navigation Presets</h3>
+            <p>
+              Switch between <strong>Surface Based</strong> high-res B-Rep surfaces and <strong>Model Based</strong> closed meshes on STEP files — with AP214/AP242 color &amp; transparency, Class-A Zebra curvature stripes, per-surface/island Random Color, Theme/Custom overrides, Skeleton Overlay, and a theme-adaptive ViewCube. Navigate with Blender, Godot Orbit/Fly (WASD + Space + Ctrl + Right-Click), Maya, Cinema 4D, Fusion, SolidWorks, or Touchpad presets.
+            </p>
+            <div class="chip-row">
+              <span class="chip">STEP B-Rep</span>
+              <span class="chip">Zebra Analyzer</span>
+              <span class="chip">Gaussian Splats</span>
+              <span class="chip">18 Nav Presets</span>
+              <span class="chip">MSAA 4× WGPU</span>
+            </div>
+          </div>
+          <div class="feature-media">
+            <figure class="shot-card">
+              <img src="assets/screenshots/step-split-view.png" alt="STEP 3D CAD split view" data-caption="STEP CAD Viewer — Dual Surface-Based &amp; Model-Based B-Rep Rendering" />
+              <figcaption><span>step-split-view.png</span><span>[CAD / STEP]</span></figcaption>
+            </figure>
+            <figure class="shot-card">
+              <img src="assets/screenshots/gaussian-splat.png" alt="3D Gaussian Splat viewer" data-caption="3D Gaussian Splat Viewer with Theme-Adaptive Canvas" />
+              <figcaption><span>gaussian-splat.png</span><span>[3D / SPLAT]</span></figcaption>
+            </figure>
+          </div>
+        </div>
+
+        <!-- Feature 2: Video & GPU CRT Shaders -->
+        <div class="feature-block reverse">
+          <div class="feature-copy">
+            <span class="feature-index">[ 02 // VIDEO &amp; GPU CRT SHADERS ]</span>
+            <h3 class="syne">Crisp Video Playback with Real-Time WGPU CRT &amp; CCTV Filters</h3>
+            <p>
+              Play MP4, MKV, and more cleanly — or switch on hardware-accelerated curved CRT scanlines, edge chromatic aberration, phosphor bloom, and CCTV overlays running directly on the GPU for low CPU overhead, both windowed and in true <code>F11</code> fullscreen.
+            </p>
+            <div class="chip-row">
+              <span class="chip">WGPU CRT Shader</span>
+              <span class="chip">Low CPU Usage</span>
+              <span class="chip">F11 Fullscreen</span>
+              <span class="chip">Curvature &amp; Bloom</span>
+            </div>
+          </div>
+          <div class="feature-media">
+            <figure class="shot-card">
+              <img src="assets/screenshots/fullscreen-crt-car.png" alt="Fullscreen CRT shader rally car" data-caption="Fullscreen Curved CRT Video Playback" />
+              <figcaption><span>fullscreen-crt-car.png</span><span>[CRT / FULLSCREEN]</span></figcaption>
+            </figure>
+            <div class="media-grid-2">
+              <figure class="shot-card">
+                <img src="assets/screenshots/normal-crt.png" alt="Normal CRT video playback" data-caption="Curved CRT Scanlines &amp; Phosphor Vignette" />
+                <figcaption><span>normal-crt.png</span><span>[CRT]</span></figcaption>
+              </figure>
+              <figure class="shot-card">
+                <img src="assets/screenshots/alien-crt.png" alt="Alien CRT cyan theme" data-caption="Custom Cyan Theme + Live CRT Filter" />
+                <figcaption><span>alien-crt.png</span><span>[CRT / CYAN]</span></figcaption>
+              </figure>
+              <figure class="shot-card">
+                <img src="assets/screenshots/fullscreen-crt.png" alt="Fullscreen CRT snow scene" data-caption="Fullscreen CRT Mode — Snow Ridge" />
+                <figcaption><span>fullscreen-crt.png</span><span>[CRT]</span></figcaption>
+              </figure>
+              <figure class="shot-card">
+                <img src="assets/screenshots/waterfall-video-normal.png" alt="Standard video playback" data-caption="Clean Standard Video Playback with Telemetry Sidebar" />
+                <figcaption><span>waterfall-video-normal.png</span><span>[VIDEO]</span></figcaption>
+              </figure>
+            </div>
+          </div>
+        </div>
+
+        <!-- Feature 3: Audio, Images & Vectors -->
+        <div class="feature-block">
+          <div class="feature-copy">
+            <span class="feature-index">[ 03 // AUDIO, RASTER &amp; VECTOR ]</span>
+            <h3 class="syne">Live Audio Spectrums, High-Res Images &amp; 360° HDRI</h3>
+            <p>
+              Listen to MP3, WAV, and M4A with a real-time frequency visualizer, zoom smoothly across raster and vector art with pixel-level inspection, or switch images and HDRIs into interactive 3D / 360° equirectangular projection with full navigation presets.
+            </p>
+            <div class="chip-row">
+              <span class="chip">Live Spectrum</span>
+              <span class="chip">360° HDRI Sphere</span>
+              <span class="chip">SVG / Vector</span>
+              <span class="chip">Pixel Inspector</span>
+            </div>
+          </div>
+          <div class="feature-media">
+            <figure class="shot-card">
+              <img src="assets/screenshots/audio.png" alt="Audio spectrum visualizer" data-caption="Native Audio Player with Live Frequency Visualizer" />
+              <figcaption><span>audio.png</span><span>[AUDIO]</span></figcaption>
+            </figure>
+            <div class="media-grid-2">
+              <figure class="shot-card">
+                <img src="assets/screenshots/image-viewer.png" alt="Image viewer" data-caption="High-Resolution Image Viewer with Minimap &amp; Inspector" />
+                <figcaption><span>image-viewer.png</span><span>[IMAGE]</span></figcaption>
+              </figure>
+              <figure class="shot-card">
+                <img src="assets/screenshots/communist-c.png" alt="Vector viewer red theme" data-caption="Crisp Vector Rendering with Crimson Theme" />
+                <figcaption><span>communist-c.png</span><span>[VECTOR]</span></figcaption>
+              </figure>
+            </div>
+          </div>
+        </div>
+
+        <!-- Feature 4: Typography & Office -->
+        <div class="feature-block reverse">
+          <div class="feature-copy">
+            <span class="feature-index">[ 04 // TYPOGRAPHY &amp; DOCUMENTS ]</span>
+            <h3 class="syne">Font Glyph Anatomy &amp; Theme-Adapted Office Decks</h3>
+            <p>
+              Inspect every glyph, metric, and specimen inside <code>.ttf</code> and <code>.otf</code> fonts, read PDFs natively, and open Word, Excel, and PowerPoint files that harmonize right into your active UFO - Neo color theme.
+            </p>
+            <div class="chip-row">
+              <span class="chip">Glyph Metrics</span>
+              <span class="chip">Native PDF</span>
+              <span class="chip">Themed PPTX</span>
+              <span class="chip">DOCX / XLSX</span>
+            </div>
+          </div>
+          <div class="feature-media">
+            <div class="media-grid-2">
+              <figure class="shot-card">
+                <img src="assets/screenshots/font-viewer.png" alt="Font glyph grid viewer" data-caption="Complete Font Glyph Grid &amp; Specimen Viewer" />
+                <figcaption><span>font-viewer.png</span><span>[FONT GRID]</span></figcaption>
+              </figure>
+              <figure class="shot-card">
+                <img src="assets/screenshots/font-glyph-typography.png" alt="Font glyph typography metrics" data-caption="Individual Glyph Anatomy &amp; Metrics Inspector" />
+                <figcaption><span>font-glyph-typography.png</span><span>[TYPOGRAPHY]</span></figcaption>
+              </figure>
+            </div>
+            <figure class="shot-card">
+              <img src="assets/screenshots/themed-powerpoint.png" alt="Themed PowerPoint slide viewer" data-caption="PowerPoint (.pptx) Presentation Adapted to Active Theme" />
+              <figcaption><span>themed-powerpoint.png</span><span>[OFFICE / PPTX]</span></figcaption>
+            </figure>
+          </div>
+        </div>
+
+        <!-- Feature 5: Multi-Window & Adaptive Themes -->
+        <div class="feature-block">
+          <div class="feature-copy">
+            <span class="feature-index">[ 05 // MULTI-WINDOW &amp; TWO-COLOR THEMES ]</span>
+            <h3 class="syne">Tear-Off Windows &amp; Instant Light / Dark Re-Theming</h3>
+            <p>
+              Break tabs out into independent frameless windows for side-by-side comparisons, drag the floating Themes &amp; Fonts dialog anywhere on screen, and swap between high-contrast dark, warm editorial light, or any custom two-color palette in one click.
+            </p>
+            <div class="chip-row">
+              <span class="chip">Tear-Off Windows</span>
+              <span class="chip">Custom Fonts</span>
+              <span class="chip">Dark &amp; Light</span>
+              <span class="chip">Archive Explorer</span>
+            </div>
+          </div>
+          <div class="feature-media">
+            <figure class="shot-card">
+              <img src="assets/screenshots/window-break.png" alt="Multi-window tear-off workflow" data-caption="Multi-Window Tear-Off Workflow with Independent Themes" />
+              <figcaption><span>window-break.png</span><span>[MULTI-WINDOW]</span></figcaption>
+            </figure>
+            <div class="media-grid-2">
+              <figure class="shot-card">
+                <img src="assets/screenshots/landing-dark.png" alt="Dark theme landing" data-caption="Signature Obsidian + Acid-Lime Dark Theme" />
+                <figcaption><span>landing-dark.png</span><span>[DARK THEME]</span></figcaption>
+              </figure>
+              <figure class="shot-card">
+                <img src="assets/screenshots/landing-light.png" alt="Light theme landing" data-caption="Warm Paper + Burgundy Light Theme" />
+                <figcaption><span>landing-light.png</span><span>[LIGHT THEME]</span></figcaption>
+              </figure>
+            </div>
+          </div>
+        </div>
+
+      </div>
+
+      <!-- Honest Scope & Engineering Notes -->
+      <div class="notes-grid">
+        <div class="note-card">
+          <span class="tag">[ SCOPE // FOOTPRINT ]</span>
+          <h4>Under 4 GB Build Size</h4>
+          <p>Compiled natively in Rust without heavyweight browser runtimes. Even the full development build stays under 4 GB, and release packages stay lean.</p>
+        </div>
+        <div class="note-card">
+          <span class="tag">[ SCOPE // READ-ONLY ]</span>
+          <h4>No Editing Plans Right Now</h4>
+          <p>UFO - Neo is intentionally built as a fast, zero-friction viewer. There are no current plans to turn it into an editor — opening files reliably comes first.</p>
+        </div>
+        <div class="note-card">
+          <span class="tag">[ KNOWN ISSUES ]</span>
+          <h4>Proprietary Format Quirks</h4>
+          <p>Closed/proprietary binary formats (such as <code>.blend</code>, <code>.dwg</code>, <code>.psd</code>, or engine assets) can have compatibility gaps or missing features. Check the live table below.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- =====================================================================
+       03 // FORMATS SUPPORTED (3-COLUMN COLLAPSIBLE TABLE)
+       ===================================================================== -->
+  <section id="formats">
+    <div class="wrap">
+      <div class="section-head">
+        <div class="rule-bar">
+          <span class="tag"><strong>[02]</strong> FORMATS SUPPORTED</span>
+          <span class="line"></span>
+          <span class="tag">COMPATIBILITY MATRIX</span>
+        </div>
+        <h2 class="section-title syne">Honest compatibility.<br />No marketing fluff.</h2>
+        <p class="section-lead">
+          Every format is graded by real-world testing. The table starts collapsed for quick scanning — expand it or filter by extension and status anytime.
+        </p>
+      </div>
+
+      <!-- Legend rendered dynamically from STATUS_KEY in <script> -->
+      <div id="keyLegend" class="key-legend" aria-label="Compatibility Key"></div>
+
+      <div class="format-toolbar">
+        <input id="formatSearch" class="format-search" type="search" placeholder="Filter extension (e.g. .step, .glb, .rs)..." aria-label="Filter supported formats" />
+        <div id="filterPills" class="filter-pills"></div>
+      </div>
+
+      <div id="formatsShell" class="formats-shell collapsed">
+        <div id="formatsGrid" class="formats-grid"></div>
+      </div>
+
+      <div class="formats-footer">
+        <button id="toggleFormatsBtn" class="btn-outline" type="button">SHOW ALL FORMATS</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- =====================================================================
+       04 // DOWNLOAD (LIVE GITHUB RELEASES)
+       ===================================================================== -->
+  <section id="download">
+    <div class="wrap">
+      <div class="section-head">
+        <div class="rule-bar">
+          <span class="tag"><strong>[03]</strong> DOWNLOAD</span>
+          <span class="line"></span>
+          <span class="tag">GITHUB RELEASES LIVE</span>
+        </div>
+        <h2 class="section-title syne">Get the latest build.</h2>
+        <p class="section-lead">
+          Automatically fetched from GitHub Releases. Platforms without an active release asset are marked <strong>Coming Soon</strong>.
+        </p>
+      </div>
+
+      <div class="release-meta" id="releaseMeta">
+        <span>CHECKING LATEST RELEASE FROM GITHUB...</span>
+        <a id="allReleasesLink" href="https://github.com/Prince-E4R/UniversalFileOpener-Neo/releases" target="_blank" rel="noopener" style="color: var(--accent); text-decoration: none;">VIEW ALL RELEASES ↗</a>
+      </div>
+
+      <div class="dl-grid" id="downloadGrid"></div>
+    </div>
+  </section>
+
+  <footer>
+    <div class="wrap footer-inner">
+      <span>UNIVERSAL FILE OPENER — NEO // BUILT WITH RUST &amp; WGPU</span>
+      <span>
+        <a href="#home">TOP ↑</a>
+        &nbsp;·&nbsp;
+        <a id="footerRepoLink" href="https://github.com/Prince-E4R/UniversalFileOpener-Neo" target="_blank" rel="noopener">SOURCE ON GITHUB</a>
+        &nbsp;·&nbsp;
+        <a id="footerReadmeLink" href="https://github.com/Prince-E4R/UniversalFileOpener-Neo#readme" target="_blank" rel="noopener">AI AGENT README</a>
+      </span>
+    </div>
+  </footer>
+
+  <!-- LIGHTBOX MODAL -->
+  <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="Screenshot Preview">
+    <img id="lightboxImg" src="" alt="" />
+    <div class="lightbox-bar">
+      <button id="lbPrev" type="button">← PREV</button>
+      <span id="lightboxCap"></span>
+      <button id="lbNext" type="button">NEXT →</button>
+      <button id="lbClose" type="button">ESC / CLOSE</button>
+    </div>
+  </div>
+
+  <script>
+    /* =====================================================================
+       EASY CONFIGURATION — EDIT REPO, KEY, AND FORMATS RIGHT HERE!
+       ===================================================================== */
+
+    // 1. GitHub Repository (auto-detects on *.github.io, falls back to these defaults)
+    const DEFAULT_GITHUB_OWNER = "Prince-E4R";
+    const DEFAULT_GITHUB_REPO  = "UniversalFileOpener-Neo";
+
+    // 2. Compatibility Key (edit emojis or descriptions here anytime)
+    const STATUS_KEY = {
+      ok:       { symbol: "✅", label: "Opens almost all",  desc: "(this doesn't guarantee 100%)" },
+      most:     { symbol: "❔", label: "Opens majority",    desc: "(might fail to open certain files)" },
+      low:      { symbol: "❌", label: "Opens minority",    desc: "(fails most of the time, can have UI bugs, requires hopes and prayers)" },
+      untested: { symbol: "➖", label: "Not Tested",        desc: "(may lack features or not work)" }
+    };
+
+    // 3. How many formats to show while collapsed (30 = 10 rows x 3 columns)
+    const COLLAPSED_VISIBLE_COUNT = 30;
+
+    // 4. Supported Formats List — Add new formats or change status ("ok" | "most" | "low" | "untested") here!
+    const FORMAT_LIST = [
+      // --- Documents & Office ---
+      [".txt", "ok"],
+      [".md", "ok"],
+      [".pdf", "ok"],
+      [".docx", "ok"],
+      [".xlsx", "ok"],
+      [".pptx", "ok"],
+      [".csv", "untested"],
+
+      // --- Images & Vector ---
+      [".png", "ok"],
+      [".jpg", "ok"],
+      [".jpeg", "ok"],
+      [".webp", "ok"],
+      [".gif", "untested"],
+      [".svg", "ok"],
+      [".bmp", "untested"],
+      [".ico", "untested"],
+      [".psd", "untested"],
+
+      // --- Audio ---
+      [".mp3", "ok"],
+      [".wav", "ok"],
+      [".flac", "untested"],
+      [".ogg", "untested"],
+      [".opus", "untested"],
+      [".m4a", "ok"],
+      [".aac", "untested"],
+      [".mid", "untested"],
+
+      // --- Video ---
+      [".mp4", "ok"],
+      [".mkv", "ok"],
+      [".mov", "untested"],
+      [".webm", "untested"],
+      [".avi", "untested"],
+      [".m4v", "untested"],
+
+      // --- 3D & CAD ---
+      [".obj", "ok"],
+      [".fbx", "most"],
+      [".glb", "most"],
+      [".gltf", "most"],
+      [".stl", "untested"],
+      [".step", "ok"],
+      [".stp", "untested"],
+      [".3mf", "untested"],
+      [".blend", "low"],
+      [".usd", "most"],
+
+      // --- Code & Config ---
+      [".c", "ok"],
+      [".cpp", "ok"],
+      [".h", "ok"],
+      [".java", "ok"],
+      [".cs", "ok"],
+      [".py", "ok"],
+      [".js", "ok"],
+      [".ts", "ok"],
+      [".rs", "ok"],
+      [".go", "ok"],
+      [".html", "ok"],
+      [".css", "ok"],
+      [".json", "ok"],
+      [".xml", "ok"],
+      [".yaml", "ok"],
+      [".yml", "ok"],
+      [".toml", "ok"],
+      [".ini", "untested"],
+      [".cfg", "untested"],
+      [".env", "untested"],
+      [".sql", "untested"],
+
+      // --- Archives ---
+      [".zip", "ok"],
+      [".7z", "most"],
+      [".rar", "untested"],
+      [".tar", "untested"],
+      [".gz", "untested"],
+      [".xz", "untested"],
+      [".zst", "untested"],
+
+      // --- Executables & Packages ---
+      [".exe", "ok"],
+      [".dll", "untested"],
+      [".sys", "untested"],
+      [".so", "untested"],
+      [".elf", "untested"],
+      [".bin", "untested"],
+      [".deb", "untested"],
+      [".rpm", "untested"],
+      [".apk", "untested"],
+      [".msi", "untested"],
+
+      // --- Fonts ---
+      [".ttf", "ok"],
+      [".otf", "ok"],
+      [".woff", "untested"],
+      [".woff2", "untested"],
+
+      // --- Engineering & CAD (Additional) ---
+      [".iges", "untested"],
+      [".igs", "untested"],
+      [".dwg", "untested"],
+      [".dxf", "untested"],
+      [".fcstd", "untested"],
+      [".sldprt", "untested"],
+      [".sldasm", "untested"],
+
+      // --- Game Dev & Shaders ---
+      [".godot", "untested"],
+      [".tscn", "untested"],
+      [".tres", "untested"],
+      [".unity", "untested"],
+      [".uasset", "untested"],
+      [".uproject", "untested"],
+      [".pak", "untested"],
+      [".shader", "untested"],
+      [".glsl", "untested"],
+      [".wgsl", "untested"],
+
+      // --- Electronics & Embedded ---
+      [".sch", "untested"],
+      [".kicad_sch", "untested"],
+      [".kicad_pcb", "untested"],
+      [".gerber", "untested"],
+      [".gbr", "untested"],
+      [".hex", "untested"],
+      [".uf2", "untested"],
+      [".ino", "untested"],
+      [".vcd", "untested"],
+
+      // --- Other Detected Formats (All Defaulted to ➖ Not Tested) ---
+      [".rtf", "untested"],
+      [".odt", "untested"],
+      [".ods", "untested"],
+      [".odp", "untested"],
+      [".epub", "untested"],
+      [".tex", "untested"],
+      [".rst", "untested"],
+      [".log", "untested"],
+      [".eml", "untested"],
+      [".ics", "untested"],
+      [".vcf", "untested"],
+      [".tiff", "untested"],
+      [".tga", "untested"],
+      [".exr", "untested"],
+      [".hdr", "untested"],
+      [".avif", "untested"],
+      [".heic", "untested"],
+      [".jxl", "untested"],
+      [".dds", "untested"],
+      [".qoi", "untested"],
+      [".eps", "untested"],
+      [".ai", "untested"],
+      [".fig", "untested"],
+      [".ply", "untested"],
+      [".dae", "untested"],
+      [".3ds", "untested"],
+      [".usda", "untested"],
+      [".usdc", "untested"],
+      [".usdz", "untested"],
+      [".splat", "untested"],
+      [".ksplat", "untested"],
+      [".spz", "untested"],
+      [".bvh", "untested"],
+      [".gcode", "untested"],
+      [".brep", "untested"],
+      [".ifc", "untested"],
+      [".sqlite", "untested"],
+      [".parquet", "untested"],
+      [".npy", "untested"],
+      [".npz", "untested"],
+      [".safetensors", "untested"],
+      [".onnx", "untested"],
+      [".gguf", "untested"],
+      [".pcap", "untested"],
+      [".wasm", "untested"],
+      [".dmg", "untested"],
+      [".iso", "untested"],
+      [".jar", "untested"],
+      [".bz2", "untested"],
+      [".lz4", "untested"],
+      [".pem", "untested"],
+      [".srt", "untested"],
+      [".vtt", "untested"]
+    ];
+
+    /* =====================================================================
+       GITHUB REPO AUTO-DETECTION
+       ===================================================================== */
+    function resolveRepo() {
+      const host = window.location.hostname || "";
+      if (host.endsWith(".github.io")) {
+        const owner = host.replace(".github.io", "");
+        const parts = window.location.pathname.split("/").filter(Boolean);
+        if (owner && parts.length > 0) {
+          return { owner, repo: parts[0] };
+        }
+      }
+      return { owner: DEFAULT_GITHUB_OWNER, repo: DEFAULT_GITHUB_REPO };
+    }
+    const REPO = resolveRepo();
+    const REPO_URL = `https://github.com/${REPO.owner}/${REPO.repo}`;
+    document.getElementById("navGithubLink").href = REPO_URL;
+    document.getElementById("footerRepoLink").href = REPO_URL;
+    document.getElementById("footerReadmeLink").href = `${REPO_URL}#readme`;
+    document.getElementById("allReleasesLink").href = `${REPO_URL}/releases`;
+
+    /* =====================================================================
+       DARK / LIGHT THEME TOGGLE (SWAPS HERO SCREENSHOT TOO!)
+       ===================================================================== */
+    const htmlEl = document.documentElement;
+    const themeToggle = document.getElementById("themeToggle");
+    const themeLabel = document.getElementById("themeLabel");
+    const heroPreviewImg = document.getElementById("heroPreviewImg");
+
+    function applyTheme(mode) {
+      htmlEl.setAttribute("data-theme", mode);
+      themeLabel.textContent = mode === "dark" ? "DARK" : "LIGHT";
+      heroPreviewImg.src = mode === "dark"
+        ? "assets/screenshots/landing-dark.png"
+        : "assets/screenshots/landing-light.png";
+      try { localStorage.setItem("ufo-neo-theme", mode); } catch (_) {}
+    }
+
+    const savedTheme = (() => { try { return localStorage.getItem("ufo-neo-theme"); } catch (_) { return null; } })();
+    applyTheme(savedTheme === "light" ? "light" : "dark");
+
+    themeToggle.addEventListener("click", () => {
+      const next = htmlEl.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      applyTheme(next);
+    });
+
+    /* =====================================================================
+       FORMATS TABLE (3-COLUMN COLLAPSIBLE + LIVE FILTER)
+       ===================================================================== */
+    const keyLegendEl = document.getElementById("keyLegend");
+    const filterPillsEl = document.getElementById("filterPills");
+    const formatsShellEl = document.getElementById("formatsShell");
+    const formatsGridEl = document.getElementById("formatsGrid");
+    const formatSearchEl = document.getElementById("formatSearch");
+    const toggleFormatsBtn = document.getElementById("toggleFormatsBtn");
+    const heroFormatCount = document.getElementById("heroFormatCount");
+
+    heroFormatCount.textContent = `${FORMAT_LIST.length} Listed (+1,000 Detected)`;
+
+    // Render Legend
+    Object.values(STATUS_KEY).forEach((entry) => {
+      const div = document.createElement("div");
+      div.className = "key-item";
+      div.innerHTML = `<span class="sym">${entry.symbol}</span><span><strong>${entry.label}</strong> ${entry.desc}</span>`;
+      keyLegendEl.appendChild(div);
+    });
+
+    let activeFilter = "all";
+    let isExpanded = false;
+
+    const filterOptions = [
+      { id: "all", label: `ALL (${FORMAT_LIST.length})` },
+      ...Object.entries(STATUS_KEY).map(([k, v]) => ({
+        id: k,
+        label: `${v.symbol} (${FORMAT_LIST.filter(([, s]) => s === k).length})`
+      }))
+    ];
+
+    function renderFilterPills() {
+      filterPillsEl.innerHTML = "";
+      filterOptions.forEach((opt) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `filter-pill${activeFilter === opt.id ? " active" : ""}`;
+        btn.textContent = opt.label;
+        btn.addEventListener("click", () => {
+          activeFilter = opt.id;
+          renderFilterPills();
+          renderFormats();
+        });
+        filterPillsEl.appendChild(btn);
+      });
+    }
+
+    function renderFormats() {
+      const q = formatSearchEl.value.trim().toLowerCase();
+      const filtered = FORMAT_LIST.filter(([ext, status]) => {
+        if (activeFilter !== "all" && status !== activeFilter) return false;
+        if (q && !ext.toLowerCase().includes(q)) return false;
+        return true;
+      });
+
+      const autoExpand = q.length > 0 || activeFilter !== "all";
+      const showAll = isExpanded || autoExpand || filtered.length <= COLLAPSED_VISIBLE_COUNT;
+      const visible = showAll ? filtered : filtered.slice(0, COLLAPSED_VISIBLE_COUNT);
+
+      formatsGridEl.innerHTML = "";
+      if (visible.length === 0) {
+        formatsGridEl.innerHTML = `<div class="fmt-cell" style="grid-column: 1 / -1; justify-content: center; color: var(--text-muted);">No matching formats found.</div>`;
+      } else {
+        visible.forEach(([ext, status]) => {
+          const info = STATUS_KEY[status] || STATUS_KEY.untested;
+          const cell = document.createElement("div");
+          cell.className = "fmt-cell";
+          cell.title = `${ext} — ${info.label} ${info.desc}`;
+          cell.innerHTML = `<span class="ext">${ext}</span><span class="st">${info.symbol}</span>`;
+          formatsGridEl.appendChild(cell);
+        });
+      }
+
+      formatsShellEl.classList.toggle("collapsed", !showAll);
+      if (autoExpand || filtered.length <= COLLAPSED_VISIBLE_COUNT) {
+        toggleFormatsBtn.style.display = "none";
+      } else {
+        toggleFormatsBtn.style.display = "inline-flex";
+        const hiddenCount = filtered.length - COLLAPSED_VISIBLE_COUNT;
+        toggleFormatsBtn.textContent = isExpanded
+          ? "COLLAPSE FORMATS ↑"
+          : `SHOW ALL FORMATS (+${hiddenCount} MORE) ↓`;
+      }
+    }
+
+    toggleFormatsBtn.addEventListener("click", () => {
+      isExpanded = !isExpanded;
+      renderFormats();
+    });
+    formatSearchEl.addEventListener("input", renderFormats);
+    renderFilterPills();
+    renderFormats();
+
+    /* =====================================================================
+       LIVE GITHUB RELEASES FETCHER (WINDOWS, MAC, LINUX, WEB, ANDROID, IOS)
+       ===================================================================== */
+    const PLATFORMS = [
+      {
+        id: "windows",
+        name: "Windows",
+        arch: "x64 · Native",
+        match: (n) => /(windows|win64|win32|msvc)/i.test(n) || /\.(exe|msi)$/i.test(n)
+      },
+      {
+        id: "macos",
+        name: "macOS",
+        arch: "Universal / ARM64",
+        match: (n) => /(macos|darwin|apple|osx)/i.test(n) || /\.(dmg|pkg)$/i.test(n)
+      },
+      {
+        id: "linux",
+        name: "Linux",
+        arch: "x64 · GNU",
+        match: (n) => /(linux|ubuntu|appimage)/i.test(n) || /\.(deb|rpm|AppImage)$/i.test(n)
+      },
+      {
+        id: "web",
+        name: "Web",
+        arch: "WASM / WebGPU",
+        match: (n) => /(wasm|web)/i.test(n)
+      },
+      {
+        id: "android",
+        name: "Android",
+        arch: "ARM64",
+        match: (n) => /(android)/i.test(n) || /\.(apk|aab)$/i.test(n)
+      },
+      {
+        id: "ios",
+        name: "iOS",
+        arch: "ARM64",
+        match: (n) => /(ios|iphone|ipad)/i.test(n) || /\.ipa$/i.test(n)
+      }
+    ];
+
+    function fmtSize(bytes) {
+      if (!bytes) return "";
+      const mb = bytes / (1024 * 1024);
+      return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB`;
+    }
+
+    function renderDownloadCards(release) {
+      const grid = document.getElementById("downloadGrid");
+      const meta = document.getElementById("releaseMeta");
+      const assets = (release && Array.isArray(release.assets)) ? release.assets : [];
+
+      if (release && release.tag_name) {
+        const dt = release.published_at ? new Date(release.published_at).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : "";
+        document.getElementById("heroVersionBadge").textContent = release.tag_name;
+        meta.innerHTML = `
+          <span>LATEST RELEASE: <strong>${release.tag_name}</strong>${dt ? ` &nbsp;·&nbsp; ${dt}` : ""}${release.prerelease ? " &nbsp;·&nbsp; PRE-RELEASE" : ""}</span>
+          <a href="${release.html_url || `${REPO_URL}/releases`}" target="_blank" rel="noopener" style="color: var(--accent); text-decoration: none;">RELEASE NOTES &amp; ALL ASSETS ↗</a>
+        `;
+      } else {
+        meta.innerHTML = `
+          <span>COULD NOT FETCH LIVE RELEASE METADATA — CHECK GITHUB RELEASES DIRECTLY.</span>
+          <a href="${REPO_URL}/releases" target="_blank" rel="noopener" style="color: var(--accent); text-decoration: none;">OPEN GITHUB RELEASES ↗</a>
+        `;
+      }
+
+      grid.innerHTML = "";
+      PLATFORMS.forEach((plat) => {
+        const asset = assets.find((a) => plat.match(a.name || ""));
+        const card = document.createElement("div");
+        card.className = `dl-card ${asset ? "available" : "soon"}`;
+        if (asset) {
+          card.innerHTML = `
+            <div>
+              <div class="dl-top">
+                <div class="dl-os">${plat.name}</div>
+                <span class="dl-arch">${plat.arch}</span>
+              </div>
+              <p class="dl-file" style="margin-top: 12px;">${asset.name} ${asset.size ? `· ${fmtSize(asset.size)}` : ""}</p>
+            </div>
+            <a class="dl-btn" href="${asset.browser_download_url}">DOWNLOAD ↓</a>
+          `;
+        } else {
+          card.innerHTML = `
+            <div>
+              <div class="dl-top">
+                <div class="dl-os">${plat.name}</div>
+                <span class="dl-arch">${plat.arch}</span>
+              </div>
+              <p class="dl-file" style="margin-top: 12px;">No build published for this platform yet.</p>
+            </div>
+            <span class="dl-btn disabled">COMING SOON</span>
+          `;
+        }
+        grid.appendChild(card);
+      });
+    }
+
+    async function fetchLatestRelease() {
+      renderDownloadCards(null);
+      try {
+        let res = await fetch(`https://api.github.com/repos/${REPO.owner}/${REPO.repo}/releases/latest`, {
+          headers: { Accept: "application/vnd.github+json" }
+        });
+        if (res.ok) {
+          const data = await res.json();
+          renderDownloadCards(data);
+          return;
+        }
+        // Fallback: latest pre-release (alpha/beta/rc)
+        res = await fetch(`https://api.github.com/repos/${REPO.owner}/${REPO.repo}/releases?per_page=1`, {
+          headers: { Accept: "application/vnd.github+json" }
+        });
+        if (res.ok) {
+          const list = await res.json();
+          if (Array.isArray(list) && list.length > 0) {
+            renderDownloadCards(list[0]);
+            return;
+          }
+        }
+      } catch (_) {}
+      renderDownloadCards(null);
+    }
+    fetchLatestRelease();
+
+    /* =====================================================================
+       SCREENSHOT LIGHTBOX
+       ===================================================================== */
+    const shotImgs = Array.from(document.querySelectorAll("img[data-caption]"));
+    const lightbox = document.getElementById("lightbox");
+    const lightboxImg = document.getElementById("lightboxImg");
+    const lightboxCap = document.getElementById("lightboxCap");
+    let lbIndex = 0;
+
+    function openLightbox(idx) {
+      lbIndex = (idx + shotImgs.length) % shotImgs.length;
+      const el = shotImgs[lbIndex];
+      lightboxImg.src = el.src;
+      lightboxImg.alt = el.alt;
+      lightboxCap.textContent = el.getAttribute("data-caption") || el.alt;
+      lightbox.classList.add("open");
+    }
+    function closeLightbox() { lightbox.classList.remove("open"); }
+
+    shotImgs.forEach((img, i) => img.addEventListener("click", () => openLightbox(i)));
+    document.getElementById("lbClose").addEventListener("click", closeLightbox);
+    document.getElementById("lbPrev").addEventListener("click", () => openLightbox(lbIndex - 1));
+    document.getElementById("lbNext").addEventListener("click", () => openLightbox(lbIndex + 1));
+    lightbox.addEventListener("click", (e) => { if (e.target === lightbox) closeLightbox(); });
+    window.addEventListener("keydown", (e) => {
+      if (!lightbox.classList.contains("open")) return;
+      if (e.key === "Escape") closeLightbox();
+      if (e.key === "ArrowLeft") openLightbox(lbIndex - 1);
+      if (e.key === "ArrowRight") openLightbox(lbIndex + 1);
+    });
+  </script>
+</body>
+</html>

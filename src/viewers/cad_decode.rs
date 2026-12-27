@@ -742,6 +742,51 @@ fn extract_step_rgba_colors(entities: &HashMap<u32, StepEntity>) -> HashMap<u32,
             }
         }
     }
+    // Propagate parent solid/shell/surface-model RGBA styles down to child faces
+    // (preserving any explicit face-level STYLED_ITEM / OVER_RIDING_STYLED_ITEM override!)
+    let mut face_parent_colors: HashMap<u32, [u8; 4]> = HashMap::new();
+    for (&parent_id, &parent_rgba) in &colors {
+        let Some(pent) = entities.get(&parent_id) else { continue };
+        if matches!(
+            pent.name.as_str(),
+            "MANIFOLD_SOLID_BREP"
+                | "BREP_WITH_VOIDS"
+                | "FACETED_BREP"
+                | "CLOSED_SHELL"
+                | "OPEN_SHELL"
+                | "SHELL_BASED_SURFACE_MODEL"
+                | "MANIFOLD_SURFACE_SHAPE_REPRESENTATION"
+                | "ADVANCED_BREP_SHAPE_REPRESENTATION"
+                | "GEOMETRIC_SET"
+        ) {
+            let mut stack: Vec<u32> = Vec::new();
+            for arg in &pent.args {
+                stack.extend(parse_ref_list(arg));
+            }
+            let mut seen = std::collections::HashSet::new();
+            while let Some(cid) = stack.pop() {
+                if !seen.insert(cid) {
+                    continue;
+                }
+                if let Some(cent) = entities.get(&cid) {
+                    if cent.name == "ADVANCED_FACE" || cent.name == "FACE_SURFACE" {
+                        face_parent_colors.entry(cid).or_insert(parent_rgba);
+                    } else if matches!(
+                        cent.name.as_str(),
+                        "CLOSED_SHELL" | "OPEN_SHELL" | "ORIENTED_CLOSED_SHELL" | "MANIFOLD_SOLID_BREP" | "BREP_WITH_VOIDS"
+                    ) {
+                        for arg in &cent.args {
+                            stack.extend(parse_ref_list(arg));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (fid, rgba) in face_parent_colors {
+        colors.entry(fid).or_insert(rgba);
+    }
+
     colors
 }
 
@@ -874,7 +919,8 @@ fn decode_step_model_based_clonephaze(bytes: &[u8]) -> Result<LoadedModel3D, Str
                 if len3(nn) > 1e-5 { nn } else { [0.0, 1.0, 0.0] }
             })
             .collect();
-        let colors = vec![rgba; pos.len()];
+        // Keep vertex colors white so Material3D::base_color carries exact RGBA without squaring
+        let colors = vec![[255, 255, 255, 255]; pos.len()];
 
         let alpha_f = rgba[3] as f32 / 255.0;
         let alpha_mode = if rgba[3] < 250 {
@@ -917,6 +963,7 @@ fn decode_step_model_based_clonephaze(bytes: &[u8]) -> Result<LoadedModel3D, Str
             morph_frames: Vec::new(),
             morph_targets: Vec::new(),
             morph_weights: Vec::new(),
+            surface_ids: Vec::new(),
         });
     }
 
@@ -963,15 +1010,25 @@ fn decode_step_brep(bytes: &[u8]) -> Result<LoadedModel3D, String> {
         "ISO-10303-21"
     };
 
-    // Parse per-item colors (STYLED_ITEM -> PRESENTATION_STYLE_ASSIGNMENT -> SURFACE_STYLE_USAGE -> COLOUR_RGB)
-    let item_colors = extract_step_colors(&entities);
+    // Parse full AP214/AP242 per-face & per-solid RGBA colors + SURFACE_STYLE_TRANSPARENT alpha
+    let item_colors = extract_step_rgba_colors(&entities);
 
-    // Default sleek CAD aluminum-slate material (Solidcore studio style)
+    // Neutral white base_color so per-face vertex RGBA renders at exact authored STEP color & alpha
     model.materials.push(Material3D {
         name: "CAD B-Rep Solid".into(),
-        base_color: [0.74, 0.78, 0.83, 1.0],
-        metallic: 0.25,
+        base_color: [1.0, 1.0, 1.0, 1.0],
+        metallic: 0.20,
         roughness: 0.42,
+        double_sided: true,
+        ..Default::default()
+    });
+    model.materials.push(Material3D {
+        name: "CAD B-Rep Transparent".into(),
+        base_color: [1.0, 1.0, 1.0, 0.99],
+        metallic: 0.08,
+        roughness: 0.18,
+        alpha_mode: crate::viewers::model3d_decode::AlphaMode3D::Blend,
+        double_sided: true,
         ..Default::default()
     });
 
@@ -979,6 +1036,7 @@ fn decode_step_brep(bytes: &[u8]) -> Result<LoadedModel3D, String> {
     let mut tri_positions: Vec<[f32; 3]> = Vec::new();
     let mut tri_normals: Vec<[f32; 3]> = Vec::new();
     let mut tri_colors: Vec<[u8; 4]> = Vec::new();
+    let mut tri_surface_ids: Vec<u32> = Vec::new();
     let mut tri_indices: Vec<u32> = Vec::new();
 
     let mut edge_positions: Vec<[f32; 3]> = Vec::new();
@@ -1015,6 +1073,7 @@ fn decode_step_brep(bytes: &[u8]) -> Result<LoadedModel3D, String> {
 
         let face_col = item_colors
             .get(&fid)
+            .or_else(|| surf_id.and_then(|sid| item_colors.get(&sid)))
             .copied()
             .unwrap_or([186, 198, 212, 255]);
 
@@ -1259,6 +1318,8 @@ fn decode_step_brep(bytes: &[u8]) -> Result<LoadedModel3D, String> {
                 &mut tri_indices,
             );
         }
+        // Tag every vertex generated for this CAD face with its unique STEP entity ID
+        tri_surface_ids.resize(tri_positions.len(), fid as u32);
     }
 
     // 2. If the STEP file was a pure wireframe (GEOMETRIC_SET / EDGE_CURVE without ADVANCED_FACE),
@@ -1274,23 +1335,103 @@ fn decode_step_brep(bytes: &[u8]) -> Result<LoadedModel3D, String> {
     }
 
     if !tri_positions.is_empty() {
-        let mut solid_mesh = SubMesh {
-            name: if product_name.is_empty() {
-                "STEP B-Rep Solid".into()
-            } else {
-                product_name.clone()
-            },
-            primitive_mode: PrimitiveMode3D::Triangles,
-            positions: tri_positions,
-            normals: tri_normals,
-            has_authored_normals: true,
-            colors: tri_colors,
-            indices: tri_indices,
-            material_idx: Some(0),
-            ..Default::default()
-        };
-        solid_mesh.ensure_normals();
-        model.meshes.push(solid_mesh);
+        let has_transparent = tri_colors.iter().any(|c| c[3] < 250);
+        if !has_transparent {
+            let mut solid_mesh = SubMesh {
+                name: if product_name.is_empty() {
+                    "STEP B-Rep Solid".into()
+                } else {
+                    product_name.clone()
+                },
+                primitive_mode: PrimitiveMode3D::Triangles,
+                positions: tri_positions,
+                normals: tri_normals,
+                has_authored_normals: true,
+                colors: tri_colors,
+                surface_ids: tri_surface_ids,
+                indices: tri_indices,
+                material_idx: Some(0),
+                ..Default::default()
+            };
+            solid_mesh.ensure_normals();
+            model.meshes.push(solid_mesh);
+        } else {
+            // Split opaque vs transparent faces into separate passes so glass/translucent CAD parts alpha-blend properly!
+            let mut op_pos = Vec::new();
+            let mut op_nrm = Vec::new();
+            let mut op_col = Vec::new();
+            let mut op_sid = Vec::new();
+            let mut op_idx = Vec::new();
+            let mut tr_pos = Vec::new();
+            let mut tr_nrm = Vec::new();
+            let mut tr_col = Vec::new();
+            let mut tr_sid = Vec::new();
+            let mut tr_idx = Vec::new();
+
+            for tri in tri_indices.chunks_exact(3) {
+                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                if i0 >= tri_positions.len() || i1 >= tri_positions.len() || i2 >= tri_positions.len() {
+                    continue;
+                }
+                let is_tr = tri_colors.get(i0).map_or(false, |c| c[3] < 250);
+                let (dp, dn, dc, ds, di) = if is_tr {
+                    (&mut tr_pos, &mut tr_nrm, &mut tr_col, &mut tr_sid, &mut tr_idx)
+                } else {
+                    (&mut op_pos, &mut op_nrm, &mut op_col, &mut op_sid, &mut op_idx)
+                };
+                let b = dp.len() as u32;
+                for vi in [i0, i1, i2] {
+                    dp.push(tri_positions[vi]);
+                    dn.push(tri_normals.get(vi).copied().unwrap_or([0.0, 1.0, 0.0]));
+                    dc.push(tri_colors.get(vi).copied().unwrap_or([186, 198, 212, 255]));
+                    ds.push(tri_surface_ids.get(vi).copied().unwrap_or(0));
+                }
+                di.push(b);
+                di.push(b + 1);
+                di.push(b + 2);
+            }
+
+            if !op_idx.is_empty() {
+                let mut m_op = SubMesh {
+                    name: if product_name.is_empty() {
+                        "STEP B-Rep Solid".into()
+                    } else {
+                        product_name.clone()
+                    },
+                    primitive_mode: PrimitiveMode3D::Triangles,
+                    positions: op_pos,
+                    normals: op_nrm,
+                    has_authored_normals: true,
+                    colors: op_col,
+                    surface_ids: op_sid,
+                    indices: op_idx,
+                    material_idx: Some(0),
+                    ..Default::default()
+                };
+                m_op.ensure_normals();
+                model.meshes.push(m_op);
+            }
+            if !tr_idx.is_empty() {
+                let mut m_tr = SubMesh {
+                    name: if product_name.is_empty() {
+                        "STEP Transparent Surfaces".into()
+                    } else {
+                        format!("{} (Transparent)", product_name)
+                    },
+                    primitive_mode: PrimitiveMode3D::Triangles,
+                    positions: tr_pos,
+                    normals: tr_nrm,
+                    has_authored_normals: true,
+                    colors: tr_col,
+                    surface_ids: tr_sid,
+                    indices: tr_idx,
+                    material_idx: Some(1),
+                    ..Default::default()
+                };
+                m_tr.ensure_normals();
+                model.meshes.push(m_tr);
+            }
+        }
     }
 
     if !edge_positions.is_empty() {

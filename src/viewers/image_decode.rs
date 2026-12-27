@@ -306,7 +306,7 @@ fn decode_avif(bytes: &[u8]) -> Result<LoadedImage, String> {
                     rgba: rgba
                         .as_view()
                         .to_contiguous_bytes()
-                        .map_err(|e| format!("AVIF frame buffer error: {}", e))?
+                        .map_err(|e| format!("AVIF anim buffer error: {}", e))?
                         .into_owned(),
                     delay_ms: f.duration_ms.max(20),
                 });

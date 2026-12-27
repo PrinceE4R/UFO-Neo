@@ -1,6 +1,9 @@
 use crate::theme::Palette;
 use crate::viewers::model3d_decode::{mat4_mul, mat4_mul_point, mat4_mul_vec, trs_to_mat4, AlphaMode3D, LoadedModel3D, PrimitiveMode3D, MAT4_ID};
-use crate::viewers::model3d_viewer::{CameraBasis, Model3DViewOptions, ShadingMode};
+use crate::viewers::model3d_viewer::{
+    compute_mesh_island_ids, compute_random_color_rgb, CameraBasis, ColorOverrideMode,
+    Model3DViewOptions, ShadingMode,
+};
 use bytemuck::{Pod, Zeroable};
 use eframe::egui;
 use eframe::egui_wgpu::RenderState;
@@ -91,6 +94,26 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
     }
     let v_dir = normalize(u.cam_pos.xyz - in.world_pos);
     let n_dot_v = max(dot(n, v_dir), 0.001);
+
+    // CAD Class-A Zebra Reflection Stripe Analyzer (curvature / G1-G2 continuity)
+    if (u.params.x > 2.5) {
+        let r_dir = reflect(-v_dir, n);
+        let stripe_coord = atan2(r_dir.y, length(r_dir.xz)) * 22.0 + r_dir.x * 3.5;
+        let wave = sin(stripe_coord);
+        let band = smoothstep(-0.08, 0.08, wave);
+        let rim = 0.82 + 0.18 * n_dot_v;
+        if (u.params.x > 3.5) {
+            // Themed Zebra: active theme accent vs deep canvas contrast
+            let dark_stripe = u.bg_col.rgb * 0.45 + vec3<f32>(0.02, 0.02, 0.03);
+            let light_stripe = clamp(u.accent_col.rgb * 1.05, vec3<f32>(0.0), vec3<f32>(1.0));
+            let zcol = mix(dark_stripe, light_stripe, band) * rim;
+            return vec4<f32>(zcol, 1.0);
+        } else {
+            // Classic high-contrast Black & White CAD Zebra
+            let zcol = mix(vec3<f32>(0.05, 0.05, 0.06), vec3<f32>(0.96, 0.97, 0.98), band) * rim;
+            return vec4<f32>(zcol, 1.0);
+        }
+    }
 
     // X-Ray Fresnel holographic mode
     if (u.params.x > 1.5) {
@@ -421,9 +444,9 @@ impl Model3DWgpuRenderer {
         }
 
         // Upload/refresh GPU mesh & texture cache if model changed (or auto-smooth/textures changed)
-        let model_key = compute_model_cache_key(model, opts);
+        let model_key = compute_model_cache_key(model, opts, p);
         if self.cached_model_key != model_key {
-            self.upload_model(&rs.device, &rs.queue, model, opts);
+            self.upload_model(&rs.device, &rs.queue, model, opts, p);
             self.cached_model_key = model_key;
         }
 
@@ -464,8 +487,13 @@ impl Model3DWgpuRenderer {
 
         let shading_num = match opts.shading {
             ShadingMode::Textured => 0.0,
-            ShadingMode::Solid => 1.0,
+            ShadingMode::Solid => {
+                if opts.color_override != ColorOverrideMode::Default { 0.0 } else { 1.0 }
+            }
             ShadingMode::XRay => 2.0,
+            ShadingMode::Zebra => {
+                if opts.themed_color_mode { 4.0 } else { 3.0 }
+            }
             _ => 0.0,
         };
 
@@ -540,7 +568,7 @@ impl Model3DWgpuRenderer {
         rs.queue.submit(std::iter::once(encoder.finish()));
 
         // 2. Mesh batches (each batch gets its exact texture + alpha cutoff uniform)
-        if matches!(opts.shading, ShadingMode::Textured | ShadingMode::Solid | ShadingMode::XRay) {
+        if matches!(opts.shading, ShadingMode::Textured | ShadingMode::Solid | ShadingMode::Zebra | ShadingMode::XRay) {
             let draw_batches = |batches: &[GpuMeshBatch], pipeline: &wgpu::RenderPipeline| {
                 for batch in batches {
                     if batch.vert_count == 0 {
@@ -551,7 +579,7 @@ impl Model3DWgpuRenderer {
                         .and_then(|ti| self.gpu_textures.get(ti))
                         .map(|t| &t.bind_group)
                         .unwrap_or(&self.white_tex.bind_group);
-                    let has_tex = if effective_tex.is_some() && opts.shading == ShadingMode::Textured {
+                    let has_tex = if effective_tex.is_some() && opts.shading == ShadingMode::Textured && opts.color_override == ColorOverrideMode::Default {
                         1.0
                     } else {
                         0.0
@@ -738,6 +766,7 @@ impl Model3DWgpuRenderer {
         queue: &wgpu::Queue,
         model: &LoadedModel3D,
         opts: &Model3DViewOptions,
+        p: &Palette,
     ) {
         self.opaque_batches.clear();
         self.blend_batches.clear();
@@ -800,10 +829,21 @@ impl Model3DWgpuRenderer {
         let mut cad_edge_verts: Vec<GpuLineVertex> = Vec::new();
         let mut point_verts: Vec<GpuLineVertex> = Vec::new();
 
+        let is_step_model = matches!(model.kind, crate::detector::Model3DKind::Step)
+            || model.format_label.contains("STEP");
         for (mesh_idx, mesh) in model.meshes.iter().enumerate() {
             if opts.hidden_meshes.contains(&mesh_idx) {
                 continue;
             }
+            let island_ids: Option<Vec<u32>> = if opts.color_override == ColorOverrideMode::Random
+                && !is_step_model
+                && mesh.surface_ids.is_empty()
+                && mesh.primitive_mode == PrimitiveMode3D::Triangles
+            {
+                Some(compute_mesh_island_ids(mesh))
+            } else {
+                None
+            };
             let mat = mesh
                 .material_idx
                 .and_then(|mi| model.materials.get(mi));
@@ -957,12 +997,50 @@ impl Model3DWgpuRenderer {
                             c[3] as f32 / 255.0,
                         ])
                         .unwrap_or([1.0, 1.0, 1.0, 1.0]);
-                    let col = [
-                        base_col[0] * vc[0],
-                        base_col[1] * vc[1],
-                        base_col[2] * vc[2],
-                        base_col[3] * vc[3],
-                    ];
+                    let alpha = base_col[3] * vc[3];
+                    let col = match opts.color_override {
+                        ColorOverrideMode::Default => [
+                            base_col[0] * vc[0],
+                            base_col[1] * vc[1],
+                            base_col[2] * vc[2],
+                            alpha,
+                        ],
+                        ColorOverrideMode::Theme => [
+                            p.accent.r() as f32 / 255.0,
+                            p.accent.g() as f32 / 255.0,
+                            p.accent.b() as f32 / 255.0,
+                            alpha,
+                        ],
+                        ColorOverrideMode::Custom => [
+                            opts.custom_color[0] as f32 / 255.0,
+                            opts.custom_color[1] as f32 / 255.0,
+                            opts.custom_color[2] as f32 / 255.0,
+                            alpha,
+                        ],
+                        ColorOverrideMode::Random => {
+                            let group_id: u64 = if !mesh.surface_ids.is_empty() {
+                                // STEP Surface Based: distinct random color per CAD surface
+                                mesh.surface_ids.get(vi).copied().unwrap_or(0) as u64
+                            } else if is_step_model {
+                                // STEP Model Based: single random color for entire object
+                                0x57E9_u64
+                            } else {
+                                // Mesh views (GLB/OBJ/FBX/STL/etc.): distinct random color per disconnected mesh island
+                                let isl = island_ids
+                                    .as_ref()
+                                    .and_then(|v| v.get(vi).copied())
+                                    .unwrap_or(0) as u64;
+                                ((mesh_idx as u64) << 32) | isl
+                            };
+                            let rgb = compute_random_color_rgb(
+                                opts.random_seed,
+                                group_id,
+                                opts.themed_color_mode,
+                                p.accent,
+                            );
+                            [rgb[0], rgb[1], rgb[2], alpha]
+                        }
+                    };
                     verts.push(GpuVertex {
                         pos,
                         _pad0: 0.0,
@@ -1405,7 +1483,7 @@ fn build_pipelines(
     }
 }
 
-fn compute_model_cache_key(model: &LoadedModel3D, opts: &Model3DViewOptions) -> u64 {
+fn compute_model_cache_key(model: &LoadedModel3D, opts: &Model3DViewOptions, p: &Palette) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     let mix = |h: &mut u64, v: u64| {
         *h ^= v;
@@ -1424,6 +1502,23 @@ fn compute_model_cache_key(model: &LoadedModel3D, opts: &Model3DViewOptions) -> 
     hm.sort_unstable();
     for id in hm {
         mix(&mut h, id as u64 + 17);
+    }
+    mix(&mut h, opts.color_override as u64 + 1);
+    mix(&mut h, opts.themed_color_mode as u64);
+    mix(&mut h, opts.random_seed);
+    mix(
+        &mut h,
+        ((opts.custom_color[0] as u64) << 16)
+            | ((opts.custom_color[1] as u64) << 8)
+            | (opts.custom_color[2] as u64),
+    );
+    if opts.color_override == ColorOverrideMode::Theme || opts.themed_color_mode {
+        mix(
+            &mut h,
+            ((p.accent.r() as u64) << 16)
+                | ((p.accent.g() as u64) << 8)
+                | (p.accent.b() as u64),
+        );
     }
     h
 }
