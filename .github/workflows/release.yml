@@ -156,12 +156,72 @@ jobs:
           Remove-Item -Recurse -Force $stage, $msiDeps -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $stage, $msiDeps | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" -Destination "$stage/"
-          if ($env:OCCT_BIN_DIR -and (Test-Path $env:OCCT_BIN_DIR)) {
-            Get-ChildItem "$env:OCCT_BIN_DIR" -Filter "TK*.dll" | Copy-Item -Destination "$stage/"
-            Get-ChildItem "$env:OCCT_BIN_DIR" -Filter "tbb*.dll" | Copy-Item -Destination "$stage/"
-            Get-ChildItem "$env:OCCT_BIN_DIR" -Filter "TK*.dll" | Copy-Item -Destination "$msiDeps/"
-            Get-ChildItem "$env:OCCT_BIN_DIR" -Filter "tbb*.dll" | Copy-Item -Destination "$msiDeps/"
+
+          # Recursively collect all required non-system runtime DLLs (OCCT + transitive deps like FreeImage, freetype, tbb, etc.)
+          $dumpbin = Get-ChildItem "C:\Program Files\Microsoft Visual Studio", "C:\Program Files (x86)\Microsoft Visual Studio" `
+            -Recurse -Filter "dumpbin.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "Hostx64\\x64\\dumpbin\.exe$" } |
+            Select-Object -First 1
+          if (-not $dumpbin) {
+            throw "dumpbin.exe not found under Visual Studio installation directories."
           }
+          Write-Host "Using dumpbin: $($dumpbin.FullName)"
+
+          $searchDirs = @()
+          if ($env:OCCT_BIN_DIR -and (Test-Path $env:OCCT_BIN_DIR)) {
+            $searchDirs += $env:OCCT_BIN_DIR
+          }
+          if ($env:MAMBA_ROOT_PREFIX) {
+            $envRoot = Join-Path $env:MAMBA_ROOT_PREFIX "envs\occt-env"
+            if (Test-Path $envRoot) {
+              $searchDirs += $envRoot
+            }
+          }
+          $sys32 = Join-Path $env:SystemRoot "System32"
+
+          $visited = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          $copied = [System.Collections.Generic.List[string]]::new()
+          $queue = [System.Collections.Generic.Queue[string]]::new()
+          $queue.Enqueue((Resolve-Path "$stage/${{ matrix.bin_name }}").Path)
+
+          while ($queue.Count -gt 0) {
+            $current = $queue.Dequeue()
+            $deps = & $dumpbin.FullName /nologo /dependents $current |
+              Where-Object { $_ -match '^\s+([^\s]+\.dll)\s*$' } |
+              ForEach-Object { $Matches[1] }
+            foreach ($dll in $deps) {
+              if (-not $visited.Add($dll)) { continue }
+              if ($dll -match '^(api-ms-win-|ext-ms-|ucrtbase\.dll$)') { continue }
+
+              $isVcRuntime = $dll -match '^(vcruntime|msvcp|concrt|vcomp).*\.dll$'
+              if (-not $isVcRuntime -and (Test-Path (Join-Path $sys32 $dll))) {
+                continue
+              }
+
+              $found = $null
+              foreach ($dir in $searchDirs) {
+                $candidate = Join-Path $dir $dll
+                if (Test-Path $candidate) {
+                  $found = $candidate
+                  break
+                }
+              }
+
+              if ($found) {
+                Copy-Item $found -Destination "$stage/" -Force
+                Copy-Item $found -Destination "$msiDeps/" -Force
+                $copied.Add($dll)
+                $queue.Enqueue($found)
+              } elseif (-not $isVcRuntime) {
+                Write-Warning "Dependent DLL not found in conda env or System32: $dll (from $(Split-Path $current -Leaf))"
+              }
+            }
+          }
+
+          $copiedSorted = $copied | Sort-Object
+          Write-Host "Bundled $($copiedSorted.Count) runtime DLLs:"
+          $copiedSorted | ForEach-Object { Write-Host "  - $_" }
+
           if (Test-Path "README.md") {
             Copy-Item "README.md" -Destination "$stage/"
             Copy-Item "README.md" -Destination "$msiDeps/"
