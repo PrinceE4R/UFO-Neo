@@ -156,6 +156,10 @@ jobs:
           Remove-Item -Recurse -Force $stage, $msiDeps -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $stage, $msiDeps | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" -Destination "$stage/"
+          if (Test-Path "target/${{ matrix.target }}/release/ufo_neo_thumb.dll") {
+            Copy-Item "target/${{ matrix.target }}/release/ufo_neo_thumb.dll" -Destination "$stage/" -Force
+            Copy-Item "target/${{ matrix.target }}/release/ufo_neo_thumb.dll" -Destination "$msiDeps/" -Force
+          }
 
           # Recursively collect all required non-system runtime DLLs (OCCT + transitive deps like FreeImage, freetype, tbb, etc.)
           $dumpbin = Get-ChildItem "C:\Program Files\Microsoft Visual Studio", "C:\Program Files (x86)\Microsoft Visual Studio" `

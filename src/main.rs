@@ -9,6 +9,7 @@ mod metadata;
 mod os_integration;
 mod spring;
 mod theme;
+mod thumbnailer;
 mod ui;
 mod viewers;
 
@@ -49,6 +50,31 @@ fn main() -> eframe::Result<()> {
                     Err(e) => eprintln!("Error: {}", e),
                 }
                 return Ok(());
+            }
+            "--thumbnail" | "--thumbnail-bgra" => {
+                let raw_bgra = arg == "--thumbnail-bgra";
+                let Some(in_arg) = args.next() else {
+                    std::process::exit(2);
+                };
+                let Some(out_arg) = args.next() else {
+                    std::process::exit(2);
+                };
+                let size = args
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(256);
+                match thumbnailer::run_thumbnail_cli(
+                    &PathBuf::from(in_arg),
+                    &PathBuf::from(out_arg),
+                    size,
+                    raw_bgra,
+                ) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        eprintln!("Thumbnail error: {}", e);
+                        std::process::exit(1);
+                    }
+                }
             }
             _ => raw_paths.push(PathBuf::from(arg)),
         }

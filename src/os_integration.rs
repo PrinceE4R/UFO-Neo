@@ -6,6 +6,22 @@ const LINUX_ICON_PNG: &[u8] = include_bytes!("../assets/Logo.png");
 
 /// Common file extensions registered for OS "Open With" integration.
 #[allow(dead_code)]
+
+#[cfg(target_os = "windows")]
+const THUMB_CLSID: &str = "{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}";
+#[cfg(target_os = "windows")]
+const ITHUMBNAILPROVIDER_IID: &str = "{E357FCCD-A995-4576-B01F-234630154E96}";
+
+/// Extensions that receive live UFO - Neo chamfered metadata preview thumbnails in Windows Explorer.
+#[cfg(target_os = "windows")]
+const THUMBNAIL_EXTS: &[&str] = &[
+    ".glb", ".gltf", ".obj", ".stl", ".ply", ".fbx", ".3ds", ".dae", ".usd", ".usdz",
+    ".step", ".stp", ".iges", ".igs", ".brep", ".dxf", ".splat", ".spz", ".ksplat",
+    ".svg", ".exr", ".hdr", ".psd", ".avif", ".jxl", ".tga", ".dds", ".qoi",
+    ".pdf", ".ttf", ".otf",
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico",
+];
+
 const OPEN_WITH_EXTS: &[&str] = &[
     ".txt", ".md", ".markdown", ".mdx", ".json", ".yaml", ".yml", ".toml", ".xml", ".csv", ".tsv",
     ".html", ".htm", ".css", ".js", ".ts", ".rs", ".py", ".c", ".cpp", ".h", ".java", ".go", ".sh",
@@ -41,6 +57,12 @@ pub fn unregister_open_with() -> Result<String, String> {
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\ufo-neo.exe",
             "/f",
         ]);
+        let clsid_key = format!(r"HKCU\Software\Classes\CLSID\{}", THUMB_CLSID);
+        let _ = run_reg(&["delete", &clsid_key, "/f"]);
+        for ext in THUMBNAIL_EXTS {
+            let ext_sh = format!(r"HKCU\Software\Classes\{}\ShellEx\{}", ext, ITHUMBNAILPROVIDER_IID);
+            let _ = run_reg(&["delete", &ext_sh, "/f"]);
+        }
         refresh_windows_shell_icons();
         Ok("REMOVED FROM WINDOWS OPEN WITH".into())
     }
@@ -55,6 +77,10 @@ pub fn unregister_open_with() -> Result<String, String> {
         let icon = PathBuf::from(&home).join(".local/share/icons/hicolor/256x256/apps/ufo-neo.png");
         if icon.exists() {
             let _ = std::fs::remove_file(&icon);
+        }
+        let thumb_entry = PathBuf::from(&home).join(".local/share/thumbnailers/ufo-neo.thumbnailer");
+        if thumb_entry.exists() {
+            let _ = std::fs::remove_file(&thumb_entry);
         }
         let _ = std::process::Command::new("update-desktop-database")
             .arg(PathBuf::from(&home).join(".local/share/applications"))
@@ -267,8 +293,38 @@ fn register_open_with_exe(exe: &std::path::Path) -> Result<String, String> {
             ]);
         }
 
+        // 5. Register UFO - Neo Explorer IThumbnailProvider COM DLL (ufo_neo_thumb.dll)
+        let mut thumb_registered = false;
+        if let Some(parent) = exe.parent() {
+            let dll_path = parent.join("ufo_neo_thumb.dll");
+            if dll_path.is_file() {
+                let dll_str = dll_path.display().to_string();
+                let clsid_key = format!(r"HKCU\Software\Classes\CLSID\{}", THUMB_CLSID);
+                let inproc_key = format!(r"{}\InprocServer32", clsid_key);
+                let _ = run_reg(&["add", &clsid_key, "/ve", "/t", "REG_SZ", "/d", "UFO - Neo Thumbnail Provider", "/f"]);
+                let _ = run_reg(&["add", &clsid_key, "/v", "DisableProcessIsolation", "/t", "REG_DWORD", "/d", "1", "/f"]);
+                let _ = run_reg(&["add", &inproc_key, "/ve", "/t", "REG_SZ", "/d", &dll_str, "/f"]);
+                let _ = run_reg(&["add", &inproc_key, "/v", "ThreadingModel", "/t", "REG_SZ", "/d", "Both", "/f"]);
+
+                let app_sh = format!(r"HKCU\Software\Classes\Applications\ufo-neo.exe\ShellEx\{}", ITHUMBNAILPROVIDER_IID);
+                let prog_sh = format!(r"HKCU\Software\Classes\UFONeo.File\ShellEx\{}", ITHUMBNAILPROVIDER_IID);
+                let _ = run_reg(&["add", &app_sh, "/ve", "/t", "REG_SZ", "/d", THUMB_CLSID, "/f"]);
+                let _ = run_reg(&["add", &prog_sh, "/ve", "/t", "REG_SZ", "/d", THUMB_CLSID, "/f"]);
+
+                for ext in THUMBNAIL_EXTS {
+                    let ext_sh = format!(r"HKCU\Software\Classes\{}\ShellEx\{}", ext, ITHUMBNAILPROVIDER_IID);
+                    let _ = run_reg(&["add", &ext_sh, "/ve", "/t", "REG_SZ", "/d", THUMB_CLSID, "/f"]);
+                }
+                thumb_registered = true;
+            }
+        }
+
         refresh_windows_shell_icons();
-        return Ok("REGISTERED IN WINDOWS EXPLORER OPEN WITH".into());
+        return Ok(if thumb_registered {
+            "REGISTERED IN WINDOWS EXPLORER OPEN WITH + THUMBNAILS".into()
+        } else {
+            "REGISTERED IN WINDOWS EXPLORER OPEN WITH (PLACE ufo_neo_thumb.dll NEXT TO EXE FOR THUMBNAILS)".into()
+        });
     }
 
     #[cfg(target_os = "linux")]
@@ -302,7 +358,25 @@ fn register_open_with_exe(exe: &std::path::Path) -> Result<String, String> {
             .arg(&apps_dir)
             .status();
 
-        return Ok("REGISTERED IN LINUX OPEN WITH (.DESKTOP)".into());
+        // Install FreeDesktop .thumbnailer so Nautilus / Nemo / Thunar / Caja render UFO - Neo preview cards
+        let thumb_dir = PathBuf::from(&home).join(".local/share/thumbnailers");
+        let _ = std::fs::create_dir_all(&thumb_dir);
+        let thumb_content = format!(
+            "[Thumbnailer Entry]\n\
+             TryExec={exe}\n\
+             Exec=\"{exe}\" --thumbnail %i %o %s\n\
+             MimeType=model/gltf-binary;model/gltf+json;model/obj;model/stl;model/step;application/step;model/iges;model/vrml;model/x3d+xml;image/png;image/jpeg;image/webp;image/gif;image/svg+xml;image/avif;image/jxl;image/tiff;image/x-exr;image/vnd.radiance;image/vnd.adobe.photoshop;application/pdf;font/ttf;font/otf;application/zip;application/x-7z-compressed;text/plain;text/markdown;\n",
+            exe = exe.display()
+        );
+        let _ = std::fs::write(thumb_dir.join("ufo-neo.thumbnailer"), thumb_content);
+
+        // Clear failed thumbnail cache so Linux file managers regenerate previews immediately
+        let fail_cache = PathBuf::from(&home).join(".cache/thumbnails/fail");
+        if fail_cache.is_dir() {
+            let _ = std::fs::remove_dir_all(&fail_cache);
+        }
+
+        return Ok("REGISTERED IN LINUX OPEN WITH + THUMBNAILER".into());
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]

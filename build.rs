@@ -3,12 +3,16 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/Logo.png");
     println!("cargo:rerun-if-changed=assets/Logo.ico");
     println!("cargo:rerun-if-changed=native/occt_bridge.cpp");
+    println!("cargo:rerun-if-changed=native/ufo_thumb_provider.cpp");
     println!("cargo:rerun-if-env-changed=OCCT_INCLUDE_DIR");
     println!("cargo:rerun-if-env-changed=OCCT_LIB_DIR");
     println!("cargo:rerun-if-env-changed=UFO_DISABLE_OCCT");
 
     #[cfg(target_os = "windows")]
-    embed_windows_icon();
+    {
+        embed_windows_icon();
+        try_build_windows_thumbnail_dll();
+    }
 
     try_build_occt_bridge();
 }
@@ -175,5 +179,71 @@ fn embed_windows_icon() {
     }
     if let Err(e) = res.compile() {
         println!("cargo:warning=winresource compile failed: {}", e);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn try_build_windows_thumbnail_dll() {
+    use std::path::{Path, PathBuf};
+
+    let src = Path::new("native/ufo_thumb_provider.cpp");
+    if !src.exists() {
+        return;
+    }
+
+    let target = std::env::var("TARGET").unwrap_or_else(|_| "x86_64-pc-windows-msvc".into());
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR not set"));
+    let Some(profile_dir) = out_dir
+        .ancestors()
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("build"))
+        .and_then(|p| p.parent())
+    else {
+        println!("cargo:warning=Could not resolve target profile directory from OUT_DIR: {}", out_dir.display());
+        return;
+    };
+
+    let Some(mut cmd) = cc::windows_registry::find(&target, "cl.exe") else {
+        println!("cargo:warning=cl.exe not found; skipping ufo_neo_thumb.dll build");
+        return;
+    };
+
+    let out_dll = profile_dir.join("ufo_neo_thumb.dll");
+    let out_obj = out_dir.join("ufo_thumb_provider.obj");
+    let out_lib = out_dir.join("ufo_neo_thumb.lib");
+    let out_exp = out_dir.join("ufo_neo_thumb.exp");
+
+    cmd.arg("/nologo")
+        .arg("/LD")
+        .arg("/O2")
+        .arg("/MT")
+        .arg("/EHsc")
+        .arg("/std:c++17")
+        .arg(format!("/Fo{}", out_obj.display()))
+        .arg(format!("/Fe{}", out_dll.display()))
+        .arg(src)
+        .arg("/link")
+        .arg("/EXPORT:DllGetClassObject,PRIVATE")
+        .arg("/EXPORT:DllCanUnloadNow,PRIVATE")
+        .arg(format!("/IMPLIB:{}", out_lib.display()))
+        .arg(format!("/OUT:{}", out_dll.display()));
+
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            let _ = std::fs::remove_file(&out_exp);
+            println!("cargo:warning=Built Windows Explorer thumbnail provider: {}", out_dll.display());
+        }
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            println!(
+                "cargo:warning=Failed to build ufo_neo_thumb.dll (exit {:?}): {} {}",
+                out.status.code(),
+                stdout.trim(),
+                stderr.trim()
+            );
+        }
+        Err(e) => {
+            println!("cargo:warning=Failed to spawn cl.exe for ufo_neo_thumb.dll: {}", e);
+        }
     }
 }
