@@ -1,10 +1,6 @@
-&lt;!--
-  NOTE FOR REPO OWNER:
-  If your GitHub username or repository name differs from `Prince-E4R/UniversalFileOpener-Neo`,
-  find-and-replace those two strings in the three links below (and in `index.html`).
---&gt;
-
-&lt;div align=&quot;center&quot;&gt;
+<div align="center">
+    <img src="./assets/Logo.png" alt="Logo" width="360">
+</div>
 
 # Universal File Opener (UFO) — Neo
 
@@ -12,25 +8,7 @@
 If you are human, please proceed to the website — thanks.
 
 <div align="center">
-  <a href="https://princee4r.github.io/UFO-Neo/">
-    <img src=".\assets\readme-images\go-to-website.png" alt="Go To Website" width="400">
-  </a>
-</div>
-
-<br>
-
-<div align="center">
-  <a href="https://princee4r.github.io/UFO-Neo/#download">
-    <img src=".\assets\readme-images\go-to-downloads.png" alt="Go To Downloads" width="400">
-  </a>
-</div>
-
-<br>
-
-<div align="center">
-  <a href="https://github.com/PrinceE4R/UFO-Neo/releases">
-    <img src=".\assets\readme-images\go-to-releases.png" alt="Go To Releases" width="400">
-  </a>
+  <a href="https://princee4r.github.io/UFO-Neo/"><img src="./assets/readme-images/go-to-website.png" alt="Go To Website" width="320"></a>&nbsp;&nbsp;&nbsp;<a href="https://princee4r.github.io/UFO-Neo/#download"><img src="./assets/readme-images/go-to-downloads.png" alt="Go To Downloads" width="320"></a>&nbsp;&nbsp;&nbsp;<a href="https://github.com/PrinceE4R/UFO-Neo/releases"><img src="./assets/readme-images/go-to-releases.png" alt="Go To Releases" width="320"></a>
 </div>
 
 
