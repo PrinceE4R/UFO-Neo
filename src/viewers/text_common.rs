@@ -158,7 +158,7 @@ pub fn handle_middle_or_alt_pan(ui: &mut Ui) {
                 ));
                 let ring_bg = Color32::from_rgba_unmultiplied(12, 12, 14, 215);
                 let ring_fg = Color32::from_rgba_unmultiplied(242, 242, 246, 235);
-                let accent_stroke = egui::Stroke::new(1.4, ring_fg);
+                let accent_stroke = egui::Stroke::new(1.4_f32, ring_fg);
                 fg.circle_filled(st.anchor, 13.0, ring_bg);
                 fg.circle_stroke(st.anchor, 13.0, accent_stroke);
                 fg.circle_filled(st.anchor, 2.5, ring_fg);
@@ -183,7 +183,7 @@ pub fn handle_middle_or_alt_pan(ui: &mut Ui) {
                 if offset.length() > 16.0 {
                     fg.line_segment(
                         [st.anchor, pos],
-                        egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(242, 242, 246, 70)),
+                        egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(242, 242, 246, 70)),
                     );
                 }
 
@@ -292,8 +292,7 @@ pub fn render_source_lines(
                     );
                 }
 
-                let mut layouter = |ui: &Ui, buf: &str, _wrap_width: f32| {
-                    let text = buf;
+                let mut layouter = |ui: &Ui, text: &str, _wrap_width: f32| {
                     let mut full_job = LayoutJob::default();
                     full_job.wrap.max_width = if wrap { code_w } else { f32::INFINITY };
                     full_job.wrap.break_anywhere = wrap;

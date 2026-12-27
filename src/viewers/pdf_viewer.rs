@@ -300,7 +300,7 @@ pub fn render_pdf_viewer(
         painter.rect_stroke(
             canvas_rect,
             CornerRadius::same(8),
-            Stroke::new(1.0, p.border_subtle),
+            Stroke::new(1.0_f32, p.border_subtle),
             StrokeKind::Inside,
         );
     }
@@ -464,7 +464,7 @@ pub fn render_pdf_viewer(
         painter.rect_stroke(
             page_rect,
             CornerRadius::ZERO,
-            Stroke::new(1.0, border_col),
+            Stroke::new(1.0_f32, border_col),
             StrokeKind::Outside,
         );
     }

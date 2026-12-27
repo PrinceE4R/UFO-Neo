@@ -53,7 +53,7 @@ pub fn render_landing(
                 14.0,
                 8.0,
                 6.0,
-                Stroke::new(1.5, p.border_strong),
+                Stroke::new(1.5_f32, p.border_strong),
             );
 
             // Crisp Phosphor upload icon
@@ -126,7 +126,7 @@ pub fn render_landing(
             ui.add_space(14.0);
             egui::Frame::new()
                 .fill(p.bg_surface)
-                .stroke(Stroke::new(1.0, p.status_error))
+                .stroke(Stroke::new(1.0_f32, p.status_error))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(14, 8))
                 .show(ui, |ui| {

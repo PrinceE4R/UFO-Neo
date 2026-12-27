@@ -10,6 +10,7 @@ pub mod office_viewer;
 pub mod web_dev_viewer;
 pub mod figma_decode;
 pub mod media_probe;
+pub mod video_crt_wgpu;
 pub mod video_viewer;
 pub mod html;
 pub mod image_decode;
@@ -17,6 +18,7 @@ pub mod image_viewer;
 pub mod log_viewer;
 pub mod markdown;
 pub mod markup;
+pub mod cad_decode;
 pub mod model3d_decode;
 pub mod model3d_viewer;
 pub mod model3d_wgpu;
@@ -279,7 +281,7 @@ pub fn render_document_body(
             ui.centered_and_justified(|ui| {
                 egui::Frame::new()
                     .fill(p.bg_surface)
-                    .stroke(Stroke::new(1.0, p.border_strong))
+                    .stroke(Stroke::new(1.0_f32, p.border_strong))
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin::same(28))
                     .show(ui, |ui| {

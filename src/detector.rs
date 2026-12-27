@@ -295,6 +295,21 @@ pub enum Model3DKind {
     AnimationData,
     SkeletonData,
     TextureAtlas,
+    // Section 5 & 6 CAD, B-Rep, BIM, CAM & Additive Manufacturing
+    Step,
+    Iges,
+    Brep,
+    Dxf,
+    Dwg,
+    Ifc,
+    ThreeMf,
+    Amf,
+    Off,
+    Vrm,
+    Gcode,
+    OpenScad,
+    FreeCad,
+    CadNative,
 }
 
 impl Model3DKind {
@@ -335,6 +350,20 @@ impl Model3DKind {
             Self::AnimationData => "ANIM",
             Self::SkeletonData => "SKEL",
             Self::TextureAtlas => "ATLAS",
+            Self::Step => "STEP",
+            Self::Iges => "IGES",
+            Self::Brep => "BREP",
+            Self::Dxf => "DXF",
+            Self::Dwg => "DWG",
+            Self::Ifc => "IFC",
+            Self::ThreeMf => "3MF",
+            Self::Amf => "AMF",
+            Self::Off => "OFF",
+            Self::Vrm => "VRM",
+            Self::Gcode => "GCODE",
+            Self::OpenScad => "SCAD",
+            Self::FreeCad => "FCSTD",
+            Self::CadNative => "CAD",
         }
     }
 }
@@ -929,6 +958,27 @@ fn detect_model3d_extension(ext: &str) -> Option<FileFormat> {
         "anim" => model3d(Model3DKind::AnimationData, "3D Animation Clip"),
         "skeleton" => model3d(Model3DKind::SkeletonData, "3D Skeleton Hierarchy"),
         "atlas" => model3d(Model3DKind::TextureAtlas, "Texture Atlas Definition"),
+        // Section 5 & 6 CAD, B-Rep, BIM, CAM & Additive Manufacturing
+        "step" | "stp" | "p21" => model3d(Model3DKind::Step, "STEP ISO-10303-21 CAD B-Rep"),
+        "iges" | "igs" => model3d(Model3DKind::Iges, "IGES CAD Exchange Model"),
+        "brep" | "brp" => model3d(Model3DKind::Brep, "OpenCASCADE Native B-Rep"),
+        "dxf" => model3d(Model3DKind::Dxf, "AutoCAD DXF 2D/3D Drawing"),
+        "dwg" => model3d(Model3DKind::Dwg, "AutoCAD DWG Drawing"),
+        "ifc" => model3d(Model3DKind::Ifc, "IFC BIM Architecture Model"),
+        "3mf" => model3d(Model3DKind::ThreeMf, "3D Manufacturing Format (.3MF)"),
+        "amf" => model3d(Model3DKind::Amf, "Additive Manufacturing Format (.AMF)"),
+        "off" => model3d(Model3DKind::Off, "Object File Format (.OFF)"),
+        "vrm" => model3d(Model3DKind::Vrm, "VRM 3D Avatar (glTF 2.0)"),
+        "gcode" | "gco" | "nc" | "ngc" | "tap" | "cnc" => {
+            model3d(Model3DKind::Gcode, "G-Code / CNC 3D Toolpath")
+        }
+        "scad" | "csg" => model3d(Model3DKind::OpenScad, "OpenSCAD Parametric CAD"),
+        "fcstd" => model3d(Model3DKind::FreeCad, "FreeCAD Project (.FCStd)"),
+        "sldprt" | "sldasm" | "slddrw" | "ipt" | "iam" | "catpart" | "catproduct" | "prt"
+        | "asm" | "x_t" | "x_b" | "sat" | "sab" | "3dm" | "skp" | "rvt" | "rfa" | "jt"
+        | "x" | "b3d" | "pmx" | "pmd" => {
+            model3d(Model3DKind::CadNative, "CAD / 3D Engineering Assembly")
+        }
         _ => return None,
     };
     Some(f)
@@ -1124,7 +1174,7 @@ fn detect_by_magic_bytes(bytes: &[u8], ext: &str) -> Option<FileFormat> {
     if bytes.starts_with(b"BM") && matches!(ext, "bmp" | "dib" | "") {
         return Some(img(ImageKind::Bmp, "Bitmap (BMP)"));
     }
-    if bytes.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
+    if bytes.starts_with(&[0x50, 0x4B, 0x03, 0x04]) || bytes.starts_with(&[0x50, 0x4B, 0x05, 0x06]) {
         if ext == "ora" {
             return Some(img(ImageKind::Ora, "OpenRaster Layered Image"));
         }
@@ -1145,9 +1195,21 @@ fn detect_by_magic_bytes(bytes: &[u8], ext: &str) -> Option<FileFormat> {
         }
         if matches!(
             ext,
-            "jar" | "war" | "ear" | "apk" | "aab" | "ipa" | "whl" | "egg" | "nupkg" | "msix" | "appx" | "appxbundle" | "rlib"
+            "jar" | "war" | "ear" | "apk" | "aab" | "ipa" | "whl" | "egg" | "nupkg" | "msix" | "appx" | "appxbundle" | "apks" | "xapk"
         ) {
-            return Some(binary(BinaryKind::PackageArchive, "Compiled Package Archive"));
+            let pkg_name = match ext {
+                "jar" | "war" | "ear" => "Java Archive Package (JAR/WAR/EAR)",
+                "apk" | "aab" | "apks" | "xapk" => "Android Application Package (APK)",
+                "ipa" => "iOS Application Archive (IPA)",
+                "whl" | "egg" => "Python Package Archive (WHL/EGG)",
+                "nupkg" => "NuGet Package Archive (NUPKG)",
+                "msix" | "appx" | "appxbundle" => "Windows App Package (MSIX/APPX)",
+                _ => "ZIP-Based Package Archive",
+            };
+            return Some(archive_sec_fmt(ArchiveSecurityKind::Archive, pkg_name));
+        }
+        if ext == "rlib" {
+            return Some(binary(BinaryKind::PackageArchive, "Rust Compiled Library (RLIB)"));
         }
         match ext {
             "docx" | "docm" | "dotx" | "dotm" => {
@@ -1176,18 +1238,17 @@ fn detect_by_magic_bytes(bytes: &[u8], ext: &str) -> Option<FileFormat> {
             "idml" => return Some(office(OfficeKind::Idml, "Adobe InDesign Markup (IDML)")),
             "kmz" => return Some(data(DataKind::Geospatial, "Compressed KML (KMZ)")),
             "npz" => return Some(data(DataKind::MlModel, "NumPy Compressed Archive (NPZ)")),
+            "3mf" => return Some(model3d(Model3DKind::ThreeMf, "3D Manufacturing Format (.3MF)")),
+            "fcstd" => return Some(model3d(Model3DKind::FreeCad, "FreeCAD Project (.FCStd)")),
             _ => {}
         }
-        let (cat, name, phase) = match ext {
-            "cbz" => ("Comic", "Comic Book ZIP", "Phase 10 (Comics & Archives)"),
-            "3mf" => ("3D / CAD", "3D Manufacturing Format", "Phase 10 (CAD & Archives)"),
-            _ => ("Archive", "ZIP Archive", "Phase 10 (Archives & Packages)"),
+        let name = match ext {
+            "cbz" => "Comic Book ZIP Archive (CBZ)",
+            "pk3" | "pk4" => "ZIP-Based Game Package (PK3/PK4)",
+            "zip" | "" => "ZIP Compressed Archive",
+            _ => "ZIP-Compatible Archive",
         };
-        return Some(FileFormat::UnsupportedPhase {
-            category: cat,
-            format_name: name.into(),
-            planned_phase: phase,
-        });
+        return Some(archive_sec_fmt(ArchiveSecurityKind::Archive, name));
     }
     if bytes.starts_with(b"\x7FELF") {
         return Some(binary(BinaryKind::ElfBinary, "ELF Executable / Object"));
@@ -1932,6 +1993,16 @@ pub fn detect_archive_security_mobile_dev(
         }
         "strings" => return Some(text(TextKind::SourceCode, "Apple Localization Strings")),
         "command" => return Some(text(TextKind::SourceCode, "macOS Shell Command")),
+        // Section 19 text-based Game Dev, Shaders, Godot, Unity, Unreal & Valve formats
+        "gdshader" | "shader" | "compute" | "hlsl" | "glsl" | "wgsl" | "vert" | "frag"
+        | "geom" | "tesc" | "tese" | "comp" | "fx" | "usf" | "ush" => {
+            return Some(text(TextKind::SourceCode, "GPU Shader Source"));
+        }
+        "tscn" | "tres" | "import" | "godot" | "unity" | "prefab" | "asset" | "meta"
+        | "uproject" | "uplugin" | "vmat" | "kv" | "kv3" | "mat" | "material" | "yarn" => {
+            return Some(text(TextKind::SourceCode, "Game Engine Scene / Material / Config"));
+        }
+        "ttml" => return Some(text(TextKind::SourceCode, "Timed Text Markup (TTML)")),
         _ => {}
     }
 
@@ -1979,7 +2050,68 @@ pub fn detect_archive_security_mobile_dev(
         "obb" | "aar" => (ArchiveSecurityKind::MobilePkg, "Android Archive / Expansion (AAR/OBB)"),
         "ipsw" => (ArchiveSecurityKind::MobilePkg, "Apple Firmware Restore Image (IPSW)"),
         "car" | "assetcatalog" => (ArchiveSecurityKind::MobilePkg, "Apple Compiled Asset Catalog (CAR)"),
-        "framework" | "xcframework" => (ArchiveSecurityKind::MobilePkg, "Apple Framework Bundle"),
+        "framework" | "xcframework" | "app" | "dsym" => (ArchiveSecurityKind::MobilePkg, "Apple App / Framework / dSYM Bundle"),
+
+        // Section 19: Game Development & Modding (Binary Engines, Shaders, Maps, Audio Banks, Saves, Mods)
+        "spv" => (ArchiveSecurityKind::Archive, "SPIR-V Compiled Shader Binary"),
+        "uasset" | "umap" | "utoc" | "ucas" => (ArchiveSecurityKind::Archive, "Unreal Engine Asset / Map Package"),
+        "vtex" | "vmesh" | "tex" | "texture" | "sprite" => (ArchiveSecurityKind::Archive, "Game Engine Texture / Mesh / Sprite Asset"),
+        "bsp" | "nav" | "navmesh" => (ArchiveSecurityKind::Archive, "Game Engine BSP Map / NavMesh"),
+        "bank" | "fsb" | "wem" | "bnk" => (ArchiveSecurityKind::Archive, "FMOD / Wwise Game Audio Bank"),
+        "save" | "sav" | "slot" | "replay" | "demo" | "dem" | "ghost" | "profile" => (
+            ArchiveSecurityKind::Archive,
+            "Game Save / Replay / Demo Recording",
+        ),
+        "esp" | "esm" | "esl" => (ArchiveSecurityKind::Archive, "Bethesda Creation Engine Plugin (ESP/ESM/ESL)"),
+        "bsa" | "ba2" => (ArchiveSecurityKind::Archive, "Bethesda Game Archive (BSA/BA2)"),
+        "asi" | "mod" => (ArchiveSecurityKind::Archive, "Game Mod / ASI Plugin Binary"),
+        "res" => (ArchiveSecurityKind::Archive, "Godot / Game Binary Resource"),
+
+        // Remaining Base-Version Container / Project / Binary Formats from Master Spec
+        "aep" | "aepx" | "prproj" | "mogrt" | "drp" | "dra" | "fcpxml" | "imovieproj" | "veg" | "kdenlive" | "mlt" | "otio" => (
+            ArchiveSecurityKind::Archive,
+            "Video Editing / Compositing Project",
+        ),
+        "braw" | "r3d" | "ari" | "crm" | "dpx" | "cin" | "dv" | "yuv" | "h264" | "h265" | "264" | "265" | "hevc" | "vp9" | "av1" => (
+            ArchiveSecurityKind::Archive,
+            "Cinema RAW / Broadcast Video Stream",
+        ),
+        "als" | "alp" | "flp" | "logicx" | "band" | "aup" | "aup3" | "rpp" | "sesx" | "npr" | "cpr" => (
+            ArchiveSecurityKind::Archive,
+            "DAW Audio Production Project",
+        ),
+        "vst" | "vst3" | "component" | "aaxplugin" | "sf2" | "sf3" | "sfz" | "fxp" | "fxb" | "preset" | "rex" | "rx2" | "pcm" | "voc" | "3ga" => (
+            ArchiveSecurityKind::Archive,
+            "Audio Plugin / SoundFont / Sample Asset",
+        ),
+        "ifczip" | "f3d" | "f3z" | "fcstd1" | "catdrawing" | "easm" | "edrw" | "eprt" | "idw" | "ipn" | "par" | "dws" | "dwt" | "ctb" | "gh" | "3w" | "bgcode" | "gc" | "gx" | "photon" | "pwmo" | "pwmx" | "sl1" | "sl2" | "g3d" => (
+            ArchiveSecurityKind::Archive,
+            "CAD / BIM / Slicer / 3D Print Package",
+        ),
+        "las" | "laz" | "e57" | "pcd" | "pts" | "ptx" | "xyz" => (
+            ArchiveSecurityKind::Archive,
+            "LiDAR / 3D Point Cloud Dataset",
+        ),
+        "shp" | "shx" | "dbf" | "prj" => (
+            ArchiveSecurityKind::Archive,
+            "ESRI Shapefile GIS Dataset",
+        ),
+        "grb" | "grb2" | "grib" | "cdf" | "zarr" | "vti" | "vtp" | "vtr" | "vts" | "unv" | "nas" | "op2" | "inp" | "cas" | "fchk" | "wfn" | "cube" | "qasm" | "qobj" | "qpy" => (
+            ArchiveSecurityKind::Archive,
+            "Scientific / CFD / FEA / Quantum Dataset",
+        ),
+        "ckpt" | "checkpoint" | "weights" | "pb" | "joblib" | "rdata" | "rds" => (
+            ArchiveSecurityKind::Archive,
+            "Machine Learning / R Statistical Model Artifact",
+        ),
+        "odb" | "mdf" | "ldf" | "ndf" | "ibd" | "frm" | "myd" | "myi" | "db-wal" | "db-shm" | "dump" | "orc" | "idx" | "chk" => (
+            ArchiveSecurityKind::Archive,
+            "Database Storage / Index / Dump File",
+        ),
+        "abw" | "qxd" | "qxp" | "vfb" | "vfc" | "fpp" => (
+            ArchiveSecurityKind::Archive,
+            "Publishing / Font Source / Document Container",
+        ),
         _ => return None,
     };
     Some(archive_sec_fmt(kind, name))

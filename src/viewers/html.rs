@@ -57,7 +57,7 @@ pub fn render_html(
                     if has_scripts {
                         egui::Frame::new()
                             .fill(p.bg_surface)
-                            .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.7)))
+                            .stroke(Stroke::new(1.0_f32, p.accent.gamma_multiply(0.7)))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::symmetric(14, 10))
                             .show(ui, |ui| {
@@ -160,7 +160,7 @@ pub fn render_html(
                             HtmlNode::BlockQuote(txt) => {
                                 egui::Frame::new()
                                     .fill(p.bg_surface)
-                                    .stroke(Stroke::new(1.0, p.border_subtle))
+                                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
                                     .corner_radius(CornerRadius::same(6))
                                     .inner_margin(Margin::symmetric(14, 10))
                                     .show(ui, |ui| {
@@ -505,8 +505,11 @@ fn collapse_ws(s: &str) -> String {
 fn open_in_system_browser(path: &Path) {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = std::process::Command::new("cmd")
             .args(["/C", "start", "", &path.display().to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
     #[cfg(target_os = "macos")]

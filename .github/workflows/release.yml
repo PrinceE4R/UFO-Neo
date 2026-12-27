@@ -1,0 +1,191 @@
+name: Release Build (Windows, Linux, macOS)
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*'
+      - 'v[0-9]*.[0-9]*-alpha*'
+      - 'v[0-9]*.[0-9]*-beta*'
+      - 'v[0-9]*.[0-9]*-pre*'
+      - 'v[0-9]*.[0-9]*-rc*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v27.1, v27.1-alpha, v27.1-beta, v27.1-pre, v27.1-rc1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate-tag:
+    name: Validate Tag & Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      valid: ${{ steps.meta.outputs.valid }}
+    steps:
+      - name: Parse and validate release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+
+          # Matches: vXX.X, vXX.X-alpha, vXX.X-beta, vXX.X-pre, vXX.X-rcX (and optional numeric suffixes)
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?(-(alpha|beta|pre)[0-9]*|-rc[0-9]+)?$ ]]; then
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Tag '$TAG' does not match supported release patterns (vXX.X, vXX.X-alpha, vXX.X-beta, vXX.X-pre, vXX.X-rcX)."
+            exit 1
+          fi
+
+          if [[ "$TAG" =~ -(alpha|beta|pre|rc) ]]; then
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Validated tag: $TAG"
+
+  build-and-release:
+    name: Build & Release (${{ matrix.label }})
+    needs: validate-tag
+    if: needs.validate-tag.outputs.valid == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows (x86_64)
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin_name: ufo-neo.exe
+            archive_ext: zip
+            platform_slug: windows-x86_64
+          - label: Linux (x86_64)
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin_name: ufo-neo
+            archive_ext: tar.gz
+            platform_slug: linux-x86_64
+          - label: macOS (arm64)
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bin_name: ufo-neo
+            archive_ext: tar.gz
+            platform_slug: macos-arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux system & OpenCASCADE dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-3-dev \
+            libasound2-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libvulkan-dev \
+            libssl-dev \
+            libocct-data-exchange-dev \
+            libocct-modeling-algorithms-dev \
+            libocct-foundation-dev
+
+      - name: Install macOS OpenCASCADE (OCCT)
+        if: runner.os == 'macOS'
+        run: brew install opencascade
+
+      - name: Install Windows OpenCASCADE (OCCT via micromamba)
+        if: runner.os == 'Windows'
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: occt-env
+          create-args: >-
+            -c conda-forge
+            occt
+
+      - name: Configure Windows OCCT environment paths
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $root = "$env:MAMBA_ROOT_PREFIX\envs\occt-env\Library"
+          if (Test-Path "$root\include\opencascade\BRepMesh_IncrementalMesh.hxx") {
+            echo "OCCT_INCLUDE_DIR=$root\include\opencascade" >> $env:GITHUB_ENV
+            echo "OCCT_LIB_DIR=$root\lib" >> $env:GITHUB_ENV
+            echo "OCCT_BIN_DIR=$root\bin" >> $env:GITHUB_ENV
+            Write-Host "Configured Windows OCCT at $root"
+          }
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform_slug }}
+
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package Windows archive (.zip + OCCT DLLs)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.validate-tag.outputs.tag }}"
+          $asset = "ufo-neo-$tag-${{ matrix.platform_slug }}.zip"
+          $stage = "release-stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" -Destination "$stage/"
+          if ($env:OCCT_BIN_DIR -and (Test-Path $env:OCCT_BIN_DIR)) {
+            Get-ChildItem "$env:OCCT_BIN_DIR" -Filter "TK*.dll" | Copy-Item -Destination "$stage/"
+            Get-ChildItem "$env:OCCT_BIN_DIR" -Filter "tbb*.dll" | Copy-Item -Destination "$stage/"
+          }
+          if (Test-Path "README.md") { Copy-Item "README.md" -Destination "$stage/" }
+          if (Test-Path "LICENSE") { Copy-Item "LICENSE" -Destination "$stage/" }
+          Compress-Archive -Path "$stage/*" -DestinationPath $asset -Force
+          echo "ASSET_PATH=$asset" >> $env:GITHUB_ENV
+
+      - name: Package Unix archive (.tar.gz)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          TAG="${{ needs.validate-tag.outputs.tag }}"
+          ASSET="ufo-neo-${TAG}-${{ matrix.platform_slug }}.tar.gz"
+          STAGE="release-stage"
+          mkdir -p "$STAGE"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$STAGE/"
+          chmod +x "$STAGE/${{ matrix.bin_name }}"
+          [ -f README.md ] && cp README.md "$STAGE/" || true
+          [ -f LICENSE ] && cp LICENSE "$STAGE/" || true
+          tar -czf "$ASSET" -C "$STAGE" .
+          echo "ASSET_PATH=$ASSET" >> "$GITHUB_ENV"
+
+      - name: Upload asset to GitHub Release (independent per OS)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.validate-tag.outputs.tag }}
+          name: UFO Neo ${{ needs.validate-tag.outputs.tag }}
+          prerelease: ${{ needs.validate-tag.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: ${{ env.ASSET_PATH }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

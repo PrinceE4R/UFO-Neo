@@ -16,10 +16,8 @@ use crate::viewers::media_probe::format_timecode;
 use crate::viewers::pdf_viewer::{LoadedPdf, PdfColorFilter, PdfScaleMode, PdfViewOptions};
 use crate::viewers::video_viewer::{CrtMode, VideoPlayer, VideoScaleMode};
 use crate::viewers::text_common::{count_search_matches, TextViewOptions};
-use eframe::egui::{
-    self, color_picker, Color32, CornerRadius, CursorIcon, Margin, Pos2, Rect, Sense, Stroke,
-    StrokeKind, TextureHandle, Ui, Vec2,
-};
+use eframe::egui::{self, color_picker, Color32, CornerRadius, CursorIcon, Margin, Pos2, Rect, Sense, Stroke,
+    StrokeKind, TextureHandle, Ui, Vec2, FontId, Response};
 
 #[derive(Clone, Copy)]
 struct TabDragState {
@@ -94,7 +92,7 @@ pub fn render_topbar(
                 // Sleek framed brand pill (click to go home, hold & drag to move window!)
                 let brand_resp = egui::Frame::new()
                     .fill(p.bg_surface)
-                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(Margin::symmetric(11, 4))
                     .show(ui, |ui| {
@@ -135,7 +133,7 @@ pub fn render_topbar(
                     let display_path = truncate_path(path, 42);
                     let path_resp = egui::Frame::new()
                         .fill(p.bg_surface_alt)
-                        .stroke(Stroke::new(1.0, p.border_subtle))
+                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
                         .corner_radius(CornerRadius::same(13))
                         .inner_margin(Margin::symmetric(10, 4))
                         .show(ui, |ui| {
@@ -333,18 +331,18 @@ pub fn render_topbar(
                                         let is_dragging_this =
                                             drag_state.map_or(false, |ds| ds.idx == idx);
                                         let (fill, fg, stroke) = if tab.active {
-                                            (p.accent, p.on_accent, Stroke::new(1.2, p.accent))
+                                            (p.accent, p.on_accent, Stroke::new(1.2_f32, p.accent))
                                         } else if tab.in_split_group {
                                             (
                                                 p.bg_surface_alt,
                                                 p.text_primary,
-                                                Stroke::new(1.4, p.accent),
+                                                Stroke::new(1.4_f32, p.accent),
                                             )
                                         } else {
                                             (
                                                 p.bg_surface,
                                                 p.text_primary,
-                                                Stroke::new(1.0, p.border_strong),
+                                                Stroke::new(1.0_f32, p.border_strong),
                                             )
                                         };
                                         let fill = if is_dragging_this {
@@ -657,7 +655,7 @@ pub fn render_topbar(
                                             ghost_rect,
                                             CornerRadius::same(15),
                                             p.accent,
-                                            Stroke::new(1.5, p.on_accent),
+                                            Stroke::new(1.5_f32, p.on_accent),
                                             StrokeKind::Inside,
                                         );
                                         fg_painter.text(
@@ -682,7 +680,7 @@ pub fn render_topbar(
                                         }
                                         fg_painter.line_segment(
                                             [Pos2::new(bar_x, bar_top), Pos2::new(bar_x, bar_bot)],
-                                            Stroke::new(2.5, p.accent),
+                                            Stroke::new(2.5_f32, p.accent),
                                         );
                                     }
                                 }
@@ -746,7 +744,7 @@ fn accent_picker_pill(
             rect,
             CornerRadius::same(14),
             p.bg_surface,
-            Stroke::new(1.0, border),
+            Stroke::new(1.0_f32, border),
             StrokeKind::Inside,
         );
         // Major swatch dot
@@ -754,7 +752,7 @@ fn accent_picker_pill(
         // Minor swatch dot with subtle ring
         let minor_c = Pos2::new(rect.left() + 28.0, rect.center().y);
         painter.circle_filled(minor_c, 6.0, minor);
-        painter.circle_stroke(minor_c, 6.0, Stroke::new(1.0, p.border_strong));
+        painter.circle_stroke(minor_c, 6.0, Stroke::new(1.0_f32, p.border_strong));
         painter.text(
             Pos2::new(rect.left() + 41.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
@@ -774,7 +772,7 @@ fn unified_theme_pill(
     minor: Color32,
     active: bool,
     p: &Palette,
-) -> egui::Response {
+) -> Response {
     let mode_icon = match mode {
         ThemeMode::Dark => egui_phosphor::regular::MOON,
         ThemeMode::Light => egui_phosphor::regular::SUN,
@@ -801,21 +799,21 @@ fn unified_theme_pill(
         rect,
         CornerRadius::same(13),
         fill,
-        Stroke::new(1.0, border),
+        Stroke::new(1.0_f32, border),
         StrokeKind::Inside,
     );
     // Two swatch dots (Major + Minor) + Sun/Moon icon right beside them + "THEME"
     let c1 = Pos2::new(rect.left() + 14.0, rect.center().y);
     let c2 = Pos2::new(rect.left() + 25.0, rect.center().y);
     ui.painter().circle_filled(c1, 5.0, major);
-    ui.painter().circle_stroke(c1, 5.0, Stroke::new(1.0, fg));
+    ui.painter().circle_stroke(c1, 5.0, Stroke::new(1.0_f32, fg));
     ui.painter().circle_filled(c2, 5.0, minor);
-    ui.painter().circle_stroke(c2, 5.0, Stroke::new(1.0, fg));
+    ui.painter().circle_stroke(c2, 5.0, Stroke::new(1.0_f32, fg));
     ui.painter().text(
         Pos2::new(rect.left() + 35.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         format!("{} THEME", mode_icon),
-        egui::FontId::proportional(11.0),
+        FontId::proportional(11.0),
         fg,
     );
     resp
@@ -842,24 +840,30 @@ pub fn render_color_picker_window(
     let mut close_clicked = false;
     let win_frame = egui::Frame::NONE
         .fill(p.bg_surface)
-        .stroke(Stroke::new(1.2, p.border_strong))
+        .stroke(Stroke::new(1.2_f32, p.border_strong))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::same(0));
 
+    let default_x = (ctx.screen_rect().right() - 944.0).max(20.0);
     egui::Window::new("ufo_theme_fonts_window")
         .title_bar(false)
+        .order(egui::Order::Foreground)
         .frame(win_frame)
         .collapsible(false)
         .resizable(false)
-        .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-324.0, 56.0))
+        .movable(true)
+        .default_pos(Pos2::new(default_x, 56.0))
         .show(ctx, |ui| {
             let total_win_w = 620.0;
             ui.set_min_width(total_win_w);
             ui.set_max_width(total_win_w);
             ui.spacing_mut().item_spacing.y = 0.0;
 
-            // Custom full-bleed themed header bar (exact width = total_win_w, zero inner border artifact)
-            let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(total_win_w, 36.0), Sense::hover());
+            // Custom full-bleed themed draggable header bar (exact width = total_win_w, zero inner border artifact)
+            let (hdr_rect, hdr_resp) = ui.allocate_exact_size(Vec2::new(total_win_w, 36.0), Sense::hover());
+            if hdr_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+            }
             ui.painter().rect_filled(
                 hdr_rect,
                 CornerRadius {
@@ -872,13 +876,13 @@ pub fn render_color_picker_window(
             );
             ui.painter().line_segment(
                 [Pos2::new(hdr_rect.left(), hdr_rect.bottom()), Pos2::new(hdr_rect.right(), hdr_rect.bottom())],
-                Stroke::new(1.0, p.border_subtle),
+                Stroke::new(1.0_f32, p.border_subtle),
             );
             ui.painter().text(
                 Pos2::new(hdr_rect.left() + 14.0, hdr_rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 format!("{}  THEME & FONTS", egui_phosphor::regular::PALETTE),
-                egui::FontId::proportional(12.0),
+                FontId::proportional(12.0),
                 p.accent,
             );
             let close_rect = Rect::from_center_size(
@@ -894,7 +898,7 @@ pub fn render_color_picker_window(
                 close_rect.center(),
                 egui::Align2::CENTER_CENTER,
                 egui_phosphor::regular::X,
-                egui::FontId::proportional(13.0),
+                FontId::proportional(13.0),
                 p.text_primary,
             );
             if close_r.clicked() {
@@ -929,11 +933,11 @@ pub fn render_color_picker_window(
 
             // Row 2: Major (Accent/Sidebar) vs Minor (Canvas/Background) selector
             ui.horizontal(|ui| {
-                if pill_button(ui, "MAJOR (ACCENT)", *color_slot == ColorSlot::Major, p).clicked() {
+                if pill_button(ui, "PRIMARY", *color_slot == ColorSlot::Major, p).clicked() {
                     *color_slot = ColorSlot::Major;
                     *hex_buf = color_to_hex(theme_cfg.active_slot(*color_slot));
                 }
-                if pill_button(ui, "MINOR (CANVAS)", *color_slot == ColorSlot::Minor, p).clicked() {
+                if pill_button(ui, "CANVAS", *color_slot == ColorSlot::Minor, p).clicked() {
                     *color_slot = ColorSlot::Minor;
                     *hex_buf = color_to_hex(theme_cfg.active_slot(*color_slot));
                 }
@@ -941,10 +945,10 @@ pub fn render_color_picker_window(
 
             ui.add_space(10.0);
             let slot_caption = match (theme_cfg.mode, *color_slot) {
-                (ThemeMode::Dark, ColorSlot::Major) => "DARK · MAJOR COLOR (ACCENT & PANEL)",
-                (ThemeMode::Dark, ColorSlot::Minor) => "DARK · MINOR COLOR (CANVAS & SURFACE)",
-                (ThemeMode::Light, ColorSlot::Major) => "LIGHT · MAJOR COLOR (ACCENT & PANEL)",
-                (ThemeMode::Light, ColorSlot::Minor) => "LIGHT · MINOR COLOR (CANVAS & SURFACE)",
+                (ThemeMode::Dark, ColorSlot::Major) => "DARK · PRIMARY COLOR (ACCENT & PANEL)",
+                (ThemeMode::Dark, ColorSlot::Minor) => "DARK · CANVAS COLOR (BACKGROUND & SURFACE)",
+                (ThemeMode::Light, ColorSlot::Major) => "LIGHT · PRIMARY COLOR (ACCENT & PANEL)",
+                (ThemeMode::Light, ColorSlot::Minor) => "LIGHT · CANVAS COLOR (BACKGROUND & SURFACE)",
             };
             ui.label(
                 egui::RichText::new(slot_caption)
@@ -967,12 +971,12 @@ pub fn render_color_picker_window(
                     let is_sel = theme_cfg.active_slot(*color_slot) == *preset;
                     ui.painter().circle_filled(rect.center(), 10.0, *preset);
                     ui.painter()
-                        .circle_stroke(rect.center(), 10.0, Stroke::new(1.0, p.border_strong));
+                        .circle_stroke(rect.center(), 10.0, Stroke::new(1.0_f32, p.border_strong));
                     if is_sel {
                         ui.painter().circle_stroke(
                             rect.center(),
                             11.5,
-                            Stroke::new(2.0, p.text_primary),
+                            Stroke::new(2.0_f32, p.text_primary),
                         );
                     }
                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1067,6 +1071,7 @@ pub fn render_color_picker_window(
                 crate::theme::FontRole::Coding => (theme_cfg.coding_font_path.clone(), "Default (Roboto Mono)"),
             };
             let cur_lbl = crate::theme::font_label_for_path(cur_owned.as_deref(), def_name);
+            let is_default_font = cur_owned.is_none();
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(format!("ACTIVE: {}", cur_lbl))
@@ -1075,7 +1080,7 @@ pub fn render_color_picker_window(
                         .color(p.accent),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if pill_button(ui, "DEFAULT", cur_owned.is_none(), p).clicked() {
+                    if pill_button(ui, "DEFAULT", is_default_font, p).clicked() {
                         match *active_font_role {
                             crate::theme::FontRole::Display => theme_cfg.display_font_path = None,
                             crate::theme::FontRole::Body => theme_cfg.body_font_path = None,
@@ -1094,7 +1099,7 @@ pub fn render_color_picker_window(
             let fq = font_search.trim().to_ascii_lowercase();
             egui::Frame::NONE
                 .fill(p.bg_canvas)
-                .stroke(Stroke::new(1.0, p.border_subtle))
+                .stroke(Stroke::new(1.0_f32, p.border_subtle))
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::same(4))
                 .show(ui, |ui| {
@@ -1361,7 +1366,7 @@ pub fn render_image_bottom_bar(
                     ui.painter().rect_stroke(
                         sw_rect,
                         CornerRadius::same(3),
-                        Stroke::new(1.0, p.border_strong),
+                        Stroke::new(1.0_f32, p.border_strong),
                         StrokeKind::Inside,
                     );
                     ui.label(
@@ -1487,6 +1492,87 @@ pub fn render_image_bottom_bar(
     resave_clicked
 }
 
+
+/// Bottom viewer status & controls bar for Excel / ODS Spreadsheets (Zoom, Themed/Original, Re-Save).
+pub fn render_spreadsheet_bottom_bar(
+    ui: &mut Ui,
+    state: &mut crate::viewers::data_viewer::DataViewerState,
+    saved_feedback: f32,
+    p: &Palette,
+) -> bool {
+    let mut resave_clicked = false;
+    let (line_rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter()
+        .rect_filled(line_rect, CornerRadius::ZERO, p.border_subtle);
+
+    egui::Frame::new()
+        .fill(p.bg_canvas)
+        .inner_margin(Margin::symmetric(20, 10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(sheet) = state.sheets.get(state.active_sheet) {
+                    badge_pill(ui, &sheet.name.to_uppercase(), p);
+                    badge_pill(
+                        ui,
+                        &format!("{} × {}", sheet.rows.len(), sheet.num_cols),
+                        p,
+                    );
+                }
+                badge_pill(ui, &format!("{}%", (state.zoom * 100.0).round() as i32), p);
+                badge_pill(
+                    ui,
+                    if state.themed_sheet { "THEMED" } else { "ORIGINAL" },
+                    p,
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let save_label = if saved_feedback > 0.0 {
+                        format!("{} SAVED", egui_phosphor::regular::CHECK)
+                    } else {
+                        format!("{} RE-SAVE", egui_phosphor::regular::FLOPPY_DISK)
+                    };
+                    let r = pill_button(ui, &save_label, saved_feedback > 0.0, p);
+                    track_tooltip(&r, "RE-SAVE / EXPORT SPREADSHEET (CTRL+S)");
+                    if r.clicked() {
+                        resave_clicked = true;
+                    }
+
+                    let orig_r = pill_button(ui, "ORIGINAL", !state.themed_sheet, p);
+                    track_tooltip(&orig_r, "ORIGINAL SPREADSHEET PAPER & EXCEL COLORS");
+                    if orig_r.clicked() {
+                        state.themed_sheet = false;
+                    }
+
+                    let themed_lbl = format!("{} THEMED", egui_phosphor::regular::PALETTE);
+                    let themed_r = pill_button(ui, &themed_lbl, state.themed_sheet, p);
+                    track_tooltip(&themed_r, "ADAPTIVE UFO THEME SPREADSHEET MODE");
+                    if themed_r.clicked() {
+                        state.themed_sheet = true;
+                    }
+
+                    let zp = pill_button(ui, "+", false, p);
+                    track_tooltip(&zp, "ZOOM IN");
+                    if zp.clicked() {
+                        state.zoom = (state.zoom + 0.1).min(2.0);
+                    }
+                    let z_lbl = format!("{}%", (state.zoom * 100.0).round() as i32);
+                    let z100 = pill_button(ui, &z_lbl, (state.zoom - 1.0).abs() < 0.02, p);
+                    track_tooltip(&z100, "RESET ZOOM (100%)");
+                    if z100.clicked() {
+                        state.zoom = 1.0;
+                    }
+                    let zm = pill_button(ui, "-", false, p);
+                    track_tooltip(&zm, "ZOOM OUT");
+                    if zm.clicked() {
+                        state.zoom = (state.zoom - 0.1).max(0.5);
+                    }
+                });
+            });
+        });
+
+    resave_clicked
+}
 
 /// Bottom viewer status & controls bar for open PDF documents (Page Nav, Zoom, Themed Filter, Re-Save).
 pub fn render_pdf_bottom_bar(
@@ -1715,6 +1801,37 @@ pub fn render_model3d_bottom_bar(
                         ui.ctx().request_repaint();
                     }
 
+                    if !model.nodes.is_empty() {
+                        let sk_resp = pill_toggle(ui, "SKELETON", &mut opts.show_skeleton, p);
+                        track_tooltip(&sk_resp, "OVERLAY 3D SKELETON ON MESH");
+                        if sk_resp.changed() {
+                            opts.dirty = true;
+                            ui.ctx().request_repaint();
+                        }
+                    }
+
+                    if model.kind == crate::detector::Model3DKind::Step {
+                        let is_surf = opts.step_algo == crate::viewers::model3d_viewer::StepMeshAlgorithm::SurfaceBased;
+                        let s_resp = pill_button(ui, "SURFACE BASED", is_surf, p);
+                        track_tooltip(&s_resp, "Shows Step as seperate surfaces (high res)");
+                        if s_resp.clicked() && !is_surf {
+                            opts.step_redecode_requested =
+                                Some(crate::viewers::model3d_viewer::StepMeshAlgorithm::SurfaceBased);
+                            ui.ctx().request_repaint();
+                        }
+                        let is_mod = opts.step_algo == crate::viewers::model3d_viewer::StepMeshAlgorithm::ModelBased;
+                        let m_resp = pill_button(ui, "MODEL BASED", is_mod, p);
+                        track_tooltip(
+                            &m_resp,
+                            "Shows step as closed triangular Mesh (Low res, color and alpha supported)",
+                        );
+                        if m_resp.clicked() && !is_mod {
+                            opts.step_redecode_requested =
+                                Some(crate::viewers::model3d_viewer::StepMeshAlgorithm::ModelBased);
+                            ui.ctx().request_repaint();
+                        }
+                    }
+
                     if !model.animations.is_empty() {
                         let play_lbl = if opts.anim_playing {
                             format!("{} PAUSE", egui_phosphor::regular::PAUSE)
@@ -1825,12 +1942,11 @@ pub fn render_audio_bottom_bar(
                 }
 
                 ui.add_space(6.0);
-                let shown_secs = player.scrub_preview_secs.unwrap_or(player.position_secs);
                 badge_pill(
                     ui,
                     &format!(
                         "{} / {}",
-                        format_timecode(shown_secs),
+                        format_timecode(player.position_secs),
                         format_timecode(player.info.duration_secs)
                     ),
                     p,

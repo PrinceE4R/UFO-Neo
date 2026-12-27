@@ -135,7 +135,7 @@ fn render_email(ui: &mut Ui, source: &str, opts: &TextViewOptions, p: &Palette) 
                     if opts.wrap { ui.set_max_width(860.0); }
                     egui::Frame::new()
                         .fill(p.bg_surface)
-                        .stroke(Stroke::new(1.0, p.border_strong))
+                        .stroke(Stroke::new(1.0_f32, p.border_strong))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::same(16))
                         .show(ui, |ui| {
@@ -290,7 +290,7 @@ fn render_vcard(ui: &mut Ui, source: &str, opts: &TextViewOptions, p: &Palette) 
 
                         egui::Frame::new()
                             .fill(p.bg_surface)
-                            .stroke(Stroke::new(1.0, p.border_strong))
+                            .stroke(Stroke::new(1.0_f32, p.border_strong))
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(Margin::same(16))
                             .show(ui, |ui| {
@@ -387,7 +387,7 @@ fn render_calendar(ui: &mut Ui, source: &str, opts: &TextViewOptions, p: &Palett
 
                         egui::Frame::new()
                             .fill(p.bg_surface)
-                            .stroke(Stroke::new(1.0, p.border_strong))
+                            .stroke(Stroke::new(1.0_f32, p.border_strong))
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(Margin::same(16))
                             .show(ui, |ui| {
@@ -475,10 +475,7 @@ fn render_fb2(ui: &mut Ui, source: &str, opts: &TextViewOptions, p: &Palette) {
             }
             Ok(XmlEvent::Text(e)) => {
                 let raw_str = String::from_utf8_lossy(e.as_ref());
-                let text = match quick_xml::escape::unescape(&raw_str) {
-                    Ok(unescaped) => unescaped.trim().to_string(),
-                    Err(_) => raw_str.trim().to_string(),
-                };
+                let text = quick_xml::escape::unescape(&raw_str).map(|c| c.into_owned()).unwrap_or_else(|_| raw_str.into_owned()).trim().to_string();
                 if text.is_empty() {
                     continue;
                 }

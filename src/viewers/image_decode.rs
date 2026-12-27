@@ -299,7 +299,7 @@ fn decode_avif(bytes: &[u8]) -> Result<LoadedImage, String> {
                 let rgba = f
                     .pixels
                     .to_rgba8()
-                    .map_err(|e| format!("AVIF frame convert error: {}", e))?;
+                    .map_err(|e| format!("AVIF RGBA8 convert error: {}", e))?;
                 w = rgba.width();
                 h = rgba.height();
                 frames.push(ImageFrame {
@@ -335,7 +335,7 @@ fn decode_avif(bytes: &[u8]) -> Result<LoadedImage, String> {
     let decoded = zenavif::decode(bytes).map_err(|e| format!("AVIF decode error: {}", e))?;
     let rgba = decoded
         .to_rgba8()
-        .map_err(|e| format!("AVIF convert error: {}", e))?;
+        .map_err(|e| format!("AVIF RGBA8 convert error: {}", e))?;
     let w = rgba.width();
     let h = rgba.height();
     let pixels = rgba
@@ -1418,7 +1418,7 @@ pub fn tonemap_hdr_rgba(
                 dst[2] = bi;
             }
             ChannelView::Luma => {
-                let l = ((0.2126 * ri as f32 + 0.7152 * gi as f32 + 0.0722 * bi as f32) as u8);
+                let l = (0.2126 * ri as f32 + 0.7152 * gi as f32 + 0.0722 * bi as f32) as u8;
                 dst[0] = l;
                 dst[1] = l;
                 dst[2] = l;

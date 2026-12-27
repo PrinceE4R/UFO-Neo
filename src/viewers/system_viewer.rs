@@ -1,7 +1,7 @@
 use crate::detector::SystemKind;
 use crate::theme::{pill_button, pill_search_bar, Palette};
 use eframe::egui::{
-    self, CornerRadius, Margin, RichText, ScrollArea, Stroke, Ui,
+    self, Margin, RichText, ScrollArea, Stroke, Ui,
 };
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -503,7 +503,7 @@ pub fn render_system_viewer(ui: &mut Ui, state: &mut SystemViewerState, p: &Pale
     egui::Frame::NONE
         .fill(p.bg_surface)
         .inner_margin(Margin::symmetric(14, 8))
-        .stroke(Stroke::new(1.0, p.border_subtle))
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 if pill_button(ui, "OVERVIEW", state.tab == SystemTab::Overview, p).clicked() {

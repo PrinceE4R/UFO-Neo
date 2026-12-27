@@ -311,9 +311,11 @@ pub struct VideoPlayer {
 
     // Framebuffers & Texture
     raw_frame: Option<Vec<u8>>,
+    raw_frame_dirty: bool,
     frame_dirty: bool,
     last_crt_key: (u8, u32, u32, u32, u32, u32, bool, Color32, Color32),
     crt_lut: Option<CrtLut>,
+    crt_gpu: Option<crate::viewers::video_crt_wgpu::VideoCrtWgpuRenderer>,
     pub video_tex: Option<TextureHandle>,
 
     // Workers & Exact A/V Sync Clock
@@ -393,9 +395,11 @@ impl VideoPlayer {
             },
             ffmpeg_missing,
             raw_frame: None,
+            raw_frame_dirty: true,
             frame_dirty: true,
             last_crt_key: (0, 0, 0, 0, 0, 0, false, Color32::TRANSPARENT, Color32::TRANSPARENT),
             crt_lut: None,
+            crt_gpu: None,
             video_tex: None,
             video_worker: None,
             pending_frame: None,
@@ -488,6 +492,7 @@ impl VideoPlayer {
                 // Pull the first frame immediately if ready so paused seeks show the new frame!
                 if let Ok(first) = worker.rx.recv_timeout(std::time::Duration::from_millis(320)) {
                     self.raw_frame = Some(first.rgba);
+                    self.raw_frame_dirty = true;
                     self.frame_dirty = true;
                 }
                 self.video_worker = Some(worker);
@@ -684,6 +689,7 @@ impl VideoPlayer {
 
         if let Some(rgba) = latest_rgba {
             self.raw_frame = Some(rgba);
+            self.raw_frame_dirty = true;
             self.frame_dirty = true;
         }
         if disconnected && self.pending_frame.is_none() {
@@ -915,7 +921,7 @@ fn apply_crt_filter_parallel(
                             // Alien CRT Terminal: map luminance into Minor -> Major phosphor gradient + hot core
                             let lum = (r_raw * 0.299 + g_raw * 0.587 + b_raw * 0.114).clamp(0.0, 1.0);
                             // High-contrast cathode-ray phosphor curve
-                            let ph = (lum * 0.72 + lum.sqrt() * 0.28);
+                            let ph = lum * 0.72 + lum.sqrt() * 0.28;
                             // Slight horizontal phosphor ghosting from shifted channels
                             let ghost = ((r_raw - b_raw).abs() * 0.22 * cfg.chroma).clamp(0.0, 0.25);
                             let hot = ((lum - 0.80) * 3.2).clamp(0.0, 1.0);
@@ -955,6 +961,7 @@ fn apply_crt_filter_parallel(
 pub fn render_video_viewer(
     ui: &mut Ui,
     player: &mut VideoPlayer,
+    wgpu_state: Option<&eframe::egui_wgpu::RenderState>,
     fullscreen: bool,
     p: &Palette,
 ) {
@@ -980,7 +987,7 @@ pub fn render_video_viewer(
             box_rect,
             CornerRadius::same(12),
             p.bg_surface,
-            Stroke::new(1.5, p.accent),
+            Stroke::new(1.5_f32, p.accent),
             StrokeKind::Inside,
         );
         painter.text(
@@ -1024,8 +1031,37 @@ pub fn render_video_viewer(
         player.frame_dirty = true;
     }
 
-    // Rebuild GPU texture when a new frame arrives or CRT/theme changes
-    if player.frame_dirty || player.video_tex.is_none() {
+    // GPU-accelerated WGSL CRT / CCTV path (runs 100% on GPU, ~0% extra CPU!)
+    let mut gpu_crt_tex_id: Option<egui::TextureId> = None;
+    if player.crt.mode != CrtMode::Off {
+        if let Some(rs) = wgpu_state {
+            if player.raw_frame.is_some() {
+                let renderer = player
+                    .crt_gpu
+                    .get_or_insert_with(|| crate::viewers::video_crt_wgpu::VideoCrtWgpuRenderer::new(rs));
+                let upload = if player.raw_frame_dirty {
+                    player.raw_frame.as_deref()
+                } else {
+                    None
+                };
+                gpu_crt_tex_id = renderer.render(
+                    rs,
+                    upload,
+                    player.out_w,
+                    player.out_h,
+                    &player.crt,
+                    player.flicker_phase,
+                    player.scanline_phase,
+                    p,
+                );
+                player.raw_frame_dirty = false;
+                player.frame_dirty = false;
+            }
+        }
+    }
+
+    // Standard raw texture upload (or CPU fallback if WGPU state unavailable)
+    if gpu_crt_tex_id.is_none() && (player.frame_dirty || player.video_tex.is_none()) {
         if let Some(ref raw) = player.raw_frame {
             let display_rgba = if player.crt.mode != CrtMode::Off {
                 let need_lut = player.crt_lut.as_ref().map_or(true, |l| {
@@ -1068,6 +1104,7 @@ pub fn render_video_viewer(
                     TextureOptions::LINEAR,
                 ));
             }
+            player.raw_frame_dirty = false;
             player.frame_dirty = false;
         }
     }
@@ -1093,9 +1130,9 @@ pub fn render_video_viewer(
     };
     let draw_rect = Rect::from_center_size(avail.center(), draw_size);
 
-    if let Some(ref tex) = player.video_tex {
+    if let Some(tex_id) = gpu_crt_tex_id.or_else(|| player.video_tex.as_ref().map(|t| t.id())) {
         painter.image(
-            tex.id(),
+            tex_id,
             draw_rect,
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
             Color32::WHITE,
@@ -1108,7 +1145,7 @@ pub fn render_video_viewer(
         if hud.width() > 140.0 && hud.height() > 90.0 {
             let hud_col = Color32::from_rgba_unmultiplied(230, 245, 232, 215);
             let hud_dim = Color32::from_rgba_unmultiplied(180, 210, 185, 165);
-            let br = Stroke::new(1.5, hud_dim);
+            let br = Stroke::new(1.5_f32, hud_dim);
             let arm = 18.0;
             // Four corner viewfinder L-brackets
             painter.line_segment([hud.left_top(), Pos2::new(hud.left() + arm, hud.top())], br);
@@ -1210,7 +1247,7 @@ pub fn render_video_viewer(
                     p.bg_canvas.b(),
                     225,
                 ),
-                Stroke::new(1.2, p.accent),
+                Stroke::new(1.2_f32, p.accent),
                 StrokeKind::Inside,
             );
 

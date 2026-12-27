@@ -130,7 +130,7 @@ impl OfficePdfBridge {
             ui.centered_and_justified(|ui| {
                 egui::Frame::NONE
                     .fill(p.bg_surface)
-                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(Margin::same(24))
                     .show(ui, |ui| {

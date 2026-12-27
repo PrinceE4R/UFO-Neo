@@ -12,7 +12,7 @@ use crate::ui::landing::render_landing;
 use crate::ui::sidebar::{render_chamfered_toggle_tab, render_sidebar};
 use crate::ui::topbar::{
     render_audio_bottom_bar, render_bottom_bar, render_color_picker_window,
-    render_image_bottom_bar, render_model3d_bottom_bar, render_pdf_bottom_bar, render_topbar,
+    render_image_bottom_bar, render_model3d_bottom_bar, render_pdf_bottom_bar, render_spreadsheet_bottom_bar, render_topbar,
     render_video_bottom_bar, TabDescriptor,
 };
 use crate::viewers::audio_viewer::{render_audio_viewer, AudioPlayer};
@@ -54,6 +54,7 @@ pub struct OpenTab {
     pub pdf_options: PdfViewOptions,
     pub pdf_tex: Option<TextureHandle>,
     pub model3d_data: Option<LoadedModel3D>,
+    pub model3d_loading: Option<std::sync::mpsc::Receiver<Result<LoadedModel3D, String>>>,
     pub model3d_options: Model3DViewOptions,
     pub model3d_tex: Option<TextureHandle>,
     pub audio_player: Option<AudioPlayer>,
@@ -86,6 +87,8 @@ pub struct UfoApp {
     font_search: String,
     sidebar_open: bool,
     sidebar_width_spring: SpringF32,
+    sidebar_width: f32,
+    sidebar_resizing: bool,
     paste_mode: bool,
     paste_input: String,
     search_open: bool,
@@ -135,6 +138,8 @@ impl UfoApp {
             font_search: String::new(),
             sidebar_open: true,
             sidebar_width_spring: SpringF32::snappy(SIDEBAR_WIDTH),
+            sidebar_width: SIDEBAR_WIDTH,
+            sidebar_resizing: false,
             paste_mode: false,
             paste_input: String::new(),
             search_open: false,
@@ -227,7 +232,8 @@ impl UfoApp {
         let format = detect_format(path, &bytes);
         let mut image_data: Option<LoadedImage> = None;
         let mut pdf_data: Option<LoadedPdf> = None;
-        let mut model3d_data: Option<LoadedModel3D> = None;
+        let model3d_data: Option<LoadedModel3D> = None;
+        let mut model3d_loading: Option<std::sync::mpsc::Receiver<Result<LoadedModel3D, String>>> = None;
         let mut audio_player: Option<AudioPlayer> = None;
         let mut video_player: Option<VideoPlayer> = None;
         let mut binary_state: Option<BinaryViewerState> = None;
@@ -274,21 +280,20 @@ impl UfoApp {
                     return;
                 }
             },
-            FileFormat::Model3D { kind, .. } => match decode_model3d_file(path, &bytes, *kind) {
-                Ok(m3d) => {
-                    let info = if m3d.is_gaussian_splat() {
-                        format!("{} SPLATS", m3d.splats.len())
-                    } else {
-                        format!("{} VERTS / {} TRIS", m3d.total_vertices(), m3d.total_triangles())
-                    };
-                    model3d_data = Some(m3d);
-                    (None, Vec::new(), Some(info), Some("3D SCENE".to_string()))
-                }
-                Err(e) => {
-                    self.error_banner = Some(e);
-                    return;
-                }
-            },
+            FileFormat::Model3D { kind, .. } => {
+                // Decode & tessellate 3D / CAD (STEP, IGES, BREP, GLB, PLY, etc.) off the UI thread
+                // so the window never hits "Not Responding" during BRepMesh_IncrementalMesh or parsing!
+                let (tx, rx) = std::sync::mpsc::channel();
+                let bg_path = path.to_path_buf();
+                let bg_bytes = bytes.clone();
+                let bg_kind = *kind;
+                std::thread::spawn(move || {
+                    let res = decode_model3d_file(&bg_path, &bg_bytes, bg_kind);
+                    let _ = tx.send(res);
+                });
+                model3d_loading = Some(rx);
+                (None, Vec::new(), Some("LOADING 3D / CAD...".to_string()), Some("3D SCENE".to_string()))
+            }
             FileFormat::Audio { .. } => {
                 let ap = AudioPlayer::open_at(path, seek_secs, start_paused);
                 let info = format!(
@@ -409,6 +414,7 @@ impl UfoApp {
                 .map(Model3DViewOptions::for_model)
                 .unwrap_or_default(),
             model3d_data,
+            model3d_loading,
             model3d_tex: None,
             audio_player,
             video_player,
@@ -768,6 +774,74 @@ impl UfoApp {
             }
         });
 
+        // Poll async 3D / CAD background loaders so STEP/IGES/large meshes never block UI
+        let mut any_3d_loading = false;
+        for tab in &mut self.tabs {
+            let mut finished: Option<Result<LoadedModel3D, String>> = None;
+            if let Some(ref rx) = tab.model3d_loading {
+                match rx.try_recv() {
+                    Ok(res) => finished = Some(res),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => any_3d_loading = true,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        finished = Some(Err("3D/CAD background decoder terminated unexpectedly".into()));
+                    }
+                }
+            }
+            if let Some(req_algo) = tab.model3d_options.step_redecode_requested.take() {
+                tab.model3d_options.step_algo = req_algo;
+                let bg_path = tab.metadata.full_path.clone();
+                if bg_path.is_file() {
+                    let model_based = req_algo == crate::viewers::model3d_viewer::StepMeshAlgorithm::ModelBased;
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let res = std::fs::read(&bg_path)
+                            .map_err(|e| format!("Failed to read STEP file: {}", e))
+                            .and_then(|bytes| {
+                                crate::viewers::model3d_decode::decode_step_with_algorithm(
+                                    &bg_path,
+                                    &bytes,
+                                    model_based,
+                                )
+                            });
+                        let _ = tx.send(res);
+                    });
+                    tab.model3d_loading = Some(rx);
+                    any_3d_loading = true;
+                }
+            }
+            if let Some(res) = finished {
+                tab.model3d_loading = None;
+                match res {
+                    Ok(m3d) => {
+                        let info = if m3d.is_gaussian_splat() {
+                            format!("{} SPLATS", m3d.splats.len())
+                        } else {
+                            format!("{} VERTS / {} TRIS", m3d.total_vertices(), m3d.total_triangles())
+                        };
+                        tab.metadata.encoding = info;
+                        let prev_algo = tab.model3d_options.step_algo;
+                        let had_model = tab.model3d_data.is_some();
+                        if had_model {
+                            tab.model3d_options.step_algo = prev_algo;
+                            tab.model3d_options.hidden_meshes.clear();
+                            tab.model3d_options.dirty = true;
+                        } else {
+                            let mut next_opts = Model3DViewOptions::for_model(&m3d);
+                            next_opts.step_algo = prev_algo;
+                            tab.model3d_options = next_opts;
+                        }
+                        tab.model3d_data = Some(m3d);
+                    }
+                    Err(e) => {
+                        self.error_banner = Some(e);
+                    }
+                }
+            }
+        }
+        if any_3d_loading {
+            ctx.request_repaint();
+        }
+
         if toggle_fullscreen {
             self.trigger_fullscreen_toggle(ctx);
         }
@@ -1046,7 +1120,7 @@ impl UfoApp {
                         painter.circle_stroke(
                             exit_rect.center(),
                             center_d * 0.5,
-                            Stroke::new(1.6, ring_col),
+                            Stroke::new(1.6_f32, ring_col),
                         );
                         painter.text(
                             exit_rect.center(),
@@ -1171,7 +1245,7 @@ impl UfoApp {
                         bar_rect,
                         CornerRadius::same(18),
                         p.bg_canvas.gamma_multiply(opacity),
-                        Stroke::new(1.2, p.accent.gamma_multiply(opacity)),
+                        Stroke::new(1.2_f32, p.accent.gamma_multiply(opacity)),
                         StrokeKind::Inside,
                     );
 
@@ -1244,6 +1318,7 @@ impl UfoApp {
                     if next != tab.pdf_options.current_page {
                         tab.pdf_options.current_page = next;
                         tab.pdf_options.page_dirty = true;
+                        tab.pdf_options.filter_dirty = true;
                         ctx.request_repaint();
                     }
                 }
@@ -1307,7 +1382,7 @@ fn paint_fs_pill(
     painter.rect_stroke(
         rect,
         CornerRadius::same(17),
-        Stroke::new(1.4, stroke_col),
+        Stroke::new(1.4_f32, stroke_col),
         StrokeKind::Inside,
     );
     painter.text(
@@ -1347,16 +1422,31 @@ impl eframe::App for UfoApp {
 
         let is_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
 
-        // Smooth spring animation for sidebar collapse / expand
+        // Smooth spring animation for sidebar collapse / expand (respecting user-resized width)
+        let max_sidebar_w = (ctx.screen_rect().width() * 0.55).clamp(360.0, 620.0);
+        self.sidebar_width = self.sidebar_width.clamp(230.0, max_sidebar_w);
         self.sidebar_width_spring.target = if !is_fullscreen && self.sidebar_open {
-            SIDEBAR_WIDTH
+            self.sidebar_width
         } else {
             0.0
         };
-        if self.sidebar_width_spring.step(dt) {
-            ctx.request_repaint();
-        }
-        let anim_sidebar_w = self.sidebar_width_spring.value.clamp(0.0, SIDEBAR_WIDTH);
+        let sidebar_spring_moving = if self.sidebar_resizing && !is_fullscreen && self.sidebar_open {
+            self.sidebar_width_spring.snap(self.sidebar_width);
+            true
+        } else {
+            let moved = self.sidebar_width_spring.step(dt);
+            if moved {
+                ctx.request_repaint();
+            }
+            moved
+        };
+        let anim_sidebar_w = self.sidebar_width_spring.value.clamp(0.0, max_sidebar_w);
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("ufo_sidebar_animating"),
+                sidebar_spring_moving || self.sidebar_resizing,
+            );
+        });
 
         let mut p = Palette::from_config(&self.theme_cfg);
 
@@ -1449,6 +1539,38 @@ impl eframe::App for UfoApp {
                     }
                 });
             sidebar_left_x = panel_resp.response.rect.left();
+            if self.sidebar_open {
+                let screen_r = ctx.screen_rect();
+                let handle_rect = egui::Rect::from_min_max(
+                    egui::pos2(sidebar_left_x - 3.5, screen_r.top() + 36.0),
+                    egui::pos2(sidebar_left_x + 3.5, screen_r.bottom()),
+                );
+                egui::Area::new(egui::Id::new("ufo_sidebar_resize_handle"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(handle_rect.min)
+                    .show(ctx, |ui| {
+                        let (_, resp) = ui.allocate_exact_size(handle_rect.size(), egui::Sense::drag());
+                        if resp.hovered() || resp.dragged() {
+                            ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(handle_rect.center().x, handle_rect.top()),
+                                    egui::pos2(handle_rect.center().x, handle_rect.bottom()),
+                                ],
+                                egui::Stroke::new(2.0_f32, p.accent.gamma_multiply(0.85)),
+                            );
+                        }
+                        if resp.dragged() {
+                            self.sidebar_resizing = true;
+                            let dx = resp.drag_delta().x;
+                            self.sidebar_width = (self.sidebar_width - dx).clamp(230.0, max_sidebar_w);
+                            self.sidebar_width_spring.snap(self.sidebar_width);
+                            ctx.request_repaint();
+                        } else if self.sidebar_resizing && !resp.dragged() {
+                            self.sidebar_resizing = false;
+                        }
+                    });
+            }
         }
 
         // 2. Top frameless header bar & pill tabs (hidden in distraction-free F11 fullscreen)
@@ -1628,6 +1750,21 @@ impl eframe::App for UfoApp {
                                 render_audio_bottom_bar(ui, ap, &p);
                             } else if let Some(ref mut vp) = tab.video_player {
                                 render_video_bottom_bar(ui, vp, &p);
+                            } else if tab
+                                .data_state
+                                .as_ref()
+                                .map_or(false, |d| !d.sheets.is_empty())
+                            {
+                                if let Some(ref mut data) = tab.data_state {
+                                    if render_spreadsheet_bottom_bar(
+                                        ui,
+                                        data,
+                                        self.saved_feedback,
+                                        &p,
+                                    ) {
+                                        request_resave = true;
+                                    }
+                                }
                             } else if render_bottom_bar(
                                 ui,
                                 &tab.metadata,
@@ -1835,9 +1972,9 @@ impl eframe::App for UfoApp {
                                     CornerRadius::same(8)
                                 };
                                 let stroke = if is_focused {
-                                    Stroke::new(1.5, p.accent)
+                                    Stroke::new(1.5_f32, p.accent)
                                 } else {
-                                    Stroke::new(1.0, p.border_subtle)
+                                    Stroke::new(1.0_f32, p.border_subtle)
                                 };
                                 ui.painter().rect(
                                     pane_rect,
@@ -2078,6 +2215,19 @@ impl eframe::App for UfoApp {
                                                 is_fullscreen,
                                                 &p,
                                             );
+                                        } else if tab.model3d_loading.is_some() {
+                                            ui.centered_and_justified(|ui| {
+                                                ui.vertical_centered(|ui| {
+                                                    ui.spinner();
+                                                    ui.add_space(10.0);
+                                                    ui.label(
+                                                        egui::RichText::new("TESSELLATING 3D / CAD GEOMETRY...")
+                                                            .monospace()
+                                                            .size(12.0)
+                                                            .color(p.accent),
+                                                    );
+                                                });
+                                            });
                                         } else if let Some(ref mut model) = tab.model3d_data {
                                             render_model3d_viewer(
                                                 ui,
@@ -2091,7 +2241,7 @@ impl eframe::App for UfoApp {
                                         } else if let Some(ref mut ap) = tab.audio_player {
                                             let _ = render_audio_viewer(ui, ap, &p);
                                         } else if let Some(ref mut vp) = tab.video_player {
-                                            render_video_viewer(ui, vp, is_fullscreen, &p);
+                                            render_video_viewer(ui, vp, self.wgpu_state.as_ref(), is_fullscreen, &p);
                                         } else if let Some(ref mut bin) = tab.binary_state {
                                             render_binary_viewer(ui, bin, &p);
                                         } else if let Some(ref mut data) = tab.data_state {
@@ -2106,6 +2256,9 @@ impl eframe::App for UfoApp {
                                             render_electronics_viewer(ui, elec, &p);
                                         } else if let Some(ref mut arch) = tab.archive_sec_state {
                                             render_archive_security_viewer(ui, arch, &p);
+                                        if let Some(ext_path) = arch.pending_open_path.take() {
+                                            pending_open_link = Some(ext_path);
+                                        }
                                         } else {
                                             let act = render_document_body(
                                                 ui,
@@ -2152,6 +2305,19 @@ impl eframe::App for UfoApp {
                                         is_fullscreen,
                                         &p,
                                     );
+                                } else if tab.model3d_loading.is_some() {
+                                    ui.centered_and_justified(|ui| {
+                                        ui.vertical_centered(|ui| {
+                                            ui.spinner();
+                                            ui.add_space(10.0);
+                                            ui.label(
+                                                egui::RichText::new("TESSELLATING 3D / CAD GEOMETRY...")
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(p.accent),
+                                            );
+                                        });
+                                    });
                                 } else if let Some(ref mut model) = tab.model3d_data {
                                     render_model3d_viewer(
                                         ui,
@@ -2165,7 +2331,7 @@ impl eframe::App for UfoApp {
                                 } else if let Some(ref mut ap) = tab.audio_player {
                                     let _ = render_audio_viewer(ui, ap, &p);
                                 } else if let Some(ref mut vp) = tab.video_player {
-                                    render_video_viewer(ui, vp, is_fullscreen, &p);
+                                    render_video_viewer(ui, vp, self.wgpu_state.as_ref(), is_fullscreen, &p);
                                 } else if let Some(ref mut bin) = tab.binary_state {
                                     render_binary_viewer(ui, bin, &p);
                                 } else if let Some(ref mut data) = tab.data_state {
@@ -2180,6 +2346,9 @@ impl eframe::App for UfoApp {
                                     render_electronics_viewer(ui, elec, &p);
                                 } else if let Some(ref mut arch) = tab.archive_sec_state {
                                     render_archive_security_viewer(ui, arch, &p);
+                                        if let Some(ext_path) = arch.pending_open_path.take() {
+                                            pending_open_link = Some(ext_path);
+                                        }
                                 } else {
                                     let act = render_document_body(
                                         ui,
@@ -2253,7 +2422,7 @@ impl eframe::App for UfoApp {
             painter.rect_stroke(
                 screen.shrink(16.0),
                 CornerRadius::same(16),
-                Stroke::new(3.0, p.accent),
+                Stroke::new(3.0_f32, p.accent),
                 StrokeKind::Inside,
             );
             painter.text(

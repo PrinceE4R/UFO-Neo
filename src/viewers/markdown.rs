@@ -96,7 +96,7 @@ pub fn render_markdown(
                         if blockquote {
                             egui::Frame::new()
                                 .fill(p.bg_surface)
-                                .stroke(Stroke::new(1.0, p.border_subtle))
+                                .stroke(Stroke::new(1.0_f32, p.border_subtle))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(14, 10))
                                 .show(ui, |ui| {
@@ -152,7 +152,7 @@ pub fn render_markdown(
                                                 .color(p.accent_text),
                                         )
                                         .fill(p.bg_surface)
-                                        .stroke(Stroke::new(1.0, p.border_strong))
+                                        .stroke(Stroke::new(1.0_f32, p.border_strong))
                                         .corner_radius(CornerRadius::same(12));
                                         if ui
                                             .add(btn)
@@ -453,10 +453,10 @@ pub fn render_markdown(
                                         ..Default::default()
                                     };
                                     if strike {
-                                        fmt.strikethrough = Stroke::new(1.2, p.text_muted);
+                                        fmt.strikethrough = Stroke::new(1.2_f32, p.text_muted);
                                     }
                                     if current_link.is_some() {
-                                        fmt.underline = Stroke::new(1.0, p.accent_text);
+                                        fmt.underline = Stroke::new(1.0_f32, p.accent_text);
                                     }
                                     if !opts.search_query.is_empty()
                                         && text
@@ -615,7 +615,7 @@ pub fn render_code_card(
 ) {
     egui::Frame::new()
         .fill(p.code_bg)
-        .stroke(Stroke::new(1.0, p.border_subtle))
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
@@ -677,7 +677,7 @@ fn render_mdx_directive(ui: &mut Ui, text: &str, opts: &TextViewOptions, p: &Pal
     }
     egui::Frame::new()
         .fill(p.bg_surface_alt)
-        .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.5)))
+        .stroke(Stroke::new(1.0_f32, p.accent.gamma_multiply(0.5)))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
@@ -706,7 +706,7 @@ pub fn render_table(ui: &mut Ui, rows: &[Vec<String>], opts: &TextViewOptions, p
     }
     egui::Frame::new()
         .fill(p.bg_surface)
-        .stroke(Stroke::new(1.0, p.border_subtle))
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {

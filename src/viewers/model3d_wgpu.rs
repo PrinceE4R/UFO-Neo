@@ -1,5 +1,5 @@
 use crate::theme::Palette;
-use crate::viewers::model3d_decode::{mat4_mul, mat4_mul_point, mat4_mul_vec, trs_to_mat4, AlphaMode3D, LoadedModel3D, MAT4_ID};
+use crate::viewers::model3d_decode::{mat4_mul, mat4_mul_point, mat4_mul_vec, trs_to_mat4, AlphaMode3D, LoadedModel3D, PrimitiveMode3D, MAT4_ID};
 use crate::viewers::model3d_viewer::{CameraBasis, Model3DViewOptions, ShadingMode};
 use bytemuck::{Pod, Zeroable};
 use eframe::egui;
@@ -264,14 +264,18 @@ pub struct Model3DWgpuRenderer {
     blend_batches: Vec<GpuMeshBatch>,
     wire_vbuf: Option<wgpu::Buffer>,
     wire_count: u32,
+    cad_edge_vbuf: Option<wgpu::Buffer>,
+    cad_edge_count: u32,
     point_vbuf: Option<wgpu::Buffer>,
     point_count: u32,
     gpu_textures: Vec<GpuTexEntry>,
 
-    // Cached floor grid
+    // Cached infinite/expanding floor grid
     grid_vbuf: Option<wgpu::Buffer>,
     grid_count: u32,
     grid_accent: egui::Color32,
+    grid_scale_exp: i32,
+    grid_floor_y: f32,
 }
 
 impl Model3DWgpuRenderer {
@@ -368,16 +372,21 @@ impl Model3DWgpuRenderer {
             blend_batches: Vec::new(),
             wire_vbuf: None,
             wire_count: 0,
+            cad_edge_vbuf: None,
+            cad_edge_count: 0,
             point_vbuf: None,
             point_count: 0,
             gpu_textures: Vec::new(),
             grid_vbuf: None,
             grid_count: 0,
             grid_accent: egui::Color32::TRANSPARENT,
+            grid_scale_exp: i32::MIN,
+            grid_floor_y: -0.82,
         }
     }
 
     /// Render the 3D scene natively on the GPU and return the zero-copy `egui::TextureId`.
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         rs: &RenderState,
@@ -386,6 +395,7 @@ impl Model3DWgpuRenderer {
         cam: &CameraBasis,
         w: u32,
         h: u32,
+        defer_resize: bool,
         p: &Palette,
     ) -> Option<egui::TextureId> {
         let w = w.clamp(64, 2560);
@@ -399,8 +409,14 @@ impl Model3DWgpuRenderer {
             self.target_h = 0;
         }
 
-        // Resize offscreen render targets if viewport size or MSAA changed
-        if self.target_w != w || self.target_h != h || self.egui_tex_id.is_none() {
+        // Resize offscreen render targets if viewport size or MSAA changed.
+        // While sidebar is actively collapsing/expanding, reuse the existing offscreen target
+        // to prevent 4x MSAA VRAM thrash on every single animation frame, then snap once settled.
+        let need_recreate = self.egui_tex_id.is_none()
+            || self.target_w == 0
+            || self.target_h == 0
+            || (!defer_resize && (self.target_w != w || self.target_h != h));
+        if need_recreate {
             self.recreate_targets(rs, w, h, desired_samples);
         }
 
@@ -411,9 +427,16 @@ impl Model3DWgpuRenderer {
             self.cached_model_key = model_key;
         }
 
-        // Rebuild floor grid buffer if theme accent changed
-        if self.grid_vbuf.is_none() || self.grid_accent != p.accent {
-            self.rebuild_grid(&rs.device, &rs.queue, p);
+        // Rebuild expanding floor grid whenever zoom scale, model floor height, or theme accent changes
+        let inv_r_grid = 1.0 / model.radius.max(1e-5);
+        let floor_y = ((model.bounds_min[1] - model.center[1]) * inv_r_grid).clamp(-1.45, 0.0);
+        let scale_exp = (cam.dist * 0.16).max(0.01).log10().floor() as i32;
+        if self.grid_vbuf.is_none()
+            || self.grid_accent != p.accent
+            || self.grid_scale_exp != scale_exp
+            || (self.grid_floor_y - floor_y).abs() > 0.015
+        {
+            self.rebuild_grid(&rs.device, &rs.queue, p, scale_exp, floor_y);
         }
 
         let resolved_view = self.resolved_view.as_ref()?;
@@ -585,6 +608,49 @@ impl Model3DWgpuRenderer {
                 draw_batches(&self.opaque_batches, &self.pipelines.opaque);
                 draw_batches(&self.blend_batches, &self.pipelines.blend);
             }
+
+            // Solidcore / OCCT Crisp B-Rep Feature Edges + DXF / IGES / G-Code 3D Line Pass
+            if let Some(ref cbuf) = self.cad_edge_vbuf {
+                let u_edge = GpuUniforms {
+                    view_proj: vp_mat,
+                    cam_pos: [cam.eye[0], cam.eye[1], cam.eye[2], 1.0],
+                    accent_col: acc,
+                    bg_col: bg_lin,
+                    params: [shading_num, 0.0, 0.0, 0.0],
+                };
+                rs.queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u_edge));
+                let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("ufo_3d_cad_edges_enc"),
+                });
+                {
+                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("ufo_3d_cad_edges_pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: color_view,
+                            resolve_target,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    pass.set_pipeline(&self.pipelines.lines);
+                    pass.set_bind_group(0, &self.uniform_bg, &[]);
+                    pass.set_vertex_buffer(0, cbuf.slice(..));
+                    pass.draw(0..self.cad_edge_count, 0..1);
+                }
+                rs.queue.submit(std::iter::once(enc.finish()));
+            }
         }
 
         self.egui_tex_id
@@ -689,7 +755,7 @@ impl Model3DWgpuRenderer {
             ));
         }
 
-        // Precompute rest-pose world matrices for multi-node GLB/glTF scenes
+        // Precompute rest-pose world matrices for multi-node GLB/glTF scenes (Godot-faithful: preserves raw 4x4 matrices)
         let mut node_worlds = vec![MAT4_ID; model.nodes.len()];
         let mut resolved = vec![false; model.nodes.len()];
         for _ in 0..model.nodes.len().max(1) {
@@ -699,7 +765,7 @@ impl Model3DWgpuRenderer {
                     continue;
                 }
                 let n = &model.nodes[i];
-                let local = trs_to_mat4(n.rest_t, n.rest_r, n.rest_s);
+                let local = n.local_matrix.unwrap_or_else(|| trs_to_mat4(n.rest_t, n.rest_r, n.rest_s));
                 match n.parent {
                     None => {
                         node_worlds[i] = local;
@@ -719,44 +785,138 @@ impl Model3DWgpuRenderer {
             }
         }
 
+        // Normalize all world coordinates to unit bounding sphere (matching CPU renderer & CameraBasis!)
+        let center = model.center;
+        let inv_r = 1.0 / model.radius.max(1e-5);
+        let norm_pt = |p: [f32; 3]| -> [f32; 3] {
+            [
+                (p[0] - center[0]) * inv_r,
+                (p[1] - center[1]) * inv_r,
+                (p[2] - center[2]) * inv_r,
+            ]
+        };
+
         let mut wire_verts: Vec<GpuLineVertex> = Vec::new();
+        let mut cad_edge_verts: Vec<GpuLineVertex> = Vec::new();
         let mut point_verts: Vec<GpuLineVertex> = Vec::new();
 
-        for mesh in &model.meshes {
+        for (mesh_idx, mesh) in model.meshes.iter().enumerate() {
+            if opts.hidden_meshes.contains(&mesh_idx) {
+                continue;
+            }
             let mat = mesh
                 .material_idx
                 .and_then(|mi| model.materials.get(mi));
             let base_col = mat.map(|m| m.base_color).unwrap_or([0.82, 0.84, 0.86, 1.0]);
             let rough = mat.map(|m| m.roughness).unwrap_or(0.55);
             let metal = mat.map(|m| m.metallic).unwrap_or(0.05);
-            let tex_idx = mat.and_then(|m| m.diffuse_tex);
+            let tex_idx = opts.override_tex.or_else(|| mat.and_then(|m| m.diffuse_tex));
             let alpha_mode = mat.map(|m| m.alpha_mode).unwrap_or(AlphaMode3D::Opaque);
             let alpha_cutoff = match alpha_mode {
                 AlphaMode3D::Mask(c) => c,
                 _ => 0.5,
             };
-            let world_m = mesh
-                .node_idx
-                .and_then(|ni| node_worlds.get(ni).copied())
-                .unwrap_or(MAT4_ID);
 
-            let xform_pos = |p: [f32; 3]| -> [f32; 3] {
-                if mesh.node_idx.is_some() {
+            // glTF 2.0 / Godot spec: skinned meshes use joint_world * IBM and ignore mesh.node_idx transform
+            let skin_mats: Option<Vec<[[f32; 4]; 4]>> = mesh.skin_idx.and_then(|si| {
+                model.skins.get(si).map(|sk| {
+                    sk.joints
+                        .iter()
+                        .enumerate()
+                        .map(|(ji, &jn)| {
+                            let jw = node_worlds.get(jn).copied().unwrap_or(MAT4_ID);
+                            let ibm = sk.inverse_bind_matrices.get(ji).copied().unwrap_or(MAT4_ID);
+                            mat4_mul(jw, ibm)
+                        })
+                        .collect()
+                })
+            });
+
+            let world_m = if skin_mats.is_some() {
+                MAT4_ID
+            } else {
+                mesh.node_idx
+                    .and_then(|ni| node_worlds.get(ni).copied())
+                    .unwrap_or(MAT4_ID)
+            };
+            let det3 = mat4_det3(&world_m);
+            let flip_winding = skin_mats.is_none() && det3 < 0.0;
+            let nrm_mat = mat4_normal_cofactor3(&world_m);
+
+            let xform_pos_idx = |vi: usize, p: [f32; 3]| -> [f32; 3] {
+                let wp = if let Some(ref smats) = skin_mats {
+                    if let (Some(&j4), Some(&w4)) = (mesh.skin_joints.get(vi), mesh.skin_weights.get(vi)) {
+                        let mut acc = [0.0f32; 3];
+                        let mut wsum = 0.0f32;
+                        for k in 0..4 {
+                            let w = w4[k];
+                            if w > 1e-6 {
+                                if let Some(jm) = smats.get(j4[k] as usize) {
+                                    let tp = mat4_mul_point(jm, p);
+                                    acc[0] += tp[0] * w;
+                                    acc[1] += tp[1] * w;
+                                    acc[2] += tp[2] * w;
+                                    wsum += w;
+                                }
+                            }
+                        }
+                        if wsum > 1e-5 { [acc[0] / wsum, acc[1] / wsum, acc[2] / wsum] } else { p }
+                    } else {
+                        p
+                    }
+                } else if mesh.node_idx.is_some() {
                     mat4_mul_point(&world_m, p)
                 } else {
                     p
-                }
+                };
+                norm_pt(wp)
+            };
+            let xform_pos = |p: [f32; 3]| -> [f32; 3] {
+                let wp = if mesh.node_idx.is_some() && skin_mats.is_none() {
+                    mat4_mul_point(&world_m, p)
+                } else {
+                    p
+                };
+                norm_pt(wp)
             };
             let xform_nrm = |n: [f32; 3]| -> [f32; 3] {
-                if mesh.node_idx.is_some() {
-                    let r = mat4_mul_vec(&world_m, n);
+                if mesh.node_idx.is_some() && skin_mats.is_none() {
+                    let r = mat3_mul_vec(&nrm_mat, n);
                     let l = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
-                    if l > 1e-6 { [r[0] / l, r[1] / l, r[2] / l] } else { n }
+                    let out = if l > 1e-6 { [r[0] / l, r[1] / l, r[2] / l] } else { n };
+                    if flip_winding { [-out[0], -out[1], -out[2]] } else { out }
                 } else {
                     n
                 }
             };
 
+            if mesh.primitive_mode == PrimitiveMode3D::Lines {
+                for seg in mesh.indices.chunks_exact(2) {
+                    let (i0, i1) = (seg[0] as usize, seg[1] as usize);
+                    if i0 >= mesh.positions.len() || i1 >= mesh.positions.len() {
+                        continue;
+                    }
+                    let p0 = xform_pos(mesh.positions[i0]);
+                    let p1 = xform_pos(mesh.positions[i1]);
+                    let c0 = mesh
+                        .colors
+                        .get(i0)
+                        .map(|c| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, c[3] as f32 / 255.0])
+                        .unwrap_or([0.78, 0.99, 0.01, 0.95]);
+                    let c1 = mesh
+                        .colors
+                        .get(i1)
+                        .map(|c| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, c[3] as f32 / 255.0])
+                        .unwrap_or(c0);
+                    cad_edge_verts.push(GpuLineVertex { pos: p0, _pad: 0.0, color: c0 });
+                    cad_edge_verts.push(GpuLineVertex { pos: p1, _pad: 0.0, color: c1 });
+                    if wire_verts.len() < 420_000 {
+                        wire_verts.push(GpuLineVertex { pos: p0, _pad: 0.0, color: c0 });
+                        wire_verts.push(GpuLineVertex { pos: p1, _pad: 0.0, color: c1 });
+                    }
+                }
+                continue;
+            }
             let mut verts: Vec<GpuVertex> = Vec::with_capacity(mesh.indices.len());
             let use_smooth = opts.auto_smooth && !mesh.corner_normals.is_empty();
 
@@ -767,12 +927,13 @@ impl Model3DWgpuRenderer {
                 if i0 >= mesh.positions.len() || i1 >= mesh.positions.len() || i2 >= mesh.positions.len() {
                     continue;
                 }
-                let p0 = xform_pos(mesh.positions[i0]);
-                let p1 = xform_pos(mesh.positions[i1]);
-                let p2 = xform_pos(mesh.positions[i2]);
+                let (ia, ib, ic) = if flip_winding { (i0, i2, i1) } else { (i0, i1, i2) };
+                let p0 = xform_pos_idx(ia, mesh.positions[ia]);
+                let p1 = xform_pos_idx(ib, mesh.positions[ib]);
+                let p2 = xform_pos_idx(ic, mesh.positions[ic]);
 
                 let fnrm = tri_normal(p0, p1, p2);
-                let tri_corners = [(i0, p0), (i1, p1), (i2, p2)];
+                let tri_corners = [(ia, p0), (ib, p1), (ic, p2)];
                 for (ci, &(vi, pos)) in tri_corners.iter().enumerate() {
                     let nrm = if use_smooth {
                         mesh.corner_normals
@@ -881,6 +1042,22 @@ impl Model3DWgpuRenderer {
             self.wire_count = 0;
         }
 
+        if !cad_edge_verts.is_empty() {
+            let bytes = bytemuck::cast_slice(&cad_edge_verts);
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ufo_3d_cad_edge_vbuf"),
+                size: bytes.len() as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&buf, 0, bytes);
+            self.cad_edge_vbuf = Some(buf);
+            self.cad_edge_count = cad_edge_verts.len() as u32;
+        } else {
+            self.cad_edge_vbuf = None;
+            self.cad_edge_count = 0;
+        }
+
         if !point_verts.is_empty() {
             let bytes = bytemuck::cast_slice(&point_verts);
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -898,28 +1075,44 @@ impl Model3DWgpuRenderer {
         }
     }
 
-    fn rebuild_grid(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, p: &Palette) {
+    fn rebuild_grid(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        p: &Palette,
+        scale_exp: i32,
+        floor_y: f32,
+    ) {
         let mut verts: Vec<GpuLineVertex> = Vec::new();
-        let half = 6i32;
-        let step = 0.5f32;
-        let y = -0.82f32;
-        let is_dark =
-            (p.bg_canvas.r() as u32 + p.bg_canvas.g() as u32 + p.bg_canvas.b() as u32) < 384;
-        let minor_c = if is_dark {
-            [0.24, 0.26, 0.28, 0.35]
+        let half = 40i32;
+        let step = 10.0_f32.powi(scale_exp);
+        let y = floor_y;
+        let minor_c = if p.is_dark {
+            [0.24, 0.26, 0.28, 0.26]
         } else {
-            [0.45, 0.48, 0.52, 0.35]
+            [0.45, 0.48, 0.52, 0.26]
+        };
+        let major_c = if p.is_dark {
+            [0.36, 0.39, 0.43, 0.48]
+        } else {
+            [0.32, 0.35, 0.39, 0.48]
         };
         let acc = [
             p.accent.r() as f32 / 255.0,
             p.accent.g() as f32 / 255.0,
             p.accent.b() as f32 / 255.0,
-            0.78,
+            0.82,
         ];
         let ext = half as f32 * step;
         for i in -half..=half {
             let coord = i as f32 * step;
-            let col = if i == 0 { acc } else { minor_c };
+            let col = if i == 0 {
+                acc
+            } else if i % 10 == 0 {
+                major_c
+            } else {
+                minor_c
+            };
             verts.push(GpuLineVertex { pos: [coord, y, -ext], _pad: 0.0, color: col });
             verts.push(GpuLineVertex { pos: [coord, y, ext], _pad: 0.0, color: col });
             verts.push(GpuLineVertex { pos: [-ext, y, coord], _pad: 0.0, color: col });
@@ -937,7 +1130,43 @@ impl Model3DWgpuRenderer {
         self.grid_vbuf = Some(buf);
         self.grid_count = verts.len() as u32;
         self.grid_accent = p.accent;
+        self.grid_scale_exp = scale_exp;
+        self.grid_floor_y = floor_y;
     }
+}
+
+fn mat4_det3(m: &[[f32; 4]; 4]) -> f32 {
+    m[0][0] * (m[1][1] * m[2][2] - m[2][1] * m[1][2])
+        - m[1][0] * (m[0][1] * m[2][2] - m[2][1] * m[0][2])
+        + m[2][0] * (m[0][1] * m[1][2] - m[1][1] * m[0][2])
+}
+
+fn mat4_normal_cofactor3(m: &[[f32; 4]; 4]) -> [[f32; 3]; 3] {
+    [
+        [
+            m[1][1] * m[2][2] - m[2][1] * m[1][2],
+            m[2][0] * m[1][2] - m[1][0] * m[2][2],
+            m[1][0] * m[2][1] - m[2][0] * m[1][1],
+        ],
+        [
+            m[2][1] * m[0][2] - m[0][1] * m[2][2],
+            m[0][0] * m[2][2] - m[2][0] * m[0][2],
+            m[2][0] * m[0][1] - m[0][0] * m[2][1],
+        ],
+        [
+            m[0][1] * m[1][2] - m[1][1] * m[0][2],
+            m[1][0] * m[0][2] - m[0][0] * m[1][2],
+            m[0][0] * m[1][1] - m[1][0] * m[0][1],
+        ],
+    ]
+}
+
+fn mat3_mul_vec(c: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    [
+        c[0][0] * v[0] + c[1][0] * v[1] + c[2][0] * v[2],
+        c[0][1] * v[0] + c[1][1] * v[1] + c[2][1] * v[2],
+        c[0][2] * v[0] + c[1][2] * v[1] + c[2][2] * v[2],
+    ]
 }
 
 fn upload_gpu_texture(
@@ -1188,6 +1417,14 @@ fn compute_model_cache_key(model: &LoadedModel3D, opts: &Model3DViewOptions) -> 
     mix(&mut h, model.textures.len() as u64);
     mix(&mut h, opts.auto_smooth as u64);
     mix(&mut h, opts.auto_smooth_angle.to_bits() as u64);
+    mix(&mut h, opts.preview_primitive as u64);
+    mix(&mut h, opts.override_tex.map(|v| v as u64 + 1).unwrap_or(0));
+    mix(&mut h, opts.hidden_meshes.len() as u64);
+    let mut hm: Vec<usize> = opts.hidden_meshes.iter().copied().collect();
+    hm.sort_unstable();
+    for id in hm {
+        mix(&mut h, id as u64 + 17);
+    }
     h
 }
 

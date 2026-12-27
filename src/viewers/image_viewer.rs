@@ -16,6 +16,34 @@ pub enum ImageScaleMode {
     Free,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Image3DShape {
+    EnvSphere,
+    Sphere,
+    Cube,
+    Plane,
+    Cylinder,
+}
+
+impl Image3DShape {
+    pub const ALL: [Self; 5] = [
+        Self::Sphere,
+        Self::Cube,
+        Self::Plane,
+        Self::Cylinder,
+        Self::EnvSphere,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EnvSphere => "360° ENV",
+            Self::Sphere => "SPHERE",
+            Self::Cube => "CUBE",
+            Self::Plane => "PLANE",
+            Self::Cylinder => "CYLINDER",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ImageViewOptions {
     pub zoom: f32,
@@ -31,6 +59,7 @@ pub struct ImageViewOptions {
     pub current_frame: usize,
     pub frame_accum_ms: f32,
     pub is_3d_view: bool,
+    pub shape_3d: Image3DShape,
     pub yaw: f32,
     pub pitch: f32,
     pub fov_deg: f32,
@@ -65,6 +94,7 @@ impl Default for ImageViewOptions {
             current_frame: 0,
             frame_accum_ms: 0.0,
             is_3d_view: false,
+            shape_3d: Image3DShape::Sphere,
             yaw: 0.0,
             pitch: 0.0,
             fov_deg: 75.0,
@@ -276,7 +306,7 @@ pub fn render_image_viewer(
         if let Some(ref notice) = img.decode_notice {
             egui::Frame::new()
                 .fill(p.bg_surface)
-                .stroke(Stroke::new(1.0, p.border_strong))
+                .stroke(Stroke::new(1.0_f32, p.border_strong))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin::symmetric(12, 6))
                 .show(ui, |ui| {
@@ -309,7 +339,7 @@ pub fn render_image_viewer(
         painter.rect_stroke(
             canvas_rect,
             CornerRadius::same(8),
-            Stroke::new(1.0, p.border_subtle),
+            Stroke::new(1.0_f32, p.border_subtle),
             StrokeKind::Inside,
         );
     }
@@ -749,7 +779,7 @@ fn render_2d_viewport(
             let alpha = (((opts.zoom - 8.0) / 10.0).clamp(0.0, 1.0) * 62.0) as u8;
             if alpha > 4 {
                 let grid_col = Color32::from_rgba_unmultiplied(150, 150, 160, alpha);
-                let stroke = Stroke::new(1.0, grid_col);
+                let stroke = Stroke::new(1.0_f32, grid_col);
                 let x_start_idx = ((vis.left() - img_rect.left()) / step).floor().max(0.0) as i32;
                 let x_end_idx = ((vis.right() - img_rect.left()) / step).ceil().max(0.0) as i32;
                 let y_start_idx = ((vis.top() - img_rect.top()) / step).floor().max(0.0) as i32;
@@ -872,16 +902,30 @@ fn render_3d_viewport(
             let aspect = (canvas_rect.width() / canvas_rect.height().max(1.0)).clamp(0.5, 3.0);
             let out_h = 380usize;
             let out_w = ((out_h as f32 * aspect) as usize).clamp(320, 760);
-            let pixels = render_3d_equirectangular(
-                src_rgba,
-                sw,
-                sh,
-                out_w,
-                out_h,
-                opts.yaw,
-                opts.pitch,
-                opts.fov_deg,
-            );
+            let pixels = match opts.shape_3d {
+                Image3DShape::EnvSphere => render_3d_equirectangular(
+                    src_rgba,
+                    sw,
+                    sh,
+                    out_w,
+                    out_h,
+                    opts.yaw,
+                    opts.pitch,
+                    opts.fov_deg,
+                ),
+                shape => render_3d_primitive_texture(
+                    src_rgba,
+                    sw,
+                    sh,
+                    out_w,
+                    out_h,
+                    opts.yaw,
+                    opts.pitch,
+                    opts.fov_deg,
+                    shape,
+                    p.bg_canvas,
+                ),
+            };
             let ci = ColorImage::from_rgba_unmultiplied([out_w, out_h], &pixels);
             let handle = ui
                 .ctx()
@@ -912,8 +956,8 @@ fn render_3d_viewport(
     let yaw_deg = opts.yaw.to_degrees().rem_euclid(360.0);
     let pitch_deg = opts.pitch.to_degrees();
     let hud_text = format!(
-        "3D SPHERE VIEW  //  YAW {:.0}°  PITCH {:+.0}°  FOV {:.0}°  ·  DRAG TO ORBIT",
-        yaw_deg, pitch_deg, opts.fov_deg
+        "3D {} VIEW  //  YAW {:.0}°  PITCH {:+.0}°  FOV {:.0}°  ·  DRAG TO ORBIT",
+        opts.shape_3d.label(), yaw_deg, pitch_deg, opts.fov_deg
     );
     let hud_rect = Rect::from_min_size(
         Pos2::new(canvas_rect.left() + 14.0, canvas_rect.top() + 14.0),
@@ -927,7 +971,7 @@ fn render_3d_viewport(
     painter.rect_stroke(
         hud_rect,
         CornerRadius::same(13),
-        Stroke::new(1.0, p.accent),
+        Stroke::new(1.0_f32, p.accent),
         StrokeKind::Inside,
     );
     painter.text(
@@ -1000,4 +1044,216 @@ fn rotate_rgba_cow(src: &[u8], w: u32, h: u32, steps: u8) -> (u32, u32, Option<V
         }
     }
     (dw as u32, dh as u32, Some(dst))
+}
+
+/// Fast studio-lit raytracer projecting any 2D texture onto a 3D Sphere, Cube, Plane, or Cylinder.
+#[allow(clippy::too_many_arguments)]
+fn render_3d_primitive_texture(
+    src: &[u8],
+    sw: u32,
+    sh: u32,
+    out_w: usize,
+    out_h: usize,
+    yaw: f32,
+    pitch: f32,
+    fov_deg: f32,
+    shape: Image3DShape,
+    bg: Color32,
+) -> Vec<u8> {
+    let mut out = vec![0u8; out_w * out_h * 4];
+    if sw == 0 || sh == 0 || src.len() < (sw as usize * sh as usize * 4) {
+        return out;
+    }
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    let dist = 2.65f32;
+    let cam_pos = [dist * cp * sy, dist * sp, dist * cp * cy];
+    let fwd = [-cp * sy, -sp, -cp * cy];
+    let right = [cy, 0.0, -sy];
+    let up = [
+        right[1] * fwd[2] - right[2] * fwd[1],
+        right[2] * fwd[0] - right[0] * fwd[2],
+        right[0] * fwd[1] - right[1] * fwd[0],
+    ];
+    let half_tan = (fov_deg.clamp(25.0, 120.0).to_radians() * 0.5).tan();
+    let aspect = out_w as f32 / out_h.max(1) as f32;
+
+    let l1 = {
+        let v = [0.55f32, 0.80, 0.65];
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        [v[0] / l, v[1] / l, v[2] / l]
+    };
+    let l2 = {
+        let v = [-0.65f32, 0.30, -0.55];
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        [v[0] / l, v[1] / l, v[2] / l]
+    };
+
+    let sample_tex = |u: f32, v: f32| -> [f32; 4] {
+        let uu = u.rem_euclid(1.0);
+        let vv = v.rem_euclid(1.0);
+        let fx = (uu * (sw - 1) as f32).clamp(0.0, (sw - 1) as f32);
+        let fy = (vv * (sh - 1) as f32).clamp(0.0, (sh - 1) as f32);
+        let x0 = fx as usize;
+        let y0 = fy as usize;
+        let x1 = (x0 + 1).min(sw as usize - 1);
+        let y1 = (y0 + 1).min(sh as usize - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let p = |x: usize, y: usize| -> [f32; 4] {
+            let i = (y * sw as usize + x) * 4;
+            [src[i] as f32, src[i + 1] as f32, src[i + 2] as f32, src[i + 3] as f32]
+        };
+        let c00 = p(x0, y0);
+        let c10 = p(x1, y0);
+        let c01 = p(x0, y1);
+        let c11 = p(x1, y1);
+        let mut res = [0.0f32; 4];
+        for k in 0..4 {
+            let a = c00[k] + (c10[k] - c00[k]) * tx;
+            let b = c01[k] + (c11[k] - c01[k]) * tx;
+            res[k] = a + (b - a) * ty;
+        }
+        res
+    };
+
+    for py in 0..out_h {
+        let ndc_y = 1.0 - 2.0 * (py as f32 + 0.5) / out_h as f32;
+        for px in 0..out_w {
+            let ndc_x = 2.0 * (px as f32 + 0.5) / out_w as f32 - 1.0;
+            let rx = ndc_x * aspect * half_tan;
+            let ry = ndc_y * half_tan;
+            let rd_raw = [
+                fwd[0] + right[0] * rx + up[0] * ry,
+                fwd[1] + right[1] * rx + up[1] * ry,
+                fwd[2] + right[2] * rx + up[2] * ry,
+            ];
+            let rl = (rd_raw[0] * rd_raw[0] + rd_raw[1] * rd_raw[1] + rd_raw[2] * rd_raw[2]).sqrt().max(1e-6);
+            let rd = [rd_raw[0] / rl, rd_raw[1] / rl, rd_raw[2] / rl];
+
+            let hit: Option<([f32; 3], f32, f32)> = match shape {
+                Image3DShape::Sphere | Image3DShape::EnvSphere => {
+                    let r = 1.0f32;
+                    let b = cam_pos[0] * rd[0] + cam_pos[1] * rd[1] + cam_pos[2] * rd[2];
+                    let c = cam_pos[0] * cam_pos[0] + cam_pos[1] * cam_pos[1] + cam_pos[2] * cam_pos[2] - r * r;
+                    let disc = b * b - c;
+                    if disc >= 0.0 {
+                        let t = -b - disc.sqrt();
+                        if t > 0.0 {
+                            let hp = [cam_pos[0] + rd[0] * t, cam_pos[1] + rd[1] * t, cam_pos[2] + rd[2] * t];
+                            let u = 0.5 + hp[0].atan2(hp[2]) / std::f32::consts::TAU;
+                            let v = 0.5 - hp[1].clamp(-1.0, 1.0).asin() / std::f32::consts::PI;
+                            Some((hp, u, v))
+                        } else { None }
+                    } else { None }
+                }
+                Image3DShape::Cube => {
+                    let h = 0.78f32;
+                    let mut tmin = -1e9f32;
+                    let mut tmax = 1e9f32;
+                    let mut hit_axis = 0usize;
+                    let mut hit_sign = 1.0f32;
+                    for a in 0..3 {
+                        if rd[a].abs() < 1e-6 {
+                            if cam_pos[a].abs() > h { tmin = 1e9; break; }
+                        } else {
+                            let inv = 1.0 / rd[a];
+                            let mut t0 = (-h - cam_pos[a]) * inv;
+                            let mut t1 = (h - cam_pos[a]) * inv;
+                            let mut s = -1.0;
+                            if t0 > t1 { std::mem::swap(&mut t0, &mut t1); s = 1.0; }
+                            if t0 > tmin { tmin = t0; hit_axis = a; hit_sign = s; }
+                            if t1 < tmax { tmax = t1; }
+                        }
+                    }
+                    if tmax >= tmin && tmin > 0.0 {
+                        let hp = [cam_pos[0] + rd[0] * tmin, cam_pos[1] + rd[1] * tmin, cam_pos[2] + rd[2] * tmin];
+                        let mut n = [0.0f32; 3];
+                        n[hit_axis] = hit_sign;
+                        let (u, v) = match hit_axis {
+                            0 => (hp[2] / (2.0 * h) + 0.5, 0.5 - hp[1] / (2.0 * h)),
+                            1 => (hp[0] / (2.0 * h) + 0.5, hp[2] / (2.0 * h) + 0.5),
+                            _ => (hp[0] / (2.0 * h) + 0.5, 0.5 - hp[1] / (2.0 * h)),
+                        };
+                        Some((n, u, v))
+                    } else { None }
+                }
+                Image3DShape::Plane => {
+                    let h = 1.05f32;
+                    if rd[2].abs() > 1e-6 {
+                        let t = -cam_pos[2] / rd[2];
+                        if t > 0.0 {
+                            let hx = cam_pos[0] + rd[0] * t;
+                            let hy = cam_pos[1] + rd[1] * t;
+                            if hx.abs() <= h && hy.abs() <= h {
+                                let n = if rd[2] < 0.0 { [0.0, 0.0, 1.0] } else { [0.0, 0.0, -1.0] };
+                                Some((n, hx / (2.0 * h) + 0.5, 0.5 - hy / (2.0 * h)))
+                            } else { None }
+                        } else { None }
+                    } else { None }
+                }
+                Image3DShape::Cylinder => {
+                    let r = 0.72f32;
+                    let hh = 0.88f32;
+                    let mut best_t = 1e9f32;
+                    let mut best_hit: Option<([f32; 3], f32, f32)> = None;
+                    // Side barrel
+                    let a = rd[0] * rd[0] + rd[2] * rd[2];
+                    if a > 1e-6 {
+                        let b = 2.0 * (cam_pos[0] * rd[0] + cam_pos[2] * rd[2]);
+                        let c = cam_pos[0] * cam_pos[0] + cam_pos[2] * cam_pos[2] - r * r;
+                        let disc = b * b - 4.0 * a * c;
+                        if disc >= 0.0 {
+                            let t = (-b - disc.sqrt()) / (2.0 * a);
+                            if t > 0.0 && t < best_t {
+                                let hy = cam_pos[1] + rd[1] * t;
+                                if hy.abs() <= hh {
+                                    let hx = cam_pos[0] + rd[0] * t;
+                                    let hz = cam_pos[2] + rd[2] * t;
+                                    let u = 0.5 + hx.atan2(hz) / std::f32::consts::TAU;
+                                    let v = 0.5 - hy / (2.0 * hh);
+                                    best_t = t;
+                                    best_hit = Some(([hx / r, 0.0, hz / r], u, v));
+                                }
+                            }
+                        }
+                    }
+                    // Top & bottom caps
+                    if rd[1].abs() > 1e-6 {
+                        for &(cy_cap, ny) in &[(hh, 1.0f32), (-hh, -1.0f32)] {
+                            let t = (cy_cap - cam_pos[1]) / rd[1];
+                            if t > 0.0 && t < best_t {
+                                let hx = cam_pos[0] + rd[0] * t;
+                                let hz = cam_pos[2] + rd[2] * t;
+                                if hx * hx + hz * hz <= r * r {
+                                    best_t = t;
+                                    best_hit = Some(([0.0, ny, 0.0], hx / (2.0 * r) + 0.5, hz / (2.0 * r) + 0.5));
+                                }
+                            }
+                        }
+                    }
+                    best_hit
+                }
+            };
+
+            let o = (py * out_w + px) * 4;
+            if let Some((n, u, v)) = hit {
+                let tc = sample_tex(u, v);
+                let ndl1 = (n[0] * l1[0] + n[1] * l1[1] + n[2] * l1[2]).max(0.0);
+                let ndl2 = (n[0] * l2[0] + n[1] * l2[1] + n[2] * l2[2]).max(0.0);
+                let shade = (0.28 + 0.78 * ndl1 + 0.25 * ndl2).clamp(0.22, 1.25);
+                let a = tc[3] / 255.0;
+                out[o] = ((tc[0] * shade * a + bg.r() as f32 * (1.0 - a)).clamp(0.0, 255.0)) as u8;
+                out[o + 1] = ((tc[1] * shade * a + bg.g() as f32 * (1.0 - a)).clamp(0.0, 255.0)) as u8;
+                out[o + 2] = ((tc[2] * shade * a + bg.b() as f32 * (1.0 - a)).clamp(0.0, 255.0)) as u8;
+                out[o + 3] = 255;
+            } else {
+                out[o] = bg.r();
+                out[o + 1] = bg.g();
+                out[o + 2] = bg.b();
+                out[o + 3] = 255;
+            }
+        }
+    }
+    out
 }

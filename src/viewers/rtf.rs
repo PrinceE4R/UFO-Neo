@@ -77,7 +77,7 @@ pub fn render_rtf(ui: &mut Ui, source: &str, opts: &TextViewOptions, p: &Palette
                                 ..Default::default()
                             };
                             if span.underline {
-                                fmt.underline = Stroke::new(1.0, p.text_secondary);
+                                fmt.underline = Stroke::new(1.0_f32, p.text_secondary);
                             }
                             job.append(&span.text, 0.0, fmt);
                         }
@@ -162,8 +162,8 @@ fn parse_rtf_paragraphs(src: &str) -> Vec<Vec<RtfSpan>> {
                     if i + 2 < len {
                         if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
                             if let Ok(val) = u8::from_str_radix(hex_str, 16) {
-                                let buf = [val];
-                                let (cow, _, _) = encoding_rs::WINDOWS_1252.decode(&buf);
+                                let byte_buf = [val];
+                            let (cow, _, _) = encoding_rs::WINDOWS_1252.decode(&byte_buf);
                                 if let Some(style) = stack.last() {
                                     push_text(&mut paragraphs, style, &cow);
                                 }

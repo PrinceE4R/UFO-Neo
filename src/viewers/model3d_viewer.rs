@@ -41,10 +41,42 @@ impl ShadingMode {
     ];
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewPrimitive3D {
+    Original,
+    Sphere,
+    Cube,
+    Plane,
+    Cylinder,
+}
+
+impl PreviewPrimitive3D {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "MODEL",
+            Self::Sphere => "SPHERE",
+            Self::Cube => "CUBE",
+            Self::Plane => "PLANE",
+            Self::Cylinder => "CYLINDER",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum StepMeshAlgorithm {
+    #[default]
+    SurfaceBased,
+    ModelBased,
+}
+
 pub struct Model3DViewOptions {
     pub shading: ShadingMode,
     pub orthographic: bool,
     pub show_grid: bool,
+    pub show_skeleton: bool,
+    pub hidden_meshes: std::collections::HashSet<usize>,
+    pub step_algo: StepMeshAlgorithm,
+    pub step_redecode_requested: Option<StepMeshAlgorithm>,
     pub anti_aliasing: bool,
     pub auto_smooth: bool,
     pub auto_smooth_angle: f32,
@@ -69,6 +101,8 @@ pub struct Model3DViewOptions {
     pub last_buf_size: (u32, u32),
     pub last_canvas_aspect: f32,
     pub last_palette_key: (Color32, Color32, Color32),
+    pub orbit_up_axis: [f32; 3],
+    pub preview_primitive: PreviewPrimitive3D,
     pub gpu_renderer: Option<crate::viewers::model3d_wgpu::Model3DWgpuRenderer>,
 }
 
@@ -111,6 +145,10 @@ impl Default for Model3DViewOptions {
             shading: ShadingMode::Textured,
             orthographic: false,
             show_grid: true,
+            show_skeleton: false,
+            hidden_meshes: std::collections::HashSet::new(),
+            step_algo: StepMeshAlgorithm::SurfaceBased,
+            step_redecode_requested: None,
             anti_aliasing: true,
             auto_smooth: false,
             auto_smooth_angle: 45.0,
@@ -119,7 +157,7 @@ impl Default for Model3DViewOptions {
             orbit_yaw_sign: 1.0,
             orbit_active: false,
             warp_skip_frames: 0,
-            dist_spring: SpringF32::snappy(2.75),
+            dist_spring: SpringF32::snappy(3.15),
             pan_x: 0.0,
             pan_y: 0.0,
             active_anim: None,
@@ -134,6 +172,8 @@ impl Default for Model3DViewOptions {
             last_buf_size: (0, 0),
             last_canvas_aspect: 0.0,
             last_palette_key: (Color32::TRANSPARENT, Color32::TRANSPARENT, Color32::TRANSPARENT),
+            orbit_up_axis: [0.0, 1.0, 0.0],
+            preview_primitive: PreviewPrimitive3D::Original,
             gpu_renderer: None,
         }
     }
@@ -155,19 +195,27 @@ impl Model3DViewOptions {
         opts
     }
 
-    /// Latch camera-up hemisphere when an orbit drag stroke starts (matches Blender turntable feel!).
+    /// Latch camera-up axis when an orbit drag stroke starts.
+    /// Snaps to World ±Y when upright/inverted (Blender turntable feel), and uses the rolled
+    /// camera-local up axis after 90° CW/CCW roll so orbiting NEVER feels stuck or skewed!
     pub fn begin_orbit_stroke(&mut self) {
-        let local_up = quat_rotate_vec3(self.orientation, [0.0, 1.0, 0.0]);
-        self.orbit_yaw_sign = if local_up[1] >= 0.0 { 1.0 } else { -1.0 };
+        let local_up = normalize3(quat_rotate_vec3(self.orientation, [0.0, 1.0, 0.0]));
+        if local_up[1].abs() > 0.88 {
+            let s = if local_up[1] >= 0.0 { 1.0 } else { -1.0 };
+            self.orbit_yaw_sign = s;
+            self.orbit_up_axis = [0.0, s, 0.0];
+        } else {
+            self.orbit_yaw_sign = 1.0;
+            self.orbit_up_axis = local_up;
+        }
         self.orbit_active = true;
     }
 
-    /// Apply free 360° quaternion orbit (zero pitch clamping, continuous over poles).
+    /// Apply free 360° quaternion orbit (zero gimbal lock at any roll angle).
     pub fn apply_orbit_delta(&mut self, dx: f32, dy: f32) {
-        let yaw_q = quat_from_axis_angle([0.0, 1.0, 0.0], -dx * 0.0085 * self.orbit_yaw_sign);
+        let yaw_q = quat_from_axis_angle(self.orbit_up_axis, -dx * 0.0085);
         let pitch_q = quat_from_axis_angle([1.0, 0.0, 0.0], -dy * 0.0085);
-        // World-Y yaw * current * Local-X pitch
-        let next = quat_mul(quat_mul(yaw_q, self.orientation), pitch_q);
+        let next = normalize_quat(quat_mul(quat_mul(yaw_q, self.orientation), pitch_q));
         self.orientation = next;
         self.target_orientation = next;
         self.dirty = true;
@@ -175,7 +223,7 @@ impl Model3DViewOptions {
 
     pub fn reset_view(&mut self) {
         self.target_orientation = quat_from_yaw_pitch(0.55, 0.32);
-        self.dist_spring.target = 2.75;
+        self.dist_spring.target = 3.15;
         self.pan_x = 0.0;
         self.pan_y = 0.0;
         self.dirty = true;
@@ -196,6 +244,26 @@ impl Model3DViewOptions {
         let roll_q = quat_from_axis_angle([0.0, 0.0, 1.0], delta);
         self.target_orientation = quat_mul(self.target_orientation, roll_q);
         self.dirty = true;
+    }
+
+    pub fn flip_opposite(&mut self) {
+        let flip_q = quat_from_axis_angle([0.0, 1.0, 0.0], std::f32::consts::PI);
+        self.target_orientation = quat_mul(self.target_orientation, flip_q);
+        self.dirty = true;
+    }
+
+    pub fn snap_to_dir(&mut self, dir: [f32; 3]) {
+        let d = normalize3(dir);
+        let yaw = d[0].atan2(d[2]);
+        let pitch = d[1].clamp(-0.999, 0.999).asin();
+        self.target_orientation = quat_from_yaw_pitch(yaw, pitch);
+        self.dirty = true;
+    }
+
+    pub fn is_aligned_to_dir(&self, dir: [f32; 3]) -> bool {
+        let q = normalize_quat(self.orientation);
+        let cam_dir = normalize3(quat_rotate_vec3(q, [0.0, 0.0, 1.0]));
+        dot3(cam_dir, normalize3(dir)) > 0.985
     }
 }
 
@@ -452,13 +520,25 @@ pub fn render_model3d_viewer(
         ui.ctx().request_repaint();
     }
 
+    let sidebar_animating: bool = ui
+        .ctx()
+        .data(|d| d.get_temp(egui::Id::new("ufo_sidebar_animating")).unwrap_or(false));
+
+    // Optional Material / Texture Preview Primitive override (Sphere / Cube / Plane / Cylinder)
+    let preview_override_model = if opts.preview_primitive != PreviewPrimitive3D::Original {
+        Some(build_primitive_preview_model(model, opts.preview_primitive, opts.override_tex))
+    } else {
+        None
+    };
+    let active_model: &LoadedModel3D = preview_override_model.as_ref().unwrap_or(model);
+
     // 4. Native Hardware WGPU 3D Renderer (4× MSAA, Depth32Float, Cook-Torrance PBR, 120+ FPS!)
     //    Falls back seamlessly to CPU rasterizer for Gaussian Splats, Skeleton-Only, or active skinned animations.
     let use_wgpu_hw = wgpu_state.is_some()
-        && !model.meshes.is_empty()
-        && !model.is_gaussian_splat()
+        && !active_model.meshes.is_empty()
+        && !active_model.is_gaussian_splat()
         && opts.shading != ShadingMode::SkeletonOnly
-        && opts.active_anim.is_none();
+        && (opts.active_anim.is_none() || preview_override_model.is_some());
 
     let painter = ui.painter_at(canvas_rect);
     let mut painted_gpu = false;
@@ -474,7 +554,7 @@ pub fn render_model3d_viewer(
                 );
             }
             if let Some(mut gpu) = opts.gpu_renderer.take() {
-                let tid = gpu.render(rs, model, opts, &cam, gw, gh, p);
+                let tid = gpu.render(rs, active_model, opts, &cam, gw, gh, sidebar_animating, p);
                 opts.gpu_renderer = Some(gpu);
                 if let Some(tex_id) = tid {
                     painter.image(
@@ -492,32 +572,43 @@ pub fn render_model3d_viewer(
 
     if !painted_gpu {
         // Hybrid CPU fallback for Gaussian Splats, Skeleton-Only, and Skinned Animations
-        let total_tris = model.total_triangles();
-        let heavy_scene = model.splats.len() > 25_000 || total_tris > 25_000;
-        let moving = is_interacting || anim_advanced;
+        let total_tris = active_model.total_triangles();
+        let heavy_scene = active_model.splats.len() > 15_000 || total_tris > 25_000;
+        let moving = is_interacting || anim_advanced || sidebar_animating;
         let res_scale = if moving && heavy_scene {
-            0.54
+            0.40
         } else if moving {
-            0.68
+            0.60
         } else {
             1.0
         };
 
         let raw_w = (canvas_rect.width() * res_scale).max(160.0);
         let raw_h = (canvas_rect.height() * res_scale).max(160.0);
-        let max_dim = if moving { 900.0 } else { 1280.0 };
+        let max_dim = if moving && heavy_scene {
+            640.0
+        } else if moving {
+            860.0
+        } else {
+            1280.0
+        };
         let cap = (max_dim / raw_w.max(raw_h)).min(1.0);
         let target_w = (raw_w * cap).round().clamp(160.0, 1280.0) as u32;
         let target_h = (raw_h * cap).round().clamp(160.0, 1280.0) as u32;
         let canvas_aspect = canvas_rect.width() / canvas_rect.height().max(1.0);
 
-        if opts.last_buf_size != (target_w, target_h)
-            || (opts.last_canvas_aspect - canvas_aspect).abs() > 0.002
+        // During sidebar collapse/expand, skip re-rasterizing heavy PLY splats on every 1px step
+        // (stretch the existing framebuffer cleanly at 120 FPS, then refine once the panel settles!)
+        let skip_heavy_resize = sidebar_animating && heavy_scene && tex_out.is_some();
+
+        if !skip_heavy_resize
+            && (opts.last_buf_size != (target_w, target_h)
+                || (opts.last_canvas_aspect - canvas_aspect).abs() > 0.002)
         {
             opts.dirty = true;
         }
-        if is_interacting {
-            opts.refine_timer = 0.075;
+        if is_interacting || sidebar_animating {
+            opts.refine_timer = 0.085;
         } else if opts.refine_timer > 0.0 {
             opts.refine_timer -= dt;
             if opts.refine_timer <= 0.0 {
@@ -527,10 +618,10 @@ pub fn render_model3d_viewer(
             }
         }
 
-        if opts.dirty || tex_out.is_none() {
+        if (opts.dirty || tex_out.is_none()) && !skip_heavy_resize {
             let high_quality = !moving && opts.refine_timer <= 0.0;
-            let mut rgba = rasterize_scene(model, opts, target_w, target_h, p, high_quality);
-            if opts.anti_aliasing {
+            let mut rgba = rasterize_scene(active_model, opts, target_w, target_h, p, high_quality);
+            if opts.anti_aliasing && high_quality {
                 rgba = apply_fxaa_parallel(&rgba, target_w, target_h);
             }
             let ci = ColorImage::from_rgba_unmultiplied([target_w as usize, target_h as usize], &rgba);
@@ -565,7 +656,7 @@ pub fn render_model3d_viewer(
             pill_rect,
             CornerRadius::same(8),
             p.bg_surface.gamma_multiply(0.9),
-            Stroke::new(1.0, p.accent),
+            Stroke::new(1.0_f32, p.accent),
             egui::StrokeKind::Inside,
         );
         painter.text(
@@ -578,6 +669,10 @@ pub fn render_model3d_viewer(
     }
 
     // 7. Interactive 3D ViewCube + Rotate CCW / CW + Ortho / Persp Controls
+    // Unified 3D Skeleton Overlay (renders directly over BOTH WGPU and CPU mesh viewports!)
+    if opts.show_skeleton && !active_model.nodes.is_empty() && opts.shading != ShadingMode::SkeletonOnly {
+        render_skeleton_overlay(&painter, canvas_rect, active_model, opts, painted_gpu, p);
+    }
     render_viewcube_widget(ui, cube_panel_rect, opts, p);
 }
 
@@ -730,28 +825,32 @@ fn rasterize_scene(
         ]
     };
 
-    // 1. Optional 3D Floor Grid
+    // 1. Optional Infinite/Expanding 3D Floor Grid
     if opts.show_grid {
         let grid_col = [p.border_strong.r(), p.border_strong.g(), p.border_strong.b()];
         let floor_y = (model.bounds_min[1] - center[1]) * inv_r;
-        let floor_y = floor_y.clamp(-1.35, -0.05);
-        for i in -6..=6 {
-            let v = i as f32 * 0.32;
+        let floor_y = floor_y.clamp(-1.45, 0.0);
+        let scale_exp = (cam.dist * 0.16).max(0.01).log10().floor() as i32;
+        let step = 10.0_f32.powi(scale_exp);
+        let half = 24i32;
+        let ext = half as f32 * step;
+        for i in -half..=half {
+            let v = i as f32 * step;
             let col = if i == 0 {
                 [p.accent.r(), p.accent.g(), p.accent.b()]
             } else {
                 grid_col
             };
-            let alpha = if i == 0 { 0.48 } else { 0.22 };
+            let alpha = if i == 0 { 0.52 } else if i % 10 == 0 { 0.34 } else { 0.18 };
             if let (Some(a), Some(b)) = (
-                cam.project([v, floor_y, -1.92]),
-                cam.project([v, floor_y, 1.92]),
+                cam.project([v, floor_y, -ext]),
+                cam.project([v, floor_y, ext]),
             ) {
                 draw_line_blend(&mut fb, &mut zbuf, w, h, a, b, col, alpha, false);
             }
             if let (Some(a), Some(b)) = (
-                cam.project([-1.92, floor_y, v]),
-                cam.project([1.92, floor_y, v]),
+                cam.project([-ext, floor_y, v]),
+                cam.project([ext, floor_y, v]),
             ) {
                 draw_line_blend(&mut fb, &mut zbuf, w, h, a, b, col, alpha, false);
             }
@@ -770,6 +869,7 @@ fn rasterize_scene(
             inv_r,
             opts.shading == ShadingMode::Points,
             opts.splat_size_scale,
+            high_quality,
             &mut fb,
             w,
             h,
@@ -1610,6 +1710,7 @@ fn render_gaussian_splats(
     inv_r: f32,
     points_only: bool,
     size_scale: f32,
+    high_quality: bool,
     fb: &mut [u8],
     w: u32,
     h: u32,
@@ -1626,11 +1727,21 @@ fn render_gaussian_splats(
         alpha: f32,
     }
 
-    let mut projected: Vec<ProjSplat> = Vec::with_capacity(splats.len().min(200_000));
+    // Interactive stride + tight pixel-radius cap prevents quadratic overdraw lag when zoomed into dense .PLY files
+    let stride = if !high_quality && splats.len() > 24_000 {
+        (splats.len() / 24_000).max(1)
+    } else if splats.len() > 220_000 {
+        (splats.len() / 220_000).max(1)
+    } else {
+        1
+    };
+    let max_rad = if !high_quality { 6.0f32 } else { 12.5f32 };
+
+    let mut projected: Vec<ProjSplat> = Vec::with_capacity((splats.len() / stride).min(220_000));
     let mut z_min = f32::INFINITY;
     let mut z_max = f32::NEG_INFINITY;
 
-    for s in splats {
+    for s in splats.iter().step_by(stride) {
         if s.alpha < 0.02 {
             continue;
         }
@@ -1642,7 +1753,7 @@ fn render_gaussian_splats(
         let Some((sx, sy, z)) = cam.project(wp) else {
             continue;
         };
-        if sx < -24.0 || sx > wf + 24.0 || sy < -24.0 || sy > hf + 24.0 {
+        if z < 0.03 || sx < -max_rad || sx > wf + max_rad || sy < -max_rad || sy > hf + max_rad {
             continue;
         }
         let avg_scale = ((s.scale[0] + s.scale[1] + s.scale[2]) * 0.3333) * inv_r;
@@ -1652,9 +1763,9 @@ fn render_gaussian_splats(
             let proj_s = if cam.ortho {
                 cam.fov_scale / (cam.dist * 0.85).max(0.1)
             } else {
-                cam.fov_scale / z.max(0.08)
+                cam.fov_scale / z.max(0.12)
             };
-            (avg_scale * proj_s * 2.2 * size_scale).clamp(1.2, 18.0)
+            (avg_scale * proj_s * 2.1 * size_scale).clamp(1.1, max_rad)
         };
         z_min = z_min.min(z);
         z_max = z_max.max(z);
@@ -1838,6 +1949,7 @@ fn evaluate_node_pose(
         ts: &[[f32; 3]],
         rs: &[[f32; 4]],
         ss: &[[f32; 3]],
+        use_raw_mat: bool,
         world: &mut [[[f32; 4]; 4]],
         done: &mut [bool],
         depth: usize,
@@ -1845,10 +1957,16 @@ fn evaluate_node_pose(
         if done[i] || depth > 128 {
             return;
         }
-        let local = trs_to_mat4(ts[i], rs[i], ss[i]);
+        let local = if use_raw_mat {
+            model.nodes[i]
+                .local_matrix
+                .unwrap_or_else(|| trs_to_mat4(ts[i], rs[i], ss[i]))
+        } else {
+            trs_to_mat4(ts[i], rs[i], ss[i])
+        };
         if let Some(p) = model.nodes[i].parent {
             if p < model.nodes.len() && p != i {
-                resolve(p, model, ts, rs, ss, world, done, depth + 1);
+                resolve(p, model, ts, rs, ss, use_raw_mat, world, done, depth + 1);
                 world[i] = mat4_mul(world[p], local);
             } else {
                 world[i] = local;
@@ -1859,7 +1977,7 @@ fn evaluate_node_pose(
         done[i] = true;
     }
     for i in 0..n {
-        resolve(i, model, &ts, &rs, &ss, &mut world, &mut done, 0);
+        resolve(i, model, &ts, &rs, &ss, active_anim.is_none(), &mut world, &mut done, 0);
     }
     (world, morph_map)
 }
@@ -2086,205 +2204,435 @@ fn find_keyframe(times: &[f32], t: f32) -> (usize, usize, f32, f32) {
 // Upgraded Interactive 3D ViewCube + Crisp Rotate CCW / CW + Ortho/Persp
 // ============================================================================
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewCubeFacetKind {
+    Main(&'static str),
+    Edge,
+    Corner,
+}
+
+#[derive(Clone, Debug)]
+struct ViewCubeFacet {
+    kind: ViewCubeFacetKind,
+    normal: [f32; 3],
+    view_dir: [f32; 3],
+    vertices: Vec<[f32; 3]>,
+}
+
+fn vc_lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| -> u8 {
+        ((x as f32) * (1.0 - t) + (y as f32) * t).round().clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgba_unmultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
+fn vc_sort_ccw(normal: [f32; 3], verts: &mut Vec<[f32; 3]>) {
+    let n = verts.len().max(1) as f32;
+    let mut center = [0.0f32; 3];
+    for v in verts.iter() {
+        center[0] += v[0];
+        center[1] += v[1];
+        center[2] += v[2];
+    }
+    center = [center[0] / n, center[1] / n, center[2] / n];
+    let ref_up = if normal[1].abs() < 0.9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let tangent = normalize3(cross3(ref_up, normal));
+    let bitangent = normalize3(cross3(normal, tangent));
+
+    verts.sort_by(|a, b| {
+        let da = [a[0] - center[0], a[1] - center[1], a[2] - center[2]];
+        let db = [b[0] - center[0], b[1] - center[1], b[2] - center[2]];
+        let ang_a = dot3(da, bitangent).atan2(dot3(da, tangent));
+        let ang_b = dot3(db, bitangent).atan2(dot3(db, tangent));
+        ang_a.total_cmp(&ang_b)
+    });
+}
+
+fn vc_chamfer_facets() -> &'static [ViewCubeFacet] {
+    static FACETS: std::sync::OnceLock<Vec<ViewCubeFacet>> = std::sync::OnceLock::new();
+    FACETS
+        .get_or_init(|| {
+            const CHAMFER_M: f32 = 0.72;
+            const CHAMFER_T: f32 = 0.44;
+            let m = CHAMFER_M;
+            let t = CHAMFER_T;
+            let mut facets = Vec::with_capacity(26);
+
+            // 1. 6 main octagonal faces (Y-up world matching Model3DViewOptions)
+            let mains: [(&'static str, [f32; 3]); 6] = [
+                ("FRONT", [0.0, 0.0, 1.0]),
+                ("BACK", [0.0, 0.0, -1.0]),
+                ("RIGHT", [1.0, 0.0, 0.0]),
+                ("LEFT", [-1.0, 0.0, 0.0]),
+                ("TOP", [0.0, 1.0, 0.0]),
+                ("BOTTOM", [0.0, -1.0, 0.0]),
+            ];
+            for (label, n) in mains {
+                let (u, v) = if n[0].abs() > 0.5 {
+                    ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0])
+                } else if n[1].abs() > 0.5 {
+                    ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+                } else {
+                    ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+                };
+                let mut verts = Vec::with_capacity(8);
+                for su in [-1.0_f32, 1.0] {
+                    for sv in [-1.0_f32, 1.0] {
+                        verts.push(add3(add3(n, scale3(u, su * m)), scale3(v, sv * t)));
+                        verts.push(add3(add3(n, scale3(u, su * t)), scale3(v, sv * m)));
+                    }
+                }
+                vc_sort_ccw(n, &mut verts);
+                facets.push(ViewCubeFacet {
+                    kind: ViewCubeFacetKind::Main(label),
+                    normal: n,
+                    view_dir: n,
+                    vertices: verts,
+                });
+            }
+
+            // 2. 12 45-degree edge bevel rectangles
+            let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            for i in 0..3 {
+                for j in (i + 1)..3 {
+                    let k = 3 - i - j;
+                    let a = axes[i];
+                    let b = axes[j];
+                    let c = axes[k];
+                    for sa in [-1.0_f32, 1.0] {
+                        for sb in [-1.0_f32, 1.0] {
+                            let dir = normalize3(add3(scale3(a, sa), scale3(b, sb)));
+                            let mut verts = vec![
+                                add3(add3(scale3(a, sa), scale3(b, sb * m)), scale3(c, t)),
+                                add3(add3(scale3(a, sa), scale3(b, sb * m)), scale3(c, -t)),
+                                add3(add3(scale3(a, sa * m), scale3(b, sb)), scale3(c, -t)),
+                                add3(add3(scale3(a, sa * m), scale3(b, sb)), scale3(c, t)),
+                            ];
+                            vc_sort_ccw(dir, &mut verts);
+                            facets.push(ViewCubeFacet {
+                                kind: ViewCubeFacetKind::Edge,
+                                normal: dir,
+                                view_dir: dir,
+                                vertices: verts,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 3. 8 45-degree corner bevel regular hexagons
+            for sx in [-1.0_f32, 1.0] {
+                for sy in [-1.0_f32, 1.0] {
+                    for sz in [-1.0_f32, 1.0] {
+                        let dir = normalize3([sx, sy, sz]);
+                        let mut verts = vec![
+                            [sx, sy * m, sz * t],
+                            [sx, sy * t, sz * m],
+                            [sx * m, sy, sz * t],
+                            [sx * t, sy, sz * m],
+                            [sx * m, sy * t, sz],
+                            [sx * t, sy * m, sz],
+                        ];
+                        vc_sort_ccw(dir, &mut verts);
+                        facets.push(ViewCubeFacet {
+                            kind: ViewCubeFacetKind::Corner,
+                            normal: dir,
+                            view_dir: dir,
+                            vertices: verts,
+                        });
+                    }
+                }
+            }
+
+            facets
+        })
+        .as_slice()
+}
+
+fn vc_point_in_convex_poly(p: Pos2, poly: &[Pos2]) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
+    let mut pos = 0usize;
+    let mut neg = 0usize;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        let cross = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+        if cross >= 0.0 {
+            pos += 1;
+        }
+        if cross <= 0.0 {
+            neg += 1;
+        }
+    }
+    pos == poly.len() || neg == poly.len()
+}
+
 fn render_viewcube_widget(ui: &mut Ui, panel_rect: Rect, opts: &mut Model3DViewOptions, p: &Palette) {
-    let painter = ui.painter();
-    let cube_center = Pos2::new(panel_rect.center().x, panel_rect.top() + 50.0);
-    let cube_scale = 24.0f32;
-
-    let verts: [[f32; 3]; 8] = [
-        [-1.0, -1.0, -1.0],
-        [1.0, -1.0, -1.0],
-        [1.0, 1.0, -1.0],
-        [-1.0, 1.0, -1.0],
-        [-1.0, -1.0, 1.0],
-        [1.0, -1.0, 1.0],
-        [1.0, 1.0, 1.0],
-        [-1.0, 1.0, 1.0],
-    ];
-
-    let faces: [([usize; 4], [f32; 3], &str, f32, f32); 6] = [
-        ([4, 5, 6, 7], [0.0, 0.0, 1.0], "FRONT", 0.0, 0.0),
-        ([1, 0, 3, 2], [0.0, 0.0, -1.0], "BACK", std::f32::consts::PI, 0.0),
-        ([5, 1, 2, 6], [1.0, 0.0, 0.0], "RIGHT", std::f32::consts::FRAC_PI_2, 0.0),
-        ([0, 4, 7, 3], [-1.0, 0.0, 0.0], "LEFT", -std::f32::consts::FRAC_PI_2, 0.0),
-        ([7, 6, 2, 3], [0.0, 1.0, 0.0], "TOP", 0.0, 1.53),
-        ([0, 1, 5, 4], [0.0, -1.0, 0.0], "BOTTOM", 0.0, -1.53),
-    ];
+    let cube_d = 88.0f32;
+    let cube_center = Pos2::new(panel_rect.center().x, panel_rect.top() + cube_d * 0.5 + 4.0);
+    let cube_rect = Rect::from_center_size(cube_center, Vec2::splat(cube_d));
+    let cube_resp = ui.interact(
+        cube_rect,
+        ui.id().with("ufo_chamfer_viewcube"),
+        Sense::click_and_drag(),
+    );
 
     let cam = CameraBasis::from_opts(opts, 100.0, 100.0);
-    // Subtle perspective projection for crisp, non-flat 3D cube depth
-    let proj_v = |v: [f32; 3]| -> (Pos2, f32) {
-        let rx = dot3(v, cam.right);
-        let ry = dot3(v, cam.up);
-        let rz = dot3(v, cam.forward);
-        let persp = 4.6 / (4.6 + rz);
+    let half_extent = cube_d * 0.365;
+    let project = |pt: [f32; 3]| -> (Pos2, f32) {
+        let vx = dot3(pt, cam.right);
+        let vy = dot3(pt, cam.up);
+        let vz = -dot3(pt, cam.forward);
+        let persp = 1.0 / (1.0 - vz * 0.14);
         (
             Pos2::new(
-                cube_center.x + rx * cube_scale * persp,
-                cube_center.y - ry * cube_scale * persp,
+                cube_center.x + vx * half_extent * persp,
+                cube_center.y - vy * half_extent * persp,
             ),
-            rz,
+            vz,
         )
     };
 
-    // Sleek translucent backing disc with subtle outer ring
-    painter.circle_filled(cube_center, 46.0, p.bg_surface.gamma_multiply(0.86));
-    painter.circle_stroke(cube_center, 46.0, Stroke::new(1.1, p.border_strong));
-    painter.circle_stroke(cube_center, 42.5, Stroke::new(0.6, p.border_subtle));
-
-    let cube_interact_rect = Rect::from_center_size(cube_center, Vec2::splat(92.0));
-    let cube_resp = ui.interact(
-        cube_interact_rect,
-        ui.id().with("ufo_viewcube"),
-        Sense::click(),
-    );
-    let hover_pos = cube_resp.hover_pos();
-
-    // Sort visible faces back-to-front by camera-facing dot
-    let mut visible: Vec<(f32, usize, [Pos2; 4])> = Vec::new();
-    for (fi, (idxs, nrm, _, _, _)) in faces.iter().enumerate() {
-        let facing = dot3(*nrm, scale3(cam.forward, -1.0));
-        if facing > 0.03 {
-            let pts = [
-                proj_v(verts[idxs[0]]).0,
-                proj_v(verts[idxs[1]]).0,
-                proj_v(verts[idxs[2]]).0,
-                proj_v(verts[idxs[3]]).0,
-            ];
-            visible.push((facing, fi, pts));
-        }
+    struct ProjectedFacet {
+        facet_id: usize,
+        kind: ViewCubeFacetKind,
+        view_dir: [f32; 3],
+        poly: Vec<Pos2>,
+        center_2d: Pos2,
+        depth_z: f32,
+        facing: f32,
     }
-    visible.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
-    let mut hovered_face: Option<usize> = None;
-    for (_, fi, pts) in &visible {
-        if let Some(hp) = hover_pos {
-            if point_in_quad(hp, pts) {
-                hovered_face = Some(*fi);
+    let mut visible: Vec<ProjectedFacet> = vc_chamfer_facets()
+        .iter()
+        .enumerate()
+        .filter_map(|(facet_id, facet)| {
+            let facing = -dot3(facet.normal, cam.forward);
+            if facing <= 0.04 {
+                return None;
+            }
+            let mut poly = Vec::with_capacity(facet.vertices.len());
+            let mut sum_z = 0.0f32;
+            let mut sum_x = 0.0f32;
+            let mut sum_y = 0.0f32;
+            for &v in &facet.vertices {
+                let (p2, vz) = project(v);
+                sum_x += p2.x;
+                sum_y += p2.y;
+                sum_z += vz;
+                poly.push(p2);
+            }
+            let inv_n = 1.0 / facet.vertices.len() as f32;
+            Some(ProjectedFacet {
+                facet_id,
+                kind: facet.kind,
+                view_dir: facet.view_dir,
+                poly,
+                center_2d: Pos2::new(sum_x * inv_n, sum_y * inv_n),
+                depth_z: sum_z * inv_n,
+                facing,
+            })
+        })
+        .collect();
+
+    visible.sort_by(|a, b| a.depth_z.total_cmp(&b.depth_z));
+
+    let pointer_pos = ui
+        .ctx()
+        .pointer_hover_pos()
+        .or_else(|| ui.ctx().pointer_interact_pos());
+    let mut hovered_idx: Option<usize> = None;
+    if (cube_resp.hovered() || cube_resp.clicked()) && !cube_resp.dragged() {
+        if let Some(ptr) = pointer_pos {
+            for (idx, facet) in visible.iter().enumerate().rev() {
+                if vc_point_in_convex_poly(ptr, &facet.poly) {
+                    hovered_idx = Some(idx);
+                    break;
+                }
             }
         }
     }
 
-    let light_dir = normalize3([0.45, 0.85, 0.55]);
-    for (facing, fi, pts) in &visible {
-        let is_hov = hovered_face == Some(*fi);
-        // Directional 3D face shading so adjacent cube faces are clearly distinct
-        let shade = (0.62 + 0.38 * (dot3(faces[*fi].1, light_dir) * 0.5 + 0.5)).clamp(0.55, 1.0);
-        let fill = if is_hov {
-            p.accent
-        } else {
-            let base = p.bg_surface_alt;
-            Color32::from_rgb(
-                (base.r() as f32 * shade).min(255.0) as u8,
-                (base.g() as f32 * shade).min(255.0) as u8,
-                (base.b() as f32 * shade).min(255.0) as u8,
-            )
-        };
-        let txt_col = if is_hov { p.on_accent } else { p.text_primary };
-        painter.add(egui::Shape::convex_polygon(
-            pts.to_vec(),
-            fill,
-            Stroke::new(1.15, if is_hov { p.accent } else { p.border_strong }),
-        ));
-        if *facing > 0.22 {
-            let fc = Pos2::new(
-                (pts[0].x + pts[1].x + pts[2].x + pts[3].x) * 0.25,
-                (pts[0].y + pts[1].y + pts[2].y + pts[3].y) * 0.25,
-            );
-            painter.text(
-                fc,
-                egui::Align2::CENTER_CENTER,
-                faces[*fi].2,
-                FontId::monospace(8.0),
-                txt_col,
-            );
+    if cube_resp.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        let d = cube_resp.drag_delta();
+        if d.length_sq() > 0.0 {
+            if !opts.orbit_active {
+                opts.begin_orbit_stroke();
+            }
+            opts.apply_orbit_delta(d.x * 1.35, d.y * 1.35);
+            ui.ctx().request_repaint();
+        }
+    } else {
+        if hovered_idx.is_some() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        } else if cube_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::Grab);
         }
     }
 
-    // Crisp RGB X/Y/Z axis triad emanating from cube origin corner (-1,-1,-1)
-    let origin = proj_v([-1.18, -1.18, -1.18]).0;
-    let axes = [
-        ([-0.35, -1.18, -1.18], Color32::from_rgb(0xEF, 0x44, 0x44), "X"),
-        ([-1.18, -0.35, -1.18], Color32::from_rgb(0x22, 0xC5, 0x5E), "Y"),
-        ([-1.18, -1.18, -0.35], Color32::from_rgb(0x3B, 0x82, 0xF6), "Z"),
-    ];
-    for (tip, col, lbl) in axes {
-        let tp = proj_v(tip).0;
-        painter.line_segment([origin, tp], Stroke::new(1.5, col));
-        painter.text(
-            tp,
-            egui::Align2::CENTER_CENTER,
-            lbl,
-            FontId::monospace(7.5),
-            col,
-        );
-    }
-
-    if let Some(fi) = hovered_face {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        track_tooltip(&cube_resp, &format!("ORTHOGRAPHIC {} VIEW", faces[fi].2));
-        if cube_resp.clicked() {
-            opts.snap_to_ortho(faces[fi].3, faces[fi].4);
+    if cube_resp.clicked() {
+        if let Some(idx) = hovered_idx {
+            let facet = &visible[idx];
+            opts.snap_to_dir(facet.view_dir);
+            if matches!(facet.kind, ViewCubeFacetKind::Main(_)) {
+                opts.orthographic = true;
+            }
             ui.ctx().request_repaint();
         }
     }
 
-    // Row of Rotate CCW (-90°), Rotate CW (+90°), and Ortho/Persp toggle below ViewCube
-    let row_y = cube_center.y + 54.0;
-    let btn_w = 36.0;
-    let btn_h = 26.0;
-    let gap = 6.0;
+    // Milled seam grooves & borderless plate separation matching view_cube.rs
+    let seam_col = if p.is_dark {
+        Color32::from_rgb(0x10, 0x10, 0x10)
+    } else {
+        Color32::from_rgb(0xBB, 0xC1, 0xC9)
+    };
+    let seam_stroke = Stroke::new(1.35_f32, seam_col);
 
-    // 1. Rotate Counter-Clockwise (Anticlockwise) — uses FontId::proportional so Phosphor icon renders!
-    let ccw_rect = Rect::from_min_size(
-        Pos2::new(cube_center.x - btn_w - gap * 0.5, row_y),
-        Vec2::new(btn_w, btn_h),
-    );
-    let ccw_resp = ui
-        .interact(ccw_rect, ui.id().with("ufo_3d_ccw"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
-    paint_mini_btn(
-        painter,
-        ccw_rect,
-        egui_phosphor::regular::ARROW_COUNTER_CLOCKWISE,
-        true,
-        false,
-        ccw_resp.hovered(),
-        p,
-    );
-    track_tooltip(&ccw_resp, "ROTATE VIEW ANTICLOCKWISE 90°");
-    if ccw_resp.clicked() {
-        opts.rotate_roll_90(false);
-        ui.ctx().request_repaint();
+    let (surf_lo, surf_hi, edge_lo, edge_hi, corner_lo, corner_hi) = if p.is_dark {
+        (
+            Color32::from_rgb(0x22, 0x24, 0x28),
+            Color32::from_rgb(0x36, 0x39, 0x40),
+            Color32::from_rgb(0x1A, 0x1C, 0x20),
+            Color32::from_rgb(0x2A, 0x2D, 0x33),
+            Color32::from_rgb(0x16, 0x18, 0x1B),
+            Color32::from_rgb(0x24, 0x27, 0x2C),
+        )
+    } else {
+        (
+            Color32::from_rgb(0xD8, 0xDC, 0xE2),
+            Color32::from_rgb(0xF0, 0xF2, 0xF6),
+            Color32::from_rgb(0xC6, 0xCC, 0xD4),
+            Color32::from_rgb(0xE0, 0xE4, 0xEA),
+            Color32::from_rgb(0xB8, 0xBE, 0xC8),
+            Color32::from_rgb(0xD2, 0xD7, 0xDF),
+        )
+    };
+
+    let base_id = ui.make_persistent_id("vc_cube_facets");
+    let painter = ui.painter();
+    for (idx, facet) in visible.iter().enumerate() {
+        let is_hovered = hovered_idx == Some(idx);
+        let is_active = opts.is_aligned_to_dir(facet.view_dir);
+        let hover_t = ui
+            .ctx()
+            .animate_bool_with_time(base_id.with(("hover", facet.facet_id)), is_hovered, 0.14);
+        let active_t = ui
+            .ctx()
+            .animate_bool_with_time(base_id.with(("active", facet.facet_id)), is_active, 0.14);
+
+        let shade = (0.15 + 0.65 * facet.facing).clamp(0.0, 1.0);
+        let base_fill = match facet.kind {
+            ViewCubeFacetKind::Main(_) => vc_lerp_color(surf_lo, surf_hi, shade),
+            ViewCubeFacetKind::Edge => vc_lerp_color(edge_lo, edge_hi, shade),
+            ViewCubeFacetKind::Corner => vc_lerp_color(corner_lo, corner_hi, shade),
+        };
+        let with_active = vc_lerp_color(base_fill, surf_hi, active_t);
+        let fill = vc_lerp_color(with_active, p.accent, hover_t);
+
+        // Direct triangle-fan Mesh (zero epaint miter spikes on grazing bevel slivers)
+        let n_verts = facet.poly.len();
+        if n_verts >= 3 {
+            let mut mesh = egui::epaint::Mesh::default();
+            for &pt in &facet.poly {
+                mesh.colored_vertex(pt, fill);
+            }
+            for i in 1..(n_verts as u32 - 1) {
+                mesh.add_triangle(0, i, i + 1);
+            }
+            painter.add(egui::Shape::mesh(std::sync::Arc::new(mesh)));
+        }
+        for i in 0..n_verts {
+            let a = facet.poly[i];
+            let b = facet.poly[(i + 1) % n_verts];
+            if a.distance_sq(b) >= 0.25 {
+                painter.line_segment([a, b], seam_stroke);
+            }
+        }
+
+        if let ViewCubeFacetKind::Main(label) = facet.kind {
+            if facet.facing > 0.32 {
+                let label_alpha = ((facet.facing - 0.32) / 0.30).clamp(0.0, 1.0);
+                let idle_text = vc_lerp_color(p.text_muted, p.text_primary, label_alpha.max(active_t));
+                let label_base = vc_lerp_color(idle_text, p.on_accent, hover_t);
+                let fg = Color32::from_rgba_unmultiplied(
+                    label_base.r(),
+                    label_base.g(),
+                    label_base.b(),
+                    (label_alpha * 255.0).round() as u8,
+                );
+                let font_sz = (half_extent * 0.29).clamp(7.6, 9.6);
+                let galley = painter.layout_no_wrap(label.to_owned(), FontId::proportional(font_sz), fg);
+                painter.galley(
+                    Pos2::new(
+                        facet.center_2d.x - galley.size().x * 0.5,
+                        facet.center_2d.y - galley.size().y * 0.5,
+                    ),
+                    galley,
+                    fg,
+                );
+            }
+        }
     }
 
-    // 2. Rotate Clockwise — uses FontId::proportional so Phosphor icon renders!
-    let cw_rect = Rect::from_min_size(
-        Pos2::new(cube_center.x + gap * 0.5, row_y),
-        Vec2::new(btn_w, btn_h),
-    );
-    let cw_resp = ui
-        .interact(cw_rect, ui.id().with("ufo_3d_cw"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
-    paint_mini_btn(
-        painter,
-        cw_rect,
-        egui_phosphor::regular::ARROW_CLOCKWISE,
-        true,
-        false,
-        cw_resp.hovered(),
-        p,
-    );
-    track_tooltip(&cw_resp, "ROTATE VIEW CLOCKWISE 90°");
-    if cw_resp.clicked() {
-        opts.rotate_roll_90(true);
-        ui.ctx().request_repaint();
+    // Spaced 3-button camera roll/flip pill row centered cleanly beneath the ViewCube (CCW | Flip | CW)
+    let row_y = cube_rect.bottom() + 6.0;
+    let mini_gap = 5.0f32;
+    let mini_h = 24.0f32;
+    let mini_w = 26.0f32;
+    let total_w = mini_w * 3.0 + mini_gap * 2.0;
+    let start_x = cube_center.x - total_w * 0.5;
+
+    for (idx, (icon, tip, action)) in [
+        (egui_phosphor::regular::ARROW_COUNTER_CLOCKWISE, "Roll 90° Anticlockwise", 0u8),
+        (egui_phosphor::regular::ARROWS_LEFT_RIGHT, "Flip Opposite View", 1u8),
+        (egui_phosphor::regular::ARROW_CLOCKWISE, "Roll 90° Clockwise", 2u8),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = Rect::from_min_size(
+            Pos2::new(start_x + idx as f32 * (mini_w + mini_gap), row_y),
+            Vec2::new(mini_w, mini_h),
+        );
+        let resp = ui
+            .interact(r, ui.id().with(("ufo_vc_roll", idx)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let t = ui
+            .ctx()
+            .animate_bool_with_time(ui.id().with(("ufo_vc_roll_anim", idx)), resp.hovered(), 0.12);
+        let bg = vc_lerp_color(p.bg_surface, p.accent, t);
+        let fg = vc_lerp_color(p.text_primary, p.on_accent, t);
+        painter.rect_filled(r, CornerRadius::same((mini_h * 0.5) as u8), bg);
+        painter.text(r.center(), egui::Align2::CENTER_CENTER, icon, FontId::proportional(13.0), fg);
+        track_tooltip(&resp, tip);
+        if resp.clicked() {
+            match action {
+                0 => opts.rotate_roll_90(false),
+                1 => opts.flip_opposite(),
+                _ => opts.rotate_roll_90(true),
+            }
+            ui.ctx().request_repaint();
+        }
     }
 
-    // 3. ORTHO / PERSP pill button
+    // ORTHO / PERSP pill toggle beneath the roll row
     let proj_rect = Rect::from_min_size(
-        Pos2::new(cube_center.x - 39.0, row_y + btn_h + 6.0),
-        Vec2::new(78.0, 22.0),
+        Pos2::new(cube_center.x - total_w * 0.5, row_y + mini_h + 5.0),
+        Vec2::new(total_w, 22.0),
     );
     let proj_resp = ui
         .interact(proj_rect, ui.id().with("ufo_3d_proj"), Sense::click())
@@ -2305,7 +2653,6 @@ fn render_viewcube_widget(ui: &mut Ui, panel_rect: Rect, opts: &mut Model3DViewO
         ui.ctx().request_repaint();
     }
 }
-
 fn paint_mini_btn(
     painter: &egui::Painter,
     rect: Rect,
@@ -2334,7 +2681,7 @@ fn paint_mini_btn(
         rect,
         CornerRadius::same(11),
         fill,
-        Stroke::new(1.0, stroke),
+        Stroke::new(1.0_f32, stroke),
         egui::StrokeKind::Inside,
     );
     let font = if is_icon {
@@ -2351,6 +2698,7 @@ fn paint_mini_btn(
     );
 }
 
+#[allow(dead_code)]
 fn point_in_quad(pt: Pos2, q: &[Pos2; 4]) -> bool {
     let mut pos = 0;
     let mut neg = 0;
@@ -2619,4 +2967,240 @@ fn nlerp_quat(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
         a[2] + (b[2] * sign - a[2]) * t,
         a[3] + (b[3] * sign - a[3]) * t,
     ])
+}
+
+/// Builds a UV-mapped procedural preview primitive (Sphere, Cube, Plane, or Cylinder)
+/// inheriting the loaded model's primary material & diffuse texture (for .mtl, .glb, .gltf, etc.).
+fn build_primitive_preview_model(
+    base: &LoadedModel3D,
+    prim: PreviewPrimitive3D,
+    override_tex: Option<usize>,
+) -> LoadedModel3D {
+    use crate::viewers::model3d_decode::SubMesh;
+
+    let mut out = LoadedModel3D::default();
+    out.kind = base.kind;
+    out.format_label = format!("{} ({})", base.format_label, prim.label());
+    out.textures = base.textures.clone();
+    let mut mat = base.materials.first().cloned().unwrap_or_default();
+    if let Some(ot) = override_tex {
+        mat.diffuse_tex = Some(ot);
+    } else if mat.diffuse_tex.is_none() && !out.textures.is_empty() {
+        mat.diffuse_tex = Some(0);
+    }
+    out.materials.push(mat);
+
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+
+    match prim {
+        PreviewPrimitive3D::Sphere | PreviewPrimitive3D::Original => {
+            let stacks = 36usize;
+            let slices = 56usize;
+            let r = 0.85f32;
+            for i in 0..=stacks {
+                let v = i as f32 / stacks as f32;
+                let phi = v * std::f32::consts::PI;
+                let (sp, cp) = phi.sin_cos();
+                for j in 0..=slices {
+                    let u = j as f32 / slices as f32;
+                    let theta = u * std::f32::consts::TAU;
+                    let (st, ct) = theta.sin_cos();
+                    let n = [sp * ct, cp, sp * st];
+                    positions.push([n[0] * r, n[1] * r, n[2] * r]);
+                    normals.push(n);
+                    uvs.push([u, v]);
+                }
+            }
+            let row = (slices + 1) as u32;
+            for i in 0..stacks as u32 {
+                for j in 0..slices as u32 {
+                    let a = i * row + j;
+                    let b = a + row;
+                    indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+                }
+            }
+        }
+        PreviewPrimitive3D::Cube => {
+            let h = 0.72f32;
+            let faces: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
+                ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+                ([0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+                ([1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]),
+                ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+                ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
+                ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            ];
+            for (n, u_ax, v_ax) in faces {
+                let b_idx = positions.len() as u32;
+                let corners = [(-1.0f32, -1.0f32, 0.0, 1.0), (1.0, -1.0, 1.0, 1.0), (1.0, 1.0, 1.0, 0.0), (-1.0, 1.0, 0.0, 0.0)];
+                for (cu, cv, tu, tv) in corners {
+                    let p = [
+                        (n[0] + u_ax[0] * cu + v_ax[0] * cv) * h,
+                        (n[1] + u_ax[1] * cu + v_ax[1] * cv) * h,
+                        (n[2] + u_ax[2] * cu + v_ax[2] * cv) * h,
+                    ];
+                    positions.push(p);
+                    normals.push(n);
+                    uvs.push([tu, tv]);
+                }
+                indices.extend_from_slice(&[b_idx, b_idx + 1, b_idx + 2, b_idx, b_idx + 2, b_idx + 3]);
+            }
+        }
+        PreviewPrimitive3D::Plane => {
+            let h = 0.92f32;
+            positions.extend_from_slice(&[[-h, -h, 0.0], [h, -h, 0.0], [h, h, 0.0], [-h, h, 0.0]]);
+            normals.extend_from_slice(&[[0.0, 0.0, 1.0]; 4]);
+            uvs.extend_from_slice(&[[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
+            indices.extend_from_slice(&[0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2]);
+        }
+        PreviewPrimitive3D::Cylinder => {
+            let segs = 48usize;
+            let r = 0.65f32;
+            let hh = 0.80f32;
+            // Side barrel
+            for i in 0..=segs {
+                let u = i as f32 / segs as f32;
+                let a = u * std::f32::consts::TAU;
+                let (sa, ca) = a.sin_cos();
+                let n = [ca, 0.0, sa];
+                positions.push([ca * r, -hh, sa * r]);
+                normals.push(n);
+                uvs.push([u, 1.0]);
+                positions.push([ca * r, hh, sa * r]);
+                normals.push(n);
+                uvs.push([u, 0.0]);
+            }
+            for i in 0..segs as u32 {
+                let b = i * 2;
+                indices.extend_from_slice(&[b, b + 2, b + 3, b, b + 3, b + 1]);
+            }
+            // Top & bottom caps
+            for &(y, ny) in &[(hh, 1.0f32), (-hh, -1.0f32)] {
+                let center_idx = positions.len() as u32;
+                positions.push([0.0, y, 0.0]);
+                normals.push([0.0, ny, 0.0]);
+                uvs.push([0.5, 0.5]);
+                let ring_start = positions.len() as u32;
+                for i in 0..=segs {
+                    let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                    let (sa, ca) = a.sin_cos();
+                    positions.push([ca * r, y, sa * r]);
+                    normals.push([0.0, ny, 0.0]);
+                    uvs.push([0.5 + ca * 0.5, 0.5 + sa * 0.5]);
+                }
+                for i in 0..segs as u32 {
+                    if ny > 0.0 {
+                        indices.extend_from_slice(&[center_idx, ring_start + i + 1, ring_start + i]);
+                    } else {
+                        indices.extend_from_slice(&[center_idx, ring_start + i, ring_start + i + 1]);
+                    }
+                }
+            }
+        }
+    }
+
+    out.meshes.push(SubMesh {
+        name: format!("Preview {}", prim.label()),
+        positions,
+        normals,
+        uvs,
+        indices,
+        material_idx: Some(0),
+        has_authored_normals: true,
+        ..Default::default()
+    });
+    out.recompute_bounds();
+    out
+}
+
+/// Draw 3D skeleton joints & bone connectors directly over the WGPU or CPU 3D viewport
+/// using the exact same camera projection so mesh + skeleton stay 100% aligned!
+fn render_skeleton_overlay(
+    painter: &egui::Painter,
+    canvas_rect: Rect,
+    model: &LoadedModel3D,
+    opts: &Model3DViewOptions,
+    match_wgpu_proj: bool,
+    p: &Palette,
+) {
+    let w = canvas_rect.width().max(1.0);
+    let h = canvas_rect.height().max(1.0);
+    let cam = CameraBasis::from_opts(opts, w, h);
+    let (world_mats, _) = evaluate_node_pose(model, opts.active_anim, opts.anim_time);
+    let center = model.center;
+    let inv_r = 1.0 / model.radius.max(1e-5);
+    let aspect = (w / h).max(0.01);
+    let f_len = 1.0 / (0.455f32).tan();
+
+    let project_pt = |wp: [f32; 3]| -> Option<Pos2> {
+        let np = [
+            (wp[0] - center[0]) * inv_r,
+            (wp[1] - center[1]) * inv_r,
+            (wp[2] - center[2]) * inv_r,
+        ];
+        if match_wgpu_proj {
+            let c = cam.world_to_cam(np);
+            if cam.ortho {
+                let half_h = (cam.dist * 0.45).max(0.001);
+                let half_w = half_h * aspect;
+                let nx = c[0] / half_w;
+                let ny = c[1] / half_h;
+                Some(Pos2::new(
+                    canvas_rect.left() + (0.5 + nx * 0.5) * w,
+                    canvas_rect.top() + (0.5 - ny * 0.5) * h,
+                ))
+            } else {
+                if c[2] <= 0.01 {
+                    return None;
+                }
+                let nx = (c[0] * (f_len / aspect)) / c[2];
+                let ny = (c[1] * f_len) / c[2];
+                Some(Pos2::new(
+                    canvas_rect.left() + (0.5 + nx * 0.5) * w,
+                    canvas_rect.top() + (0.5 - ny * 0.5) * h,
+                ))
+            }
+        } else {
+            cam.project(np)
+                .map(|(sx, sy, _)| Pos2::new(canvas_rect.left() + sx, canvas_rect.top() + sy))
+        }
+    };
+
+    let bone_col = p.accent;
+    let bone_outline = Color32::from_rgba_unmultiplied(10, 12, 16, 200);
+    let joint_fill = Color32::from_rgb(255, 255, 255);
+
+    for (i, nd) in model.nodes.iter().enumerate() {
+        let Some(wm) = world_mats.get(i) else { continue };
+        let child_w = [wm[3][0], wm[3][1], wm[3][2]];
+        if let Some(pi) = nd.parent {
+            if let Some(pwm) = world_mats.get(pi) {
+                let parent_w = [pwm[3][0], pwm[3][1], pwm[3][2]];
+                if let (Some(a), Some(b)) = (project_pt(parent_w), project_pt(child_w)) {
+                    let is_joint_bone = nd.is_joint || model.nodes[pi].is_joint;
+                    let stroke_w = if is_joint_bone { 2.2 } else { 1.2 };
+                    painter.line_segment([a, b], Stroke::new(stroke_w + 1.4, bone_outline));
+                    painter.line_segment(
+                        [a, b],
+                        Stroke::new(
+                            stroke_w,
+                            if is_joint_bone {
+                                bone_col
+                            } else {
+                                Color32::from_rgba_unmultiplied(bone_col.r(), bone_col.g(), bone_col.b(), 150)
+                            },
+                        ),
+                    );
+                }
+            }
+        }
+        if let Some(pt2) = project_pt(child_w) {
+            let r = if nd.is_joint { 3.6 } else { 2.2 };
+            painter.circle_filled(pt2, r + 1.1, bone_outline);
+            painter.circle_filled(pt2, r, if nd.is_joint { joint_fill } else { bone_col });
+        }
+    }
 }

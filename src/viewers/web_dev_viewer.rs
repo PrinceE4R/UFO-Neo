@@ -1,7 +1,7 @@
 use crate::theme::Palette;
 use base64::Engine;
 use eframe::egui::{
-    self, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Margin, RichText, ScrollArea,
+    self, Color32, ColorImage, CornerRadius, CursorIcon, Margin, RichText, ScrollArea,
     Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use std::collections::HashMap;
@@ -96,7 +96,7 @@ pub fn render_jupyter_notebook(
                                 // Code cell
                                 egui::Frame::NONE
                                     .fill(p.bg_surface)
-                                    .stroke(Stroke::new(1.0, p.border_subtle))
+                                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
                                     .corner_radius(CornerRadius::same(8))
                                     .inner_margin(Margin::same(12))
                                     .show(ui, |ui| {
@@ -131,7 +131,7 @@ pub fn render_jupyter_notebook(
                                         ui.add_space(4.0);
                                         egui::Frame::NONE
                                             .fill(p.bg_surface_alt)
-                                            .stroke(Stroke::new(1.0, p.border_subtle))
+                                            .stroke(Stroke::new(1.0_f32, p.border_subtle))
                                             .corner_radius(CornerRadius::same(6))
                                             .inner_margin(Margin::symmetric(12, 8))
                                             .show(ui, |ui| {
@@ -228,7 +228,7 @@ pub fn render_har_viewer(ui: &mut Ui, source: &str, p: &Palette) {
     egui::Frame::NONE
         .fill(p.bg_surface)
         .inner_margin(Margin::symmetric(16, 8))
-        .stroke(Stroke::new(1.0, p.border_subtle))
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
@@ -324,7 +324,7 @@ pub fn render_har_viewer(ui: &mut Ui, source: &str, p: &Palette) {
                             ui.add_space(14.0);
                             egui::Frame::NONE
                                 .fill(p.bg_surface_alt)
-                                .stroke(Stroke::new(1.0, p.accent))
+                                .stroke(Stroke::new(1.0_f32, p.accent))
                                 .corner_radius(CornerRadius::same(8))
                                 .inner_margin(Margin::same(12))
                                 .show(ui, |ui| {
@@ -374,7 +374,7 @@ pub fn render_feed_viewer(ui: &mut Ui, source: &str, p: &Palette) {
                     for item in &items {
                         egui::Frame::NONE
                             .fill(p.bg_surface)
-                            .stroke(Stroke::new(1.0, p.border_subtle))
+                            .stroke(Stroke::new(1.0_f32, p.border_subtle))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::same(14))
                             .show(ui, |ui| {
@@ -525,7 +525,7 @@ pub fn render_http_request_viewer(ui: &mut Ui, source: &str, p: &Palette) {
                     for (i, blk) in blocks.iter().enumerate() {
                         egui::Frame::NONE
                             .fill(p.bg_surface)
-                            .stroke(Stroke::new(1.0, p.border_subtle))
+                            .stroke(Stroke::new(1.0_f32, p.border_subtle))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::same(12))
                             .show(ui, |ui| {

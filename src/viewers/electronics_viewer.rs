@@ -1,7 +1,7 @@
 use crate::detector::ElectronicsKind;
 use crate::theme::{pill_button, pill_search_bar, Palette};
 use eframe::egui::{
-    self, Color32, CornerRadius, CursorIcon, FontId, Margin, Pos2, Rect, RichText, ScrollArea,
+    self, CornerRadius, CursorIcon, FontId, Margin, Pos2, RichText, ScrollArea,
     Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use std::collections::HashMap;
@@ -335,7 +335,7 @@ fn parse_intel_hex(text: &str, blocks: &mut Vec<FirmwareBlock>, kv: &mut Vec<(St
                 let full = upper_addr + addr as u64;
                 total_bytes += cnt as usize;
                 match cur_start {
-                    Some(st) if full == cur_end => {
+                    Some(_st) if full == cur_end => {
                         cur_end = full + cnt as u64;
                     }
                     Some(st) => {
@@ -440,7 +440,7 @@ pub fn render_electronics_viewer(ui: &mut Ui, state: &mut ElectronicsViewerState
     egui::Frame::NONE
         .fill(p.bg_surface)
         .inner_margin(Margin::symmetric(14, 8))
-        .stroke(Stroke::new(1.0, p.border_subtle))
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 if has_visual
@@ -608,11 +608,11 @@ fn render_pcb_canvas(ui: &mut Ui, state: &mut ElectronicsViewerState, p: &Palett
     for pad in &state.pcb_pads {
         let pos = to_screen(pad.x, pad.y);
         if pad.is_drill {
-            painter.circle_stroke(pos, pad_r, Stroke::new(1.4, p.accent));
+            painter.circle_stroke(pos, pad_r, Stroke::new(1.4_f32, p.accent));
             painter.circle_filled(pos, pad_r * 0.45, p.text_primary);
         } else {
             painter.circle_filled(pos, pad_r, p.accent);
-            painter.circle_stroke(pos, pad_r, Stroke::new(1.0, p.text_primary));
+            painter.circle_stroke(pos, pad_r, Stroke::new(1.0_f32, p.text_primary));
         }
     }
 
@@ -655,7 +655,7 @@ fn render_vcd_waveforms(ui: &mut Ui, state: &mut ElectronicsViewerState, p: &Pal
                         painter.rect_stroke(
                             rect,
                             CornerRadius::same(4),
-                            Stroke::new(0.8, p.border_subtle),
+                            Stroke::new(0.8_f32, p.border_subtle),
                             StrokeKind::Inside,
                         );
                         painter.text(
@@ -680,16 +680,16 @@ fn render_vcd_waveforms(ui: &mut Ui, state: &mut ElectronicsViewerState, p: &Pal
                                 "0" => lo_y,
                                 _ => mid_y,
                             };
-                            painter.line_segment([Pos2::new(cur_x, cur_y), Pos2::new(nx, cur_y)], Stroke::new(1.6, p.accent));
+                            painter.line_segment([Pos2::new(cur_x, cur_y), Pos2::new(nx, cur_y)], Stroke::new(1.6_f32, p.accent));
                             if (ny - cur_y).abs() > 0.5 {
-                                painter.line_segment([Pos2::new(nx, cur_y), Pos2::new(nx, ny)], Stroke::new(1.6, p.accent));
+                                painter.line_segment([Pos2::new(nx, cur_y), Pos2::new(nx, ny)], Stroke::new(1.6_f32, p.accent));
                             }
                             cur_x = nx;
                             cur_y = ny;
                         }
                         painter.line_segment(
                             [Pos2::new(cur_x, cur_y), Pos2::new(wave_left + wave_w, cur_y)],
-                            Stroke::new(1.6, p.accent),
+                            Stroke::new(1.6_f32, p.accent),
                         );
                         ui.add_space(4.0);
                     }

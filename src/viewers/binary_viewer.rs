@@ -2,8 +2,8 @@ use crate::detector::BinaryKind;
 use crate::spring::track_tooltip;
 use crate::theme::Palette;
 use eframe::egui::{
-    self, Color32, CornerRadius, CursorIcon, FontId, Margin, Rect, RichText, ScrollArea, Sense,
-    Stroke, StrokeKind, Ui, Vec2,
+    self, Color32, CornerRadius, CursorIcon, FontId, Margin, RichText, ScrollArea, Sense,
+    Stroke, Ui,
 };
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -76,7 +76,7 @@ impl BinaryViewerState {
         // Cap in-memory raw bytes at 32 MB so huge executables/installers open instantaneously
         const MAX_LOAD: usize = 32 * 1024 * 1024;
         let raw_bytes = match std::fs::File::open(path) {
-            Ok(mut f) => {
+            Ok(f) => {
                 use std::io::Read;
                 let cap = (total_file_size as usize).min(MAX_LOAD);
                 let mut buf = Vec::with_capacity(cap);
@@ -205,7 +205,7 @@ impl BinaryViewerState {
         }
         if self.raw_bytes.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
             if let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(&self.raw_bytes)) {
-                if let Ok(mut file) = archive.by_name(&entry.name) {
+                if let Ok(file) = archive.by_name(&entry.name) {
                     use std::io::Read;
                     let mut buf = Vec::new();
                     let _ = file.take(64 * 1024).read_to_end(&mut buf);
@@ -716,7 +716,7 @@ pub fn render_binary_viewer(ui: &mut Ui, state: &mut BinaryViewerState, p: &Pale
     egui::Frame::NONE
         .fill(p.bg_surface)
         .inner_margin(Margin::symmetric(14, 8))
-        .stroke(Stroke::new(1.0, p.border_subtle))
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let struct_lbl = if !state.package_entries.is_empty() {
@@ -741,7 +741,7 @@ pub fn render_binary_viewer(ui: &mut Ui, state: &mut BinaryViewerState, p: &Pale
                             .color(if active { p.on_accent } else { p.text_primary }),
                     )
                     .fill(if active { p.accent } else { p.bg_surface_alt })
-                    .stroke(Stroke::new(1.0, if active { p.accent } else { p.border_subtle }))
+                    .stroke(Stroke::new(1.0_f32, if active { p.accent } else { p.border_subtle }))
                     .corner_radius(CornerRadius::same(14));
                     let resp = ui.add(btn).on_hover_cursor(CursorIcon::PointingHand);
                     track_tooltip(&resp, tip);
@@ -853,7 +853,7 @@ fn render_structure_tab(ui: &mut Ui, state: &mut BinaryViewerState, p: &Palette)
                             for sym in &state.symbols_or_imports {
                                 egui::Frame::NONE
                                     .fill(p.bg_surface_alt)
-                                    .stroke(Stroke::new(1.0, p.border_subtle))
+                                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
                                     .corner_radius(CornerRadius::same(6))
                                     .inner_margin(Margin::symmetric(8, 3))
                                     .show(ui, |ui| {
@@ -891,7 +891,7 @@ fn render_structure_tab(ui: &mut Ui, state: &mut BinaryViewerState, p: &Palette)
 
                         egui::Frame::NONE
                             .fill(p.bg_surface)
-                            .stroke(Stroke::new(1.0, p.border_subtle))
+                            .stroke(Stroke::new(1.0_f32, p.border_subtle))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::same(8))
                             .show(ui, |ui| {
@@ -948,7 +948,7 @@ fn render_structure_tab(ui: &mut Ui, state: &mut BinaryViewerState, p: &Palette)
                             ui.add_space(4.0);
                             egui::Frame::NONE
                                 .fill(p.bg_surface_alt)
-                                .stroke(Stroke::new(1.0, p.border_subtle))
+                                .stroke(Stroke::new(1.0_f32, p.border_subtle))
                                 .corner_radius(CornerRadius::same(8))
                                 .inner_margin(Margin::same(10))
                                 .show(ui, |ui| {
@@ -976,7 +976,7 @@ fn render_hex_tab(ui: &mut Ui, state: &mut BinaryViewerState, p: &Palette) {
     egui::Frame::NONE
         .fill(p.bg_surface_alt)
         .inner_margin(Margin::symmetric(14, 6))
-        .stroke(Stroke::new(1.0, p.border_subtle))
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("OFFSET:").monospace().size(10.5).color(p.text_secondary));
@@ -1083,7 +1083,7 @@ fn render_strings_tab(ui: &mut Ui, state: &mut BinaryViewerState, p: &Palette) {
     egui::Frame::NONE
         .fill(p.bg_surface_alt)
         .inner_margin(Margin::symmetric(14, 6))
-        .stroke(Stroke::new(1.0, p.border_subtle))
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 crate::theme::pill_search_bar(ui, &mut state.strings_search, "Search strings...", 240.0, false, p);

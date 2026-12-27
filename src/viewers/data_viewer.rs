@@ -1273,7 +1273,7 @@ pub fn render_data_viewer(
         egui::Frame::NONE
             .fill(p.bg_surface)
             .inner_margin(Margin::symmetric(12, 7))
-            .stroke(Stroke::new(1.0, p.border_subtle))
+            .stroke(Stroke::new(1.0_f32, p.border_subtle))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     // Active Cell Address Pill (e.g. "B4")
@@ -1313,10 +1313,10 @@ pub fn render_data_viewer(
                             }
                         }
                     };
-                    let fx_w = (ui.available_width() - 390.0).clamp(120.0, 620.0);
+                    let fx_w = (ui.available_width() - 290.0).clamp(160.0, 740.0);
                     egui::Frame::NONE
                         .fill(p.bg_canvas)
-                        .stroke(Stroke::new(1.0, p.border_subtle))
+                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
                         .corner_radius(CornerRadius::same(12))
                         .inner_margin(Margin::symmetric(10, 3))
                         .show(ui, |ui| {
@@ -1347,30 +1347,11 @@ pub fn render_data_viewer(
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Zoom controls
-                        if pill_button(ui, "+", false, p).clicked() {
-                            state.zoom = (state.zoom + 0.1).min(2.0);
-                        }
-                        let z_lbl = format!("{}%", (state.zoom * 100.0).round() as i32);
-                        if pill_button(ui, &z_lbl, false, p).clicked() {
-                            state.zoom = 1.0;
-                        }
-                        if pill_button(ui, "-", false, p).clicked() {
-                            state.zoom = (state.zoom - 0.1).max(0.5);
-                        }
-                        ui.add_space(6.0);
-                        if pill_button(ui, "ORIGINAL", !state.themed_sheet, p).clicked() {
-                            state.themed_sheet = false;
-                        }
-                        if pill_button(ui, "THEMED", state.themed_sheet, p).clicked() {
-                            state.themed_sheet = true;
-                        }
-                        ui.add_space(6.0);
                         pill_search_bar(
                             ui,
                             &mut state.search_query,
                             "Filter cells / rows...",
-                            190.0,
+                            220.0,
                             false,
                             p,
                         );
@@ -1488,7 +1469,7 @@ pub fn render_data_viewer(
                         painter.rect_stroke(
                             corner,
                             CornerRadius::ZERO,
-                            Stroke::new(1.0, p.border_strong),
+                            Stroke::new(1.0_f32, p.border_strong),
                             StrokeKind::Inside,
                         );
 
@@ -1510,7 +1491,7 @@ pub fn render_data_viewer(
                             painter.rect_stroke(
                                 crect,
                                 CornerRadius::ZERO,
-                                Stroke::new(1.0, p.border_subtle),
+                                Stroke::new(1.0_f32, p.border_subtle),
                                 StrokeKind::Inside,
                             );
                             painter.text(
@@ -1581,7 +1562,7 @@ pub fn render_data_viewer(
                         painter.rect_stroke(
                             rrect,
                             CornerRadius::ZERO,
-                            Stroke::new(1.0, p.border_subtle),
+                            Stroke::new(1.0_f32, p.border_subtle),
                             StrokeKind::Inside,
                         );
                         painter.text(
@@ -1643,7 +1624,7 @@ pub fn render_data_viewer(
                             painter.rect_stroke(
                                 crect,
                                 CornerRadius::ZERO,
-                                Stroke::new(0.75, grid_col),
+                                Stroke::new(0.75_f32, grid_col),
                                 StrokeKind::Inside,
                             );
 
@@ -1686,7 +1667,7 @@ pub fn render_data_viewer(
                                 painter.rect_stroke(
                                     crect,
                                     CornerRadius::ZERO,
-                                    Stroke::new(2.0, p.accent),
+                                    Stroke::new(2.0_f32, p.accent),
                                     StrokeKind::Inside,
                                 );
                                 let handle = Rect::from_min_size(
@@ -1716,7 +1697,7 @@ pub fn render_data_viewer(
         // Bottom Gridcraft Sheet Tabs + Live Column Statistics Bar
         egui::Frame::NONE
             .fill(p.bg_surface)
-            .stroke(Stroke::new(1.0, p.border_subtle))
+            .stroke(Stroke::new(1.0_f32, p.border_subtle))
             .inner_margin(Margin::symmetric(12, 5))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -1780,7 +1761,7 @@ pub fn render_data_viewer(
     egui::Frame::NONE
         .fill(p.bg_surface)
         .inner_margin(Margin::symmetric(14, 8))
-        .stroke(Stroke::new(1.0, p.border_subtle))
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
@@ -1860,7 +1841,7 @@ pub fn render_data_viewer(
                         ui.painter().rect_stroke(
                             rect,
                             CornerRadius::same(10),
-                            Stroke::new(1.0, p.border_subtle),
+                            Stroke::new(1.0_f32, p.border_subtle),
                             StrokeKind::Inside,
                         );
 
@@ -1885,7 +1866,7 @@ pub fn render_data_viewer(
                             );
                             if let Some(p0) = prev {
                                 ui.painter()
-                                    .line_segment([p0, pos], Stroke::new(1.5, p.accent));
+                                    .line_segment([p0, pos], Stroke::new(1.5_f32, p.accent));
                             }
                             ui.painter().circle_filled(pos, 2.5, p.text_primary);
                             prev = Some(pos);
@@ -1967,7 +1948,7 @@ pub fn render_data_viewer(
                         for (kind_s, ddl) in &state.sql_schemas {
                             egui::Frame::NONE
                                 .fill(p.bg_surface)
-                                .stroke(Stroke::new(1.0, p.border_subtle))
+                                .stroke(Stroke::new(1.0_f32, p.border_subtle))
                                 .corner_radius(CornerRadius::same(8))
                                 .inner_margin(Margin::same(10))
                                 .show(ui, |ui| {

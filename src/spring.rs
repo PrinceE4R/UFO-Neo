@@ -231,7 +231,7 @@ pub fn render_cursor_tooltip(
     painter.rect_stroke(
         rect,
         CornerRadius::same(7),
-        Stroke::new(1.0, border_a),
+        Stroke::new(1.0_f32, border_a),
         StrokeKind::Inside,
     );
 

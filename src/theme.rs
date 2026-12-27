@@ -468,6 +468,7 @@ pub fn parse_hex_color(s: &str) -> Option<Color32> {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
+    pub is_dark: bool,
     pub bg_canvas: Color32,
     pub bg_surface: Color32,
     pub bg_surface_alt: Color32,
@@ -521,6 +522,7 @@ impl Palette {
 
         if minor_is_dark {
             Self {
+                is_dark: true,
                 bg_canvas: minor,
                 bg_surface: shift_color(minor, 12),
                 bg_surface_alt: shift_color(minor, 21),
@@ -551,6 +553,7 @@ impl Palette {
         } else {
             let accent_text = readable_accent_on_light(accent);
             Self {
+                is_dark: false,
                 bg_canvas: minor,
                 bg_surface: shift_color(minor, 10),
                 bg_surface_alt: shift_color(minor, -12),
@@ -595,32 +598,32 @@ pub fn apply_theme(ctx: &egui::Context, cfg: &ThemeConfig) {
     visuals.faint_bg_color = p.bg_surface_alt;
     visuals.override_text_color = Some(p.text_primary);
     visuals.selection.bg_fill = p.accent.gamma_multiply(0.32);
-    visuals.selection.stroke = Stroke::new(1.0, p.accent);
+    visuals.selection.stroke = Stroke::new(1.0_f32, p.accent);
 
     visuals.widgets.noninteractive.bg_fill = p.bg_surface;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border_subtle);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text_primary);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border_subtle);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
     visuals.widgets.inactive.bg_fill = p.bg_surface;
     visuals.widgets.inactive.weak_bg_fill = p.bg_surface;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border_subtle);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text_primary);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border_subtle);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(16);
 
     visuals.widgets.hovered.bg_fill = p.bg_surface_alt;
     visuals.widgets.hovered.weak_bg_fill = p.bg_surface_alt;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text_primary);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.accent);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(16);
 
     visuals.widgets.active.bg_fill = p.accent;
     visuals.widgets.active.weak_bg_fill = p.accent;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, p.on_accent);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.on_accent);
     visuals.widgets.active.corner_radius = CornerRadius::same(16);
 
-    visuals.window_stroke = Stroke::new(1.0, p.border_strong);
+    visuals.window_stroke = Stroke::new(1.0_f32, p.border_strong);
     visuals.window_corner_radius = CornerRadius::same(10);
 
     let mut style = (*ctx.style()).clone();
@@ -634,9 +637,9 @@ pub fn apply_theme(ctx: &egui::Context, cfg: &ThemeConfig) {
 /// Draw a sleek pill button (solid accent when active, outlined dark/surface when inactive).
 pub fn pill_button(ui: &mut Ui, text: &str, active: bool, p: &Palette) -> Response {
     let (fill, fg, stroke) = if active {
-        (p.accent, p.on_accent, Stroke::new(1.0, p.accent))
+        (p.accent, p.on_accent, Stroke::new(1.0_f32, p.accent))
     } else {
-        (p.bg_surface, p.text_primary, Stroke::new(1.0, p.border_strong))
+        (p.bg_surface, p.text_primary, Stroke::new(1.0_f32, p.border_strong))
     };
 
     let btn = egui::Button::new(
@@ -682,7 +685,7 @@ pub fn pill_toggle(ui: &mut Ui, label: &str, on: &mut bool, p: &Palette) -> Resp
             rect,
             CornerRadius::same(radius),
             bg,
-            Stroke::new(1.0, border),
+            Stroke::new(1.0_f32, border),
             StrokeKind::Inside,
         );
 
@@ -722,7 +725,7 @@ fn lerp_color32(a: Color32, b: Color32, t: f32) -> Color32 {
 pub fn badge_pill(ui: &mut Ui, text: &str, p: &Palette) {
     egui::Frame::new()
         .fill(p.bg_surface)
-        .stroke(Stroke::new(1.0, p.border_strong))
+        .stroke(Stroke::new(1.0_f32, p.border_strong))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::symmetric(10, 4))
         .show(ui, |ui| {
@@ -836,7 +839,7 @@ pub fn styled_text_input(
     let mut inner_resp: Option<egui::Response> = None;
     let frame_resp = egui::Frame::new()
         .fill(p.bg_surface)
-        .stroke(Stroke::new(1.0, p.border_strong))
+        .stroke(Stroke::new(1.0_f32, p.border_strong))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(12, 6))
         .show(ui, |ui| {
@@ -856,7 +859,7 @@ pub fn styled_text_input(
         ui.painter().rect_stroke(
             frame_resp.response.rect,
             CornerRadius::same(10),
-            Stroke::new(1.5, p.accent),
+            Stroke::new(1.5_f32, p.accent),
             StrokeKind::Inside,
         );
     }
@@ -911,7 +914,7 @@ pub fn paint_morphing_stadium_bar(
         groove_rect,
         CornerRadius::same((track_h * 0.5).ceil() as u8),
         groove_bg,
-        Stroke::new(1.0, groove_border),
+        Stroke::new(1.0_f32, groove_border),
         StrokeKind::Inside,
     );
 
@@ -975,7 +978,7 @@ pub fn pill_search_bar(
     let mut inner_resp: Option<Response> = None;
     egui::Frame::new()
         .fill(bg)
-        .stroke(Stroke::new(if is_focused { 1.5 } else { 1.0 }, if is_focused { border_focus } else { border_idle }))
+        .stroke(Stroke::new(if is_focused { 1.5_f32 } else { 1.0_f32 }, if is_focused { border_focus } else { border_idle }))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin {
             left: 11,

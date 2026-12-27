@@ -7,7 +7,7 @@ use crate::viewers::media_probe::{
 };
 use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke,
-    StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
+    TextureHandle, TextureOptions, Ui, Vec2,
 };
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
 use std::fs::File;
@@ -606,7 +606,7 @@ pub fn render_audio_viewer(
             art_rect.expand(6.0),
             16.0,
             p.bg_surface,
-            Stroke::new(if player.disc_drag_angle.is_some() { 2.4 } else { 1.5 }, p.accent),
+            Stroke::new(if player.disc_drag_angle.is_some() { 2.4_f32 } else { 1.5_f32 }, p.accent),
         );
         painter.image(
             tex.id(),
@@ -619,15 +619,15 @@ pub fn render_audio_viewer(
         let r = art_size * 0.48;
         let spinning = player.disc_drag_angle.is_some();
         painter.circle_filled(c, r, p.bg_surface);
-        painter.circle_stroke(c, r, Stroke::new(if spinning { 2.6 } else { 1.8 }, p.accent));
+        painter.circle_stroke(c, r, Stroke::new(if spinning { 2.6_f32 } else { 1.8_f32 }, p.accent));
         for ring in [0.82f32, 0.66, 0.50, 0.34] {
-            painter.circle_stroke(c, r * ring, Stroke::new(0.8, p.border_subtle));
+            painter.circle_stroke(c, r * ring, Stroke::new(0.8_f32, p.border_subtle));
         }
         // Rotating accent marker arm
         let a = player.disc_angle;
         let p1 = Pos2::new(c.x + a.cos() * r * 0.36, c.y + a.sin() * r * 0.36);
         let p2 = Pos2::new(c.x + a.cos() * r * 0.86, c.y + a.sin() * r * 0.86);
-        painter.line_segment([p1, p2], Stroke::new(if spinning { 3.0 } else { 2.2 }, p.accent));
+        painter.line_segment([p1, p2], Stroke::new(if spinning { 3.0_f32 } else { 2.2_f32 }, p.accent));
         painter.circle_filled(c, r * 0.22, p.accent);
         painter.circle_filled(c, r * 0.07, p.bg_canvas);
     }
@@ -696,7 +696,7 @@ pub fn render_audio_viewer(
         viz_rect,
         14.0,
         p.bg_surface,
-        Stroke::new(1.0, p.border_subtle),
+        Stroke::new(1.0_f32, p.border_subtle),
     );
 
     let inner_viz = viz_rect.shrink2(Vec2::new(16.0, 14.0));
@@ -750,7 +750,7 @@ pub fn render_audio_viewer(
         } else {
             p.accent
         };
-        painter.add(egui::Shape::line(pts, Stroke::new(1.8, wave_col)));
+        painter.add(egui::Shape::line(pts, Stroke::new(1.8_f32, wave_col)));
     }
 
     // 3. Interactive Timeline Scrubber right below visualizer

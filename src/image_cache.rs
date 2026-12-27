@@ -79,7 +79,7 @@ pub fn render_embedded_image(
 
             egui::Frame::new()
                 .fill(p.bg_surface)
-                .stroke(Stroke::new(1.0, p.border_subtle))
+                .stroke(Stroke::new(1.0_f32, p.border_subtle))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::same(6))
                 .show(ui, |ui| {
@@ -103,7 +103,7 @@ pub fn render_embedded_image(
         CachedImage::Failed(reason) => {
             egui::Frame::new()
                 .fill(p.bg_surface)
-                .stroke(Stroke::new(1.0, p.border_strong))
+                .stroke(Stroke::new(1.0_f32, p.border_strong))
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {

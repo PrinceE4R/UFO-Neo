@@ -1,7 +1,7 @@
 use crate::theme::{pill_button, pill_search_bar, pill_toggle, Palette};
 use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId,
-    Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
+    Margin, Pos2, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use flate2::read::ZlibDecoder;
 use std::collections::{BTreeMap, HashSet};
@@ -936,11 +936,11 @@ pub fn render_font_viewer(
                                                             p.bg_surface
                                                         };
                                                         let stroke = if is_sel {
-                                                            Stroke::new(1.5, p.accent)
+                                                            Stroke::new(1.5_f32, p.accent)
                                                         } else if resp.hovered() {
-                                                            Stroke::new(1.2, p.accent)
+                                                            Stroke::new(1.2_f32, p.accent)
                                                         } else {
-                                                            Stroke::new(1.0, p.border_subtle)
+                                                            Stroke::new(1.0_f32, p.border_subtle)
                                                         };
                                                         ui.painter().rect(
                                                             rect,
@@ -1060,7 +1060,7 @@ pub fn render_font_viewer(
                                         rect,
                                         CornerRadius::same(16),
                                         p.bg_surface,
-                                        Stroke::new(1.2, p.border_strong),
+                                        Stroke::new(1.2_f32, p.border_strong),
                                         StrokeKind::Inside,
                                     );
                                     // Exact SFNT vertical metric layout: compute pixel scale so Ascender..Descender fits cleanly
@@ -1094,8 +1094,8 @@ pub fn render_font_viewer(
                                     let descender_y = baseline_y - desc_px;
 
                                     // Center vertical axis
-                                    let guide_stroke = Stroke::new(1.0, p.border_subtle);
-                                    let base_stroke = Stroke::new(1.3, p.border_strong);
+                                    let guide_stroke = Stroke::new(1.0_f32, p.border_subtle);
+                                    let base_stroke = Stroke::new(1.3_f32, p.border_strong);
                                     painter.line_segment(
                                         [
                                             Pos2::new(rect.center().x, rect.top() + 14.0),
@@ -1150,7 +1150,7 @@ pub fn render_font_viewer(
 
                                 egui::Frame::NONE
                                     .fill(p.bg_surface)
-                                    .stroke(Stroke::new(1.0, p.border_subtle))
+                                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
                                     .corner_radius(CornerRadius::same(12))
                                     .inner_margin(Margin::symmetric(20, 12))
                                     .show(ui, |ui| {
@@ -1253,7 +1253,7 @@ pub fn render_font_viewer(
                                     for (tag, len) in &state.tables {
                                         egui::Frame::NONE
                                             .fill(p.bg_surface)
-                                            .stroke(Stroke::new(1.0, p.border_subtle))
+                                            .stroke(Stroke::new(1.0_f32, p.border_subtle))
                                             .corner_radius(CornerRadius::same(6))
                                             .inner_margin(Margin::symmetric(8, 3))
                                             .show(ui, |ui| {

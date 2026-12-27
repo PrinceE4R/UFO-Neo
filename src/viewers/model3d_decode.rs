@@ -415,6 +415,8 @@ pub struct SceneNode3D {
     pub rest_t: [f32; 3],
     pub rest_r: [f32; 4], // xyzw
     pub rest_s: [f32; 3],
+    /// Exact column-major 4x4 local matrix when authored as a raw matrix in glTF (Godot-faithful: preserves shear & negative scale).
+    pub local_matrix: Option<[[f32; 4]; 4]>,
     pub is_joint: bool,
 }
 
@@ -466,6 +468,7 @@ pub struct AnimationClip3D {
 /// Complete decoded 3D model, scene, animation, or Gaussian splat cloud.
 pub struct LoadedModel3D {
     pub kind: Model3DKind,
+    pub format_label: String,
     pub meshes: Vec<SubMesh>,
     pub materials: Vec<Material3D>,
     pub textures: Vec<Texture3D>,
@@ -480,6 +483,29 @@ pub struct LoadedModel3D {
     pub radius: f32,
     pub extra_notes: Vec<(String, String)>,
     pub decode_notice: Option<String>,
+}
+
+impl Default for LoadedModel3D {
+    fn default() -> Self {
+        Self {
+            kind: Model3DKind::Obj,
+            format_label: String::new(),
+            meshes: Vec::new(),
+            materials: Vec::new(),
+            textures: Vec::new(),
+            nearby_textures: Vec::new(),
+            splats: Vec::new(),
+            nodes: Vec::new(),
+            skins: Vec::new(),
+            animations: Vec::new(),
+            bounds_min: [-1.0, -1.0, -1.0],
+            bounds_max: [1.0, 1.0, 1.0],
+            center: [0.0, 0.0, 0.0],
+            radius: 1.0,
+            extra_notes: Vec::new(),
+            decode_notice: None,
+        }
+    }
 }
 
 impl LoadedModel3D {
@@ -528,6 +554,16 @@ impl LoadedModel3D {
         }
     }
 
+    /// Alias for `compute_bounds`, used by primitive preview builders.
+    pub fn recompute_bounds(&mut self) {
+        self.compute_bounds();
+    }
+
+    /// Recompute bounds and finalize derived statistics after CAD/mesh decoding.
+    pub fn finalize_stats(&mut self) {
+        self.compute_bounds();
+    }
+
     pub fn compute_bounds(&mut self) {
         let mut bmin = [f32::INFINITY; 3];
         let mut bmax = [f32::NEG_INFINITY; 3];
@@ -541,10 +577,40 @@ impl LoadedModel3D {
                 .node_idx
                 .and_then(|ni| rest_world.get(ni).copied())
                 .unwrap_or(MAT4_ID);
-            let use_skin = m.skin_idx.is_some();
-            for &raw_p in &m.positions {
-                let p = if use_skin {
-                    raw_p
+            let skin_mats: Option<Vec<[[f32; 4]; 4]>> = m.skin_idx.and_then(|si| {
+                self.skins.get(si).map(|sk| {
+                    sk.joints
+                        .iter()
+                        .enumerate()
+                        .map(|(ji, &jn)| {
+                            let jw = rest_world.get(jn).copied().unwrap_or(MAT4_ID);
+                            let ibm = sk.inverse_bind_matrices.get(ji).copied().unwrap_or(MAT4_ID);
+                            mat4_mul(jw, ibm)
+                        })
+                        .collect()
+                })
+            });
+            for (vi, &raw_p) in m.positions.iter().enumerate() {
+                let p = if let Some(ref smats) = skin_mats {
+                    if let (Some(&j4), Some(&w4)) = (m.skin_joints.get(vi), m.skin_weights.get(vi)) {
+                        let mut acc = [0.0f32; 3];
+                        let mut wsum = 0.0f32;
+                        for k in 0..4 {
+                            let w = w4[k];
+                            if w > 1e-6 {
+                                if let Some(jm) = smats.get(j4[k] as usize) {
+                                    let tp = mat4_mul_point(jm, raw_p);
+                                    acc[0] += tp[0] * w;
+                                    acc[1] += tp[1] * w;
+                                    acc[2] += tp[2] * w;
+                                    wsum += w;
+                                }
+                            }
+                        }
+                        if wsum > 1e-5 { [acc[0] / wsum, acc[1] / wsum, acc[2] / wsum] } else { raw_p }
+                    } else {
+                        raw_p
+                    }
                 } else {
                     mat4_mul_point(&wm, raw_p)
                 };
@@ -646,7 +712,7 @@ pub fn evaluate_rest_world_mats(nodes: &[SceneNode3D]) -> Vec<[[f32; 4]; 4]> {
             return;
         }
         let nd = &nodes[i];
-        let local = trs_to_mat4(nd.rest_t, nd.rest_r, nd.rest_s);
+        let local = nd.local_matrix.unwrap_or_else(|| trs_to_mat4(nd.rest_t, nd.rest_r, nd.rest_s));
         if let Some(p) = nd.parent {
             if p < nodes.len() && p != i {
                 resolve(p, nodes, world, done, depth + 1);
@@ -666,6 +732,17 @@ pub fn evaluate_rest_world_mats(nodes: &[SceneNode3D]) -> Vec<[[f32; 4]; 4]> {
 }
 
 /// Top-level entry point for decoding any Section (4) 3D model, scene, animation, or Gaussian Splat.
+pub fn decode_step_with_algorithm(
+    path: &Path,
+    bytes: &[u8],
+    model_based: bool,
+) -> Result<LoadedModel3D, String> {
+    let nearby = discover_nearby_textures(path);
+    let mut model = crate::viewers::cad_decode::decode_step_with_algo(path, bytes, model_based, &nearby)?;
+    model.compute_bounds();
+    Ok(model)
+}
+
 pub fn decode_model3d_file(path: &Path, bytes: &[u8], kind: Model3DKind) -> Result<LoadedModel3D, String> {
     let nearby = discover_nearby_textures(path);
 
@@ -687,6 +764,22 @@ pub fn decode_model3d_file(path: &Path, bytes: &[u8], kind: Model3DKind) -> Resu
         Model3DKind::X3d | Model3DKind::Vrml => decode_x3d_vrml(bytes, kind)?,
         Model3DKind::Usd | Model3DKind::Usdz => decode_usd(path, bytes, kind, &nearby)?,
         Model3DKind::LightWave => decode_lwo(bytes)?,
+        Model3DKind::Step
+        | Model3DKind::Iges
+        | Model3DKind::Brep
+        | Model3DKind::Dxf
+        | Model3DKind::Dwg
+        | Model3DKind::Ifc
+        | Model3DKind::ThreeMf
+        | Model3DKind::Amf
+        | Model3DKind::Off
+        | Model3DKind::Vrm
+        | Model3DKind::Gcode
+        | Model3DKind::OpenScad
+        | Model3DKind::FreeCad
+        | Model3DKind::CadNative => {
+            crate::viewers::cad_decode::decode_cad_file(path, bytes, kind, &nearby)?
+        }
         _ => decode_generic_3d(path, bytes, kind),
     };
 
@@ -955,7 +1048,7 @@ fn extract_tex_tf(info: &gltf::texture::Info<'_>) -> TexTransform3D {
     tf
 }
 
-fn decode_gltf(
+pub(crate) fn decode_gltf(
     path: &Path,
     bytes: &[u8],
     kind: Model3DKind,
@@ -1035,10 +1128,8 @@ fn decode_gltf(
     let mut textures: Vec<Texture3D> = Vec::new();
     let mut tex_index_map: Vec<Option<usize>> = Vec::new();
     for (t_idx, tex) in doc.textures().enumerate() {
-        let Some(img_idx) = tex.source().map(|s| s.index()) else {
-            tex_index_map.push(None);
-            continue;
-        };
+        let Some(img_src) = tex.source() else { tex_index_map.push(None); continue; };
+        let img_idx = img_src.index();
         let sampler = tex.sampler();
         let wrap_s = sampler.wrap_s().as_gl_enum();
         let wrap_t = sampler.wrap_t().as_gl_enum();
@@ -1172,7 +1263,12 @@ fn decode_gltf(
     let node_count = doc.nodes().count();
     let mut nodes: Vec<SceneNode3D> = Vec::with_capacity(node_count);
     for node in doc.nodes() {
-        let (t, r, s) = node.transform().decomposed();
+        let tf = node.transform();
+        let (t, r, s) = tf.clone().decomposed();
+        let local_matrix = match tf {
+            gltf::scene::Transform::Matrix { matrix } => Some(matrix),
+            gltf::scene::Transform::Decomposed { .. } => None,
+        };
         nodes.push(SceneNode3D {
             name: node
                 .name()
@@ -1182,6 +1278,7 @@ fn decode_gltf(
             rest_t: t,
             rest_r: r,
             rest_s: s,
+            local_matrix,
             is_joint: false,
         });
     }
@@ -1478,6 +1575,7 @@ fn decode_gltf(
 
     Ok(LoadedModel3D {
         kind,
+        format_label: kind.short_badge().to_string(),
         meshes,
         materials,
         textures,
@@ -1499,7 +1597,7 @@ fn decode_gltf(
 // 2. Wavefront OBJ + MTL Decoder (with Nearby Texture Auto-Detection)
 // ============================================================================
 
-fn decode_obj(path: &Path, bytes: &[u8], nearby: &[PathBuf]) -> Result<LoadedModel3D, String> {
+pub(crate) fn decode_obj(path: &Path, bytes: &[u8], nearby: &[PathBuf]) -> Result<LoadedModel3D, String> {
     let text = String::from_utf8_lossy(bytes);
     let model_dir = path.parent().unwrap_or_else(|| Path::new("."));
 
@@ -1730,6 +1828,7 @@ fn decode_obj(path: &Path, bytes: &[u8], nearby: &[PathBuf]) -> Result<LoadedMod
 
     Ok(LoadedModel3D {
         kind: Model3DKind::Obj,
+        format_label: String::new(),
         meshes,
         materials,
         textures,
@@ -1863,6 +1962,7 @@ fn decode_mtl_preview(path: &Path, bytes: &[u8], nearby: &[PathBuf]) -> LoadedMo
     let sphere = generate_uv_sphere(24, 16, if materials.is_empty() { None } else { Some(0) });
     LoadedModel3D {
         kind: Model3DKind::Mtl,
+        format_label: String::new(),
         meshes: vec![sphere],
         materials,
         textures,
@@ -1884,7 +1984,7 @@ fn decode_mtl_preview(path: &Path, bytes: &[u8], nearby: &[PathBuf]) -> LoadedMo
 // 3. STL Decoder (Binary & ASCII)
 // ============================================================================
 
-fn decode_stl(bytes: &[u8]) -> Result<LoadedModel3D, String> {
+pub(crate) fn decode_stl(bytes: &[u8]) -> Result<LoadedModel3D, String> {
     let mut positions = Vec::new();
     let mut normals = Vec::new();
     let mut indices = Vec::new();
@@ -1955,6 +2055,7 @@ fn decode_stl(bytes: &[u8]) -> Result<LoadedModel3D, String> {
 
     Ok(LoadedModel3D {
         kind: Model3DKind::Stl,
+        format_label: String::new(),
         meshes: vec![SubMesh {
             name: "STL Mesh".into(),
             positions,
@@ -2355,6 +2456,7 @@ fn decode_ply(bytes: &[u8]) -> Result<LoadedModel3D, String> {
 
     Ok(LoadedModel3D {
         kind: Model3DKind::Ply,
+        format_label: String::new(),
         meshes,
         materials: Vec::new(),
         textures: Vec::new(),
@@ -2410,6 +2512,7 @@ fn decode_splat(bytes: &[u8]) -> Result<LoadedModel3D, String> {
     }
     Ok(LoadedModel3D {
         kind: Model3DKind::Splat,
+        format_label: String::new(),
         meshes: Vec::new(),
         materials: Vec::new(),
         textures: Vec::new(),
@@ -2507,6 +2610,7 @@ fn decode_spz(bytes: &[u8]) -> Result<LoadedModel3D, String> {
 
     Ok(LoadedModel3D {
         kind: Model3DKind::Spz,
+        format_label: String::new(),
         meshes: Vec::new(),
         materials: Vec::new(),
         textures: Vec::new(),
@@ -2577,6 +2681,7 @@ fn decode_ksplat(bytes: &[u8]) -> Result<LoadedModel3D, String> {
     };
     Ok(LoadedModel3D {
         kind: Model3DKind::Ksplat,
+        format_label: String::new(),
         meshes: Vec::new(),
         materials: Vec::new(),
         textures: Vec::new(),
@@ -2683,6 +2788,7 @@ fn decode_fbx(path: &Path, bytes: &[u8], nearby: &[PathBuf]) -> Result<LoadedMod
 
     Ok(LoadedModel3D {
         kind: Model3DKind::Fbx,
+        format_label: String::new(),
         meshes,
         materials,
         textures,
@@ -2809,6 +2915,7 @@ fn parse_fbx_nodes(
                         rest_t: [0.0; 3],
                         rest_r: [0.0, 0.0, 0.0, 1.0],
                         rest_s: [1.0; 3],
+                        local_matrix: None,
                         is_joint: true,
                     });
                 }
@@ -3185,6 +3292,7 @@ fn decode_3ds(path: &Path, bytes: &[u8], nearby: &[PathBuf]) -> Result<LoadedMod
 
     Ok(LoadedModel3D {
         kind: Model3DKind::ThreeDs,
+        format_label: String::new(),
         meshes,
         materials,
         textures,
@@ -3349,6 +3457,7 @@ fn decode_dae(path: &Path, bytes: &[u8], nearby: &[PathBuf]) -> Result<LoadedMod
 
     Ok(LoadedModel3D {
         kind: Model3DKind::Collada,
+        format_label: String::new(),
         meshes,
         materials,
         textures,
@@ -3401,6 +3510,7 @@ fn decode_bvh(bytes: &[u8]) -> Result<LoadedModel3D, String> {
                         rest_t: [0.0; 3],
                         rest_r: [0.0, 0.0, 0.0, 1.0],
                         rest_s: [1.0; 3],
+                        local_matrix: None,
                         is_joint: true,
                     });
                     stack.push(idx);
@@ -3414,6 +3524,7 @@ fn decode_bvh(bytes: &[u8]) -> Result<LoadedModel3D, String> {
                         rest_t: [0.0; 3],
                         rest_r: [0.0, 0.0, 0.0, 1.0],
                         rest_s: [1.0; 3],
+                        local_matrix: None,
                         is_joint: true,
                     });
                     stack.push(idx);
@@ -3528,6 +3639,7 @@ fn decode_bvh(bytes: &[u8]) -> Result<LoadedModel3D, String> {
 
     Ok(LoadedModel3D {
         kind: Model3DKind::Bvh,
+        format_label: String::new(),
         meshes: Vec::new(),
         materials: Vec::new(),
         textures: Vec::new(),
@@ -3656,6 +3768,7 @@ fn decode_md2(path: &Path, bytes: &[u8], nearby: &[PathBuf]) -> Result<LoadedMod
 
     let mut model = LoadedModel3D {
         kind: Model3DKind::Md2,
+        format_label: String::new(),
         meshes: vec![SubMesh {
             name: "MD2 Model".into(),
             positions,
@@ -3734,6 +3847,7 @@ fn decode_smd(bytes: &[u8]) -> Result<LoadedModel3D, String> {
                     rest_t: [0.0; 3],
                     rest_r: [0.0, 0.0, 0.0, 1.0],
                     rest_s: [1.0; 3],
+                    local_matrix: None,
                     is_joint: true,
                 });
             }
@@ -3771,6 +3885,7 @@ fn decode_smd(bytes: &[u8]) -> Result<LoadedModel3D, String> {
     };
     Ok(LoadedModel3D {
         kind: Model3DKind::Smd,
+        format_label: String::new(),
         meshes,
         materials: Vec::new(),
         textures: Vec::new(),
@@ -3864,6 +3979,7 @@ fn decode_x3d_vrml(bytes: &[u8], kind: Model3DKind) -> Result<LoadedModel3D, Str
     };
     Ok(LoadedModel3D {
         kind,
+        format_label: kind.short_badge().to_string(),
         meshes,
         materials: Vec::new(),
         textures: Vec::new(),
@@ -3988,6 +4104,7 @@ fn decode_usd(
     };
     Ok(LoadedModel3D {
         kind,
+        format_label: kind.short_badge().to_string(),
         meshes,
         materials,
         textures,
@@ -4065,6 +4182,7 @@ fn decode_lwo(bytes: &[u8]) -> Result<LoadedModel3D, String> {
     };
     Ok(LoadedModel3D {
         kind: Model3DKind::LightWave,
+        format_label: String::new(),
         meshes,
         materials: Vec::new(),
         textures: Vec::new(),
@@ -4091,6 +4209,7 @@ fn decode_generic_3d(_path: &Path, bytes: &[u8], kind: Model3DKind) -> LoadedMod
     }
     LoadedModel3D {
         kind,
+        format_label: kind.short_badge().to_string(),
         meshes: vec![generate_uv_sphere(20, 14, None)],
         materials: Vec::new(),
         textures: Vec::new(),

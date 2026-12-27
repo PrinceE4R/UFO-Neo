@@ -3,7 +3,7 @@ use crate::spring::track_tooltip;
 use crate::theme::{pill_button, pill_search_bar, Palette, ThemeConfig};
 use crate::viewers::office_convert::{OfficeDocCategory, OfficePdfBridge, OfficePdfStatus};
 use eframe::egui::{
-    self, ColorImage, CornerRadius, CursorIcon, FontId, Margin, RichText, ScrollArea, Stroke,
+    self, ColorImage, CornerRadius, CursorIcon, Margin, RichText, ScrollArea, Stroke,
     TextureHandle, TextureOptions, Ui, Vec2,
 };
 use std::io::{Cursor, Read};
@@ -146,7 +146,7 @@ fn parse_pptx(
     let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(raw)) else { return };
     let mut slide_files: Vec<(usize, String)> = Vec::new();
     for i in 0..zip.len() {
-        if let Ok(mut f) = zip.by_index(i) {
+        if let Ok(f) = zip.by_index(i) {
             let n = f.name().to_string();
             if n.starts_with("ppt/slides/slide") && n.ends_with(".xml") {
                 let num: usize = n
@@ -273,7 +273,7 @@ fn parse_docx(
         }
     }
     for i in 0..zip.len() {
-        if let Ok(mut f) = zip.by_index(i) {
+        if let Ok(f) = zip.by_index(i) {
             let n = f.name().to_string();
             if n.starts_with("word/media/") && media.len() < 12 {
                 let low = n.to_ascii_lowercase();
@@ -354,7 +354,7 @@ fn parse_epub(raw: &[u8], blocks: &mut Vec<DocBlock>, kv: &mut Vec<(String, Stri
     kv.push(("CHAPTER FILES".into(), htmls.len().to_string()));
 
     for h in htmls.into_iter().take(40) {
-        if let Ok(mut f) = zip.by_name(&h) {
+        if let Ok(f) = zip.by_name(&h) {
             let mut s = String::new();
             let _ = f.take(512 * 1024).read_to_string(&mut s);
             let mut r = quick_xml::Reader::from_str(&s);
@@ -417,7 +417,7 @@ fn parse_xps(raw: &[u8], blocks: &mut Vec<DocBlock>, kv: &mut Vec<(String, Strin
             is_heading: true,
             text: format!("Page {}", idx + 1),
         });
-        if let Ok(mut f) = zip.by_name(&pg) {
+        if let Ok(f) = zip.by_name(&pg) {
             let mut xml = String::new();
             let _ = f.take(512 * 1024).read_to_string(&mut xml);
             let mut r = quick_xml::Reader::from_str(&xml);
@@ -454,7 +454,7 @@ fn parse_generic_zip_text(raw: &[u8], blocks: &mut Vec<DocBlock>, kv: &mut Vec<(
     if let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(raw)) {
         kv.push(("CONTAINER ENTRIES".into(), zip.len().to_string()));
         for i in 0..zip.len().min(30) {
-            if let Ok(mut f) = zip.by_index(i) {
+            if let Ok(f) = zip.by_index(i) {
                 let n = f.name().to_string();
                 if n.ends_with(".xml") && n.contains("Story") {
                     let mut xml = String::new();
@@ -485,7 +485,7 @@ pub fn render_office_viewer(
         egui::Frame::NONE
             .fill(p.bg_surface)
             .inner_margin(Margin::symmetric(16, 6))
-            .stroke(Stroke::new(1.0, p.border_subtle))
+            .stroke(Stroke::new(1.0_f32, p.border_subtle))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let pdf_lbl = if matches!(state.pdf_bridge.status, OfficePdfStatus::Converting) {
@@ -549,7 +549,7 @@ pub fn render_office_viewer(
         egui::Frame::NONE
             .fill(p.bg_surface)
             .inner_margin(Margin::symmetric(16, 8))
-            .stroke(Stroke::new(1.0, p.border_subtle))
+            .stroke(Stroke::new(1.0_f32, p.border_subtle))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let prev_r = ui
@@ -613,7 +613,7 @@ pub fn render_office_viewer(
                             let max_w = ui.available_width().min(880.0);
                             egui::Frame::NONE
                                 .fill(p.bg_surface)
-                                .stroke(Stroke::new(1.5, p.accent))
+                                .stroke(Stroke::new(1.5_f32, p.accent))
                                 .corner_radius(CornerRadius::same(14))
                                 .inner_margin(Margin::same(32))
                                 .show(ui, |ui| {
@@ -646,7 +646,7 @@ pub fn render_office_viewer(
                                 ui.add_space(12.0);
                                 egui::Frame::NONE
                                     .fill(p.bg_surface_alt)
-                                    .stroke(Stroke::new(1.0, p.border_subtle))
+                                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
                                     .corner_radius(CornerRadius::same(10))
                                     .inner_margin(Margin::same(14))
                                     .show(ui, |ui| {
@@ -689,7 +689,7 @@ pub fn render_office_viewer(
     egui::Frame::NONE
         .fill(p.bg_surface)
         .inner_margin(Margin::symmetric(16, 8))
-        .stroke(Stroke::new(1.0, p.border_subtle))
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(

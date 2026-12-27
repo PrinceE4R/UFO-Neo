@@ -5,9 +5,9 @@ use crate::theme::{
     display_font, paint_chamfered_frame, render_window_controls, Palette,
 };
 use crate::viewers::image_decode::{ChannelView, LoadedImage, ToneMapMode};
-use crate::viewers::image_viewer::ImageViewOptions;
+use crate::viewers::image_viewer::{Image3DShape, ImageViewOptions};
 use crate::viewers::model3d_decode::LoadedModel3D;
-use crate::viewers::model3d_viewer::{Model3DViewOptions, ShadingMode};
+use crate::viewers::model3d_viewer::{Model3DViewOptions, PreviewPrimitive3D, ShadingMode};
 use crate::viewers::audio_viewer::{AudioPlayer, LoopMode, VizStyle};
 use crate::viewers::media_probe::format_timecode;
 use crate::viewers::pdf_viewer::{LoadedPdf, PdfColorFilter, PdfViewOptions};
@@ -227,7 +227,7 @@ pub fn render_chamfered_toggle_tab(
 
     let mut clicked = false;
     egui::Area::new(egui::Id::new("ufo_sidebar_chamfer_tab"))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Middle)
         .fixed_pos(tab_rect.min)
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(tab_w, tab_h), Sense::click());
@@ -284,7 +284,7 @@ fn render_system_fields(
     p: &Palette,
 ) {
     major_block(ui, "STATUS", "IDLE / READY", p);
-    major_block(ui, "ENGINE", concat!("UFO NEO v", env!("CARGO_PKG_VERSION"), " // WGPU"), p);
+    major_block(ui, "ENGINE", "UFO NEO v27.1 // WGPU", p);
 
     ui.label(
         egui::RichText::new("RECENT FILES")
@@ -407,7 +407,7 @@ fn render_system_fields(
                         .color(p.sidebar_fg),
                 )
                 .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::new(1.0, p.sidebar_fg))
+                .stroke(Stroke::new(1.0_f32, p.sidebar_fg))
                 .corner_radius(CornerRadius::same(12)),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -438,14 +438,14 @@ fn render_system_fields(
             rect,
             18.0,
             Color32::TRANSPARENT,
-            Stroke::new(1.5, p.sidebar_fg),
+            Stroke::new(1.5_f32, p.sidebar_fg),
         );
         paint_chamfered_frame(
             painter,
             rect.shrink(4.0),
             15.0,
             Color32::TRANSPARENT,
-            Stroke::new(0.8, p.sidebar_subrule),
+            Stroke::new(0.8_f32, p.sidebar_subrule),
         );
         let clipped = painter.with_clip_rect(rect.shrink(8.0));
         clipped.text(
@@ -486,7 +486,7 @@ fn render_image_metadata_and_controls(
                 rect,
                 16.0,
                 Color32::from_rgb(0x0B, 0x0B, 0x0B),
-                Stroke::new(1.5, p.sidebar_fg),
+                Stroke::new(1.5_f32, p.sidebar_fg),
             );
             let inner = rect.shrink(10.0);
             let tsz = tex.size_vec2();
@@ -594,6 +594,16 @@ fn render_image_metadata_and_controls(
     });
 
     if opts.is_3d_view {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+            for sh in Image3DShape::ALL {
+                if sidebar_toggle_chip(ui, sh.label(), opts.shape_3d == sh, p) {
+                    opts.shape_3d = sh;
+                    opts.sphere_dirty = true;
+                }
+            }
+        });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label(
@@ -936,7 +946,7 @@ fn render_pdf_metadata_and_controls(
                 rect,
                 16.0,
                 Color32::from_rgb(0x0B, 0x0B, 0x0B),
-                Stroke::new(1.5, p.sidebar_fg),
+                Stroke::new(1.5_f32, p.sidebar_fg),
             );
             let inner = rect.shrink(10.0);
             let tsz = tex.size_vec2();
@@ -1153,7 +1163,7 @@ fn sidebar_toggle_chip(ui: &mut Ui, label: &str, active: bool, p: &Palette) -> b
     let rt = if has_icon { rt } else { rt.monospace() };
     let btn = egui::Button::new(rt)
     .fill(fill)
-    .stroke(Stroke::new(1.0, p.sidebar_fg))
+    .stroke(Stroke::new(1.0_f32, p.sidebar_fg))
     .corner_radius(CornerRadius::same(6));
     ui.add(btn)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1266,7 +1276,7 @@ fn render_metadata_fields(
             rect,
             16.0,
             Color32::from_rgb(0x0B, 0x0B, 0x0B),
-            Stroke::new(1.5, p.sidebar_fg),
+            Stroke::new(1.5_f32, p.sidebar_fg),
         );
 
         let clipped = painter.with_clip_rect(rect.shrink(6.0));
@@ -1349,7 +1359,7 @@ fn draw_heavy_rule(ui: &mut Ui, color: Color32) {
             Pos2::new(rect.left(), rect.center().y),
             Pos2::new(rect.right(), rect.center().y),
         ],
-        Stroke::new(1.6, color),
+        Stroke::new(1.6_f32, color),
     );
 }
 
@@ -1364,7 +1374,7 @@ fn draw_tagged_subrule(ui: &mut Ui, tag: &str, p: &Palette) {
             Pos2::new(rect.left(), rect.center().y),
             Pos2::new(line_end, rect.center().y),
         ],
-        Stroke::new(0.8, p.sidebar_subrule),
+        Stroke::new(0.8_f32, p.sidebar_subrule),
     );
     ui.painter().text(
         Pos2::new(rect.right(), rect.center().y),
@@ -1407,7 +1417,7 @@ fn sidebar_toggle_chip_tip(
     }
     let btn = egui::Button::new(rt)
     .fill(fill)
-    .stroke(Stroke::new(1.0, p.sidebar_fg))
+    .stroke(Stroke::new(1.0_f32, p.sidebar_fg))
     .corner_radius(CornerRadius::same(6));
     let resp = ui
         .add(btn)
@@ -1458,6 +1468,73 @@ fn render_model3d_metadata_and_controls(
     opts: &mut Model3DViewOptions,
     p: &Palette,
 ) {
+    // 0. Texture / Material Preview Shape (Model vs Sphere / Cube / Plane / Cylinder)
+    if !model.is_gaussian_splat() {
+        section_label(ui, "PREVIEW SHAPE", p);
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+            for prim in [
+                PreviewPrimitive3D::Original,
+                PreviewPrimitive3D::Sphere,
+                PreviewPrimitive3D::Cube,
+                PreviewPrimitive3D::Plane,
+                PreviewPrimitive3D::Cylinder,
+            ] {
+                let active = opts.preview_primitive == prim;
+                let tip = match prim {
+                    PreviewPrimitive3D::Original => "SHOW ORIGINAL 3D MODEL / MATERIAL",
+                    PreviewPrimitive3D::Sphere => "PREVIEW MATERIAL / TEXTURE ON 3D SPHERE",
+                    PreviewPrimitive3D::Cube => "PREVIEW MATERIAL / TEXTURE ON 3D CUBE",
+                    PreviewPrimitive3D::Plane => "PREVIEW MATERIAL / TEXTURE ON FLAT PLANE",
+                    PreviewPrimitive3D::Cylinder => "PREVIEW MATERIAL / TEXTURE ON 3D CYLINDER",
+                };
+                if sidebar_toggle_chip_tip(ui, prim.label(), active, tip, p) {
+                    opts.preview_primitive = prim;
+                    opts.dirty = true;
+                    ui.ctx().request_repaint();
+                }
+            }
+        });
+        draw_tagged_rule(ui, "PRV", p);
+    }
+
+    // 0b. STEP-to-Mesh Algorithm Switcher (Surface Based vs Model Based)
+    if model.kind == crate::detector::Model3DKind::Step {
+        section_label(ui, "STEP TO MESH", p);
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+            let is_surf = opts.step_algo == crate::viewers::model3d_viewer::StepMeshAlgorithm::SurfaceBased;
+            if sidebar_toggle_chip_tip(
+                ui,
+                "SURFACE BASED",
+                is_surf,
+                "Shows Step as seperate surfaces (high res)",
+                p,
+            ) && !is_surf
+            {
+                opts.step_redecode_requested =
+                    Some(crate::viewers::model3d_viewer::StepMeshAlgorithm::SurfaceBased);
+                ui.ctx().request_repaint();
+            }
+            let is_mod = opts.step_algo == crate::viewers::model3d_viewer::StepMeshAlgorithm::ModelBased;
+            if sidebar_toggle_chip_tip(
+                ui,
+                "MODEL BASED",
+                is_mod,
+                "Shows step as closed triangular Mesh (Low res, color and alpha supported)",
+                p,
+            ) && !is_mod
+            {
+                opts.step_redecode_requested =
+                    Some(crate::viewers::model3d_viewer::StepMeshAlgorithm::ModelBased);
+                ui.ctx().request_repaint();
+            }
+        });
+        draw_tagged_rule(ui, "CAD", p);
+    }
+
     // 1. 3D Shading & Render Modes
     section_label(ui, "3D SHADING MODE", p);
     ui.add_space(4.0);
@@ -1481,6 +1558,70 @@ fn render_model3d_metadata_and_controls(
         }
     });
     ui.add_space(6.0);
+
+    // Unified Skeleton Overlay toggle (view skeleton along with mesh!)
+    if !model.nodes.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+            if sidebar_toggle_chip_tip(
+                ui,
+                if opts.show_skeleton { "SKELETON OVERLAY: ON" } else { "SKELETON OVERLAY: OFF" },
+                opts.show_skeleton,
+                "VIEW 3D SKELETON & BONES OVERLAID ON THE MESH",
+                p,
+            ) {
+                opts.show_skeleton = !opts.show_skeleton;
+                opts.dirty = true;
+                ui.ctx().request_repaint();
+            }
+        });
+        ui.add_space(4.0);
+    }
+
+    // Per-part visibility toggles when a 3D model has multiple sub-meshes
+    if model.meshes.len() > 1 {
+        ui.collapsing(
+            egui::RichText::new(format!("SCENE PARTS ({})", model.meshes.len()))
+                .font(FontId::new(10.0, egui::FontFamily::Proportional))
+                .color(p.text_muted),
+            |ui| {
+                if !opts.hidden_meshes.is_empty() {
+                    if sidebar_toggle_chip_tip(ui, "SHOW ALL PARTS", false, "REVEAL ALL HIDDEN MESH PARTS", p) {
+                        opts.hidden_meshes.clear();
+                        opts.dirty = true;
+                        ui.ctx().request_repaint();
+                    }
+                    ui.add_space(3.0);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    for (mi, sm) in model.meshes.iter().enumerate().take(48) {
+                        let visible = !opts.hidden_meshes.contains(&mi);
+                        let short = if sm.name.len() > 16 {
+                            format!("{}…", &sm.name[..15])
+                        } else {
+                            sm.name.clone()
+                        };
+                        let lbl = format!(
+                            "{} {}",
+                            if visible { egui_phosphor::regular::EYE } else { egui_phosphor::regular::EYE_SLASH },
+                            short.to_uppercase()
+                        );
+                        if sidebar_toggle_chip_tip(ui, &lbl, visible, &sm.name, p) {
+                            if visible {
+                                opts.hidden_meshes.insert(mi);
+                            } else {
+                                opts.hidden_meshes.remove(&mi);
+                            }
+                            opts.dirty = true;
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                });
+            },
+        );
+        ui.add_space(4.0);
+    }
 
     // Projection & Ortho Rotate Controls
     ui.horizontal_wrapped(|ui| {
@@ -1872,55 +2013,6 @@ fn render_model3d_metadata_and_controls(
     meta_hash(ui, "SHA-256", &meta.sha256, p);
 }
 
-fn section_label(ui: &mut Ui, label: &str, p: &Palette) {
-    ui.label(
-        egui::RichText::new(label)
-            .size(10.0)
-            .color(p.sidebar_muted)
-            .strong(),
-    );
-}
-
-fn draw_tagged_rule(ui: &mut Ui, tag: &str, p: &Palette) {
-    draw_tagged_subrule(ui, &format!("[{}]", tag), p);
-}
-
-fn meta_field(ui: &mut Ui, label: &str, value: &str, tag: &str, p: &Palette) {
-    tagged_meta_row(ui, label, value, tag, p);
-}
-
-fn meta_two_col(
-    ui: &mut Ui,
-    label_a: &str,
-    value_a: &str,
-    label_b: &str,
-    value_b: &str,
-    tag: &str,
-    p: &Palette,
-) {
-    ui.columns(2, |cols| {
-        cols[0].label(egui::RichText::new(label_a).size(9.5).color(p.sidebar_muted));
-        cols[0].label(
-            egui::RichText::new(value_a)
-                .size(11.5)
-                .color(p.sidebar_fg)
-                .strong(),
-        );
-        cols[1].label(egui::RichText::new(label_b).size(9.5).color(p.sidebar_muted));
-        cols[1].label(
-            egui::RichText::new(value_b)
-                .size(11.5)
-                .color(p.sidebar_fg)
-                .strong(),
-        );
-    });
-    draw_tagged_subrule(ui, &format!("[{}]", tag), p);
-}
-
-fn meta_hash(ui: &mut Ui, label: &str, hash: &str, p: &Palette) {
-    tagged_meta_row(ui, label, &truncate_end(hash, 32), "HASH", p);
-}
-
 fn render_audio_metadata_and_controls(
     ui: &mut Ui,
     meta: &FileMetadata,
@@ -1979,7 +2071,7 @@ fn render_audio_metadata_and_controls(
                             .color(if active { p.sidebar_bg } else { p.sidebar_fg }),
                     )
                     .fill(if active { p.sidebar_fg } else { Color32::TRANSPARENT })
-                    .stroke(Stroke::new(1.0, p.sidebar_fg))
+                    .stroke(Stroke::new(1.0_f32, p.sidebar_fg))
                     .corner_radius(CornerRadius::same(10)),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -2002,7 +2094,7 @@ fn render_audio_metadata_and_controls(
                             .color(if active { p.sidebar_bg } else { p.sidebar_fg }),
                     )
                     .fill(if active { p.sidebar_fg } else { Color32::TRANSPARENT })
-                    .stroke(Stroke::new(1.0, p.sidebar_fg))
+                    .stroke(Stroke::new(1.0_f32, p.sidebar_fg))
                     .corner_radius(CornerRadius::same(10)),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -2032,7 +2124,7 @@ fn render_audio_metadata_and_controls(
                                 .color(if player.folder_search_open { p.sidebar_bg } else { p.sidebar_fg }),
                         )
                         .fill(if player.folder_search_open { p.sidebar_fg } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::new(1.0, p.sidebar_fg))
+                        .stroke(Stroke::new(1.0_f32, p.sidebar_fg))
                         .corner_radius(CornerRadius::same(6)),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -2146,7 +2238,7 @@ fn render_video_metadata_and_controls(
                             .color(if active { p.sidebar_bg } else { p.sidebar_fg }),
                     )
                     .fill(if active { p.sidebar_fg } else { Color32::TRANSPARENT })
-                    .stroke(Stroke::new(1.0, p.sidebar_fg))
+                    .stroke(Stroke::new(1.0_f32, p.sidebar_fg))
                     .corner_radius(CornerRadius::same(10)),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -2242,7 +2334,7 @@ fn render_video_metadata_and_controls(
                             .color(if active { p.sidebar_bg } else { p.sidebar_fg }),
                     )
                     .fill(if active { p.sidebar_fg } else { Color32::TRANSPARENT })
-                    .stroke(Stroke::new(1.0, p.sidebar_fg))
+                    .stroke(Stroke::new(1.0_f32, p.sidebar_fg))
                     .corner_radius(CornerRadius::same(8)),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -2278,7 +2370,7 @@ fn render_video_metadata_and_controls(
                         .color(if off_active { p.sidebar_bg } else { p.sidebar_fg }),
                 )
                 .fill(if off_active { p.sidebar_fg } else { Color32::TRANSPARENT })
-                .stroke(Stroke::new(1.0, p.sidebar_fg))
+                .stroke(Stroke::new(1.0_f32, p.sidebar_fg))
                 .corner_radius(CornerRadius::same(8)),
             )
             .clicked()
@@ -2304,7 +2396,7 @@ fn render_video_metadata_and_controls(
                             .color(if active { p.sidebar_bg } else { p.sidebar_fg }),
                     )
                     .fill(if active { p.sidebar_fg } else { Color32::TRANSPARENT })
-                    .stroke(Stroke::new(1.0, p.sidebar_fg))
+                    .stroke(Stroke::new(1.0_f32, p.sidebar_fg))
                     .corner_radius(CornerRadius::same(8)),
                 )
                 .clicked()
@@ -2338,7 +2430,7 @@ fn render_video_metadata_and_controls(
                                 .color(if player.folder_search_open { p.sidebar_bg } else { p.sidebar_fg }),
                         )
                         .fill(if player.folder_search_open { p.sidebar_fg } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::new(1.0, p.sidebar_fg))
+                        .stroke(Stroke::new(1.0_f32, p.sidebar_fg))
                         .corner_radius(CornerRadius::same(6)),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -2397,4 +2489,42 @@ fn render_video_metadata_and_controls(
             player.load_video(&p_next);
         }
     }
+}
+
+fn section_label(ui: &mut Ui, title: &str, p: &Palette) {
+    ui.label(
+        egui::RichText::new(title)
+            .size(10.0)
+            .color(p.sidebar_muted)
+            .strong(),
+    );
+}
+
+fn draw_tagged_rule(ui: &mut Ui, tag: &str, p: &Palette) {
+    draw_tagged_subrule(ui, tag, p);
+}
+
+fn meta_field(ui: &mut Ui, label: &str, value: &str, tag: &str, p: &Palette) {
+    tagged_meta_row(ui, label, value, &format!("[{}]", tag), p);
+}
+
+fn meta_two_col(
+    ui: &mut Ui,
+    l1: &str,
+    v1: &str,
+    l2: &str,
+    v2: &str,
+    tag: &str,
+    p: &Palette,
+) {
+    tagged_meta_row(ui, &format!("{} / {}", l1, l2), &format!("{} · {}", v1, v2), &format!("[{}]", tag), p);
+}
+
+fn meta_hash(ui: &mut Ui, label: &str, hash: &str, p: &Palette) {
+    let short = if hash.len() > 20 {
+        format!("{}...{}", &hash[..10], &hash[hash.len() - 8..])
+    } else {
+        hash.to_string()
+    };
+    tagged_meta_row(ui, label, &short, "[SH]", p);
 }

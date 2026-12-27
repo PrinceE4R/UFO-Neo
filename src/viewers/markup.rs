@@ -80,7 +80,7 @@ fn render_callout(ui: &mut Ui, tag: &str, body: &str, opts: &TextViewOptions, p:
     };
     egui::Frame::new()
         .fill(p.bg_surface)
-        .stroke(Stroke::new(1.0, badge_col.gamma_multiply(0.7)))
+        .stroke(Stroke::new(1.0_f32, badge_col.gamma_multiply(0.7)))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
@@ -689,7 +689,7 @@ fn clean_latex_inline(s: &str) -> String {
 fn render_math_box(ui: &mut Ui, expr: &str, opts: &TextViewOptions, p: &Palette) {
     egui::Frame::new()
         .fill(p.code_bg)
-        .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.5)))
+        .stroke(Stroke::new(1.0_f32, p.accent.gamma_multiply(0.5)))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(16, 10))
         .show(ui, |ui| {
