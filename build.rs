@@ -98,8 +98,13 @@ fn try_build_occt_bridge() {
     for lib in [
         step_lib,
         iges_lib,
+        "TKDE",
         "TKXSBase",
+        "TKSTEPBase",
+        "TKSTEPAttr",
         "TKMesh",
+        "TKShHealing",
+        "TKGeomAlgo",
         "TKBRep",
         "TKTopAlgo",
         "TKG3d",

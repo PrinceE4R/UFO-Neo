@@ -11,6 +11,7 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <initializer_list>
 
 #include <Standard.hxx>
 #include <TopoDS.hxx>
@@ -76,7 +77,7 @@ UfoOcctMesh ufo_occt_tessellate_file(
 
     try {
         // Silence noisy OCCT console logging
-        Message::DefaultMessenger()->Printers().Clear();
+        Message::DefaultMessenger()->ChangePrinters().Clear();
 
         TopoDS_Shape shape;
         if (format_kind == 0) {
