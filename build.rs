@@ -5,6 +5,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/occt_bridge.cpp");
     println!("cargo:rerun-if-env-changed=OCCT_INCLUDE_DIR");
     println!("cargo:rerun-if-env-changed=OCCT_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=UFO_DISABLE_OCCT");
 
     #[cfg(target_os = "windows")]
     embed_windows_icon();
@@ -14,6 +15,18 @@ fn main() {
 
 fn try_build_occt_bridge() {
     use std::path::{Path, PathBuf};
+
+    if matches!(
+        std::env::var("UFO_DISABLE_OCCT")
+            .ok()
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true" | "yes")
+    ) {
+        println!("cargo:warning=UFO_DISABLE_OCCT enabled; building standalone binary without native OCCT DLLs");
+        return;
+    }
 
     if !Path::new("native/occt_bridge.cpp").exists() {
         return;

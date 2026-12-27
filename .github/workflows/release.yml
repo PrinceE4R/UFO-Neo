@@ -150,18 +150,106 @@ jobs:
         shell: pwsh
         run: |
           $tag = "${{ needs.validate-tag.outputs.tag }}"
-          $asset = "ufo-neo-$tag-${{ matrix.platform_slug }}.zip"
+          $zipAsset = "ufo-neo-$tag-${{ matrix.platform_slug }}.zip"
           $stage = "release-stage"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $msiDeps = "msi-deps"
+          Remove-Item -Recurse -Force $stage, $msiDeps -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $stage, $msiDeps | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" -Destination "$stage/"
           if ($env:OCCT_BIN_DIR -and (Test-Path $env:OCCT_BIN_DIR)) {
             Get-ChildItem "$env:OCCT_BIN_DIR" -Filter "TK*.dll" | Copy-Item -Destination "$stage/"
             Get-ChildItem "$env:OCCT_BIN_DIR" -Filter "tbb*.dll" | Copy-Item -Destination "$stage/"
+            Get-ChildItem "$env:OCCT_BIN_DIR" -Filter "TK*.dll" | Copy-Item -Destination "$msiDeps/"
+            Get-ChildItem "$env:OCCT_BIN_DIR" -Filter "tbb*.dll" | Copy-Item -Destination "$msiDeps/"
           }
-          if (Test-Path "README.md") { Copy-Item "README.md" -Destination "$stage/" }
-          if (Test-Path "LICENSE") { Copy-Item "LICENSE" -Destination "$stage/" }
-          Compress-Archive -Path "$stage/*" -DestinationPath $asset -Force
-          echo "ASSET_PATH=$asset" >> $env:GITHUB_ENV
+          if (Test-Path "README.md") {
+            Copy-Item "README.md" -Destination "$stage/"
+            Copy-Item "README.md" -Destination "$msiDeps/"
+          }
+          if (Test-Path "LICENSE") {
+            Copy-Item "LICENSE" -Destination "$stage/"
+            Copy-Item "LICENSE" -Destination "$msiDeps/"
+          }
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipAsset -Force
+          echo "WIN_ZIP_ASSET=$zipAsset" >> $env:GITHUB_ENV
+
+      - name: Build Windows MSI installer (.msi setup)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.validate-tag.outputs.tag }}"
+          $msiAsset = "ufo-neo-$tag-${{ matrix.platform_slug }}-setup.msi"
+
+          $verCore = ($tag -replace '^v', '') -replace '-.*$', ''
+          $parts = $verCore.Split('.')
+          $major = if ($parts.Length -ge 1) { [int]$parts[0] } else { 0 }
+          $minor = if ($parts.Length -ge 2) { [int]$parts[1] } else { 0 }
+          $patch = if ($parts.Length -ge 3) { [int]$parts[2] } else { 0 }
+          $msiVersion = "$major.$minor.$patch"
+          Write-Host "MSI version: $msiVersion"
+
+          $wixBin = @(
+            (if ($env:WIX) { Join-Path $env:WIX "bin" }),
+            "C:\Program Files (x86)\WiX Toolset v3.14\bin",
+            "C:\Program Files (x86)\WiX Toolset v3.11\bin"
+          ) | Where-Object { $_ -and (Test-Path (Join-Path $_ "candle.exe")) } | Select-Object -First 1
+          if (-not $wixBin) {
+            throw "WiX Toolset v3 bin directory not found on runner."
+          }
+          Write-Host "Using WiX Toolset at $wixBin"
+
+          $iconFile = Get-ChildItem "target/${{ matrix.target }}/release/build" -Recurse -Filter "ufo-neo.ico" -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $iconFile) {
+            throw "Generated ufo-neo.ico not found under target/${{ matrix.target }}/release/build."
+          }
+
+          $exePath = (Resolve-Path "release-stage/${{ matrix.bin_name }}").Path
+          $depsDir = (Resolve-Path "msi-deps").Path
+          $depsWxs = Join-Path $env:RUNNER_TEMP "msi-deps.wxs"
+          $mainObj = Join-Path $env:RUNNER_TEMP "ufo-neo.wixobj"
+          $depsObj = Join-Path $env:RUNNER_TEMP "msi-deps.wixobj"
+
+          & (Join-Path $wixBin "heat.exe") dir $depsDir `
+            -cg BundleFilesGroup -dr INSTALLFOLDER -gg -sfrag -sreg -srd -scom `
+            -var var.DepsDir -out $depsWxs
+          if ($LASTEXITCODE -ne 0) { throw "heat.exe failed with exit code $LASTEXITCODE" }
+
+          & (Join-Path $wixBin "candle.exe") -arch x64 `
+            "-dProductVersion=$msiVersion" `
+            "-dExePath=$exePath" `
+            "-dIconPath=$($iconFile.FullName)" `
+            -out $mainObj "installer/ufo-neo.wxs"
+          if ($LASTEXITCODE -ne 0) { throw "candle.exe (main) failed with exit code $LASTEXITCODE" }
+
+          & (Join-Path $wixBin "candle.exe") -arch x64 `
+            "-dDepsDir=$depsDir" `
+            -out $depsObj $depsWxs
+          if ($LASTEXITCODE -ne 0) { throw "candle.exe (deps) failed with exit code $LASTEXITCODE" }
+
+          & (Join-Path $wixBin "light.exe") -out $msiAsset $mainObj $depsObj
+          if ($LASTEXITCODE -ne 0) { throw "light.exe failed with exit code $LASTEXITCODE" }
+
+          echo "WIN_MSI_ASSET=$msiAsset" >> $env:GITHUB_ENV
+
+      - name: Build standalone Windows executable (.exe)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          UFO_DISABLE_OCCT: "1"
+        run: |
+          $tag = "${{ needs.validate-tag.outputs.tag }}"
+          $exeAsset = "ufo-neo-$tag-${{ matrix.platform_slug }}.exe"
+          cargo build --release --target ${{ matrix.target }}
+          if ($LASTEXITCODE -ne 0) { throw "Standalone cargo build failed with exit code $LASTEXITCODE" }
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" -Destination $exeAsset -Force
+          @"
+          ASSET_FILES<<EOF
+          $env:WIN_ZIP_ASSET
+          $env:WIN_MSI_ASSET
+          $exeAsset
+          EOF
+          "@ | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Package Unix archive (.tar.gz)
         if: runner.os != 'Windows'
@@ -176,7 +264,7 @@ jobs:
           [ -f README.md ] && cp README.md "$STAGE/" || true
           [ -f LICENSE ] && cp LICENSE "$STAGE/" || true
           tar -czf "$ASSET" -C "$STAGE" .
-          echo "ASSET_PATH=$ASSET" >> "$GITHUB_ENV"
+          echo "ASSET_FILES=$ASSET" >> "$GITHUB_ENV"
 
       - name: Upload asset to GitHub Release (independent per OS)
         uses: softprops/action-gh-release@v3
@@ -186,6 +274,6 @@ jobs:
           prerelease: ${{ needs.validate-tag.outputs.is_prerelease == 'true' }}
           generate_release_notes: true
           fail_on_unmatched_files: true
-          files: ${{ env.ASSET_PATH }}
+          files: ${{ env.ASSET_FILES }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

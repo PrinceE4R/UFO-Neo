@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product
+    Id="*"
+    Name="Universal File Opener (UFO) - Neo"
+    Language="1033"
+    Version="$(var.ProductVersion)"
+    Manufacturer="UFO Neo"
+    UpgradeCode="8C3F9840-3064-4100-8309-E6A4DCA05AD4">
+
+    <Package
+      InstallerVersion="500"
+      Compressed="yes"
+      InstallScope="perMachine"
+      Platform="x64"
+      Description="Universal File Opener (UFO) - Neo Setup" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="UfoNeoIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="UfoNeoIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/PrinceE4R/UFO-Neo" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/PrinceE4R/UFO-Neo" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="UFO Neo" />
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="UFO Neo" />
+      </Directory>
+      <Directory Id="DesktopFolder" Name="Desktop" />
+    </Directory>
+
+    <ComponentGroup Id="MainComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExeComponent" Guid="*" Win64="yes">
+        <File Id="UfoNeoExe" Source="$(var.ExePath)" KeyPath="yes" />
+      </Component>
+
+      <Component Id="ApplicationShortcutComponent" Guid="*" Win64="yes">
+        <Shortcut
+          Id="StartMenuShortcut"
+          Directory="ApplicationProgramsFolder"
+          Name="UFO Neo"
+          Description="Universal File Opener (UFO) - Neo"
+          Target="[#UfoNeoExe]"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="UfoNeoIcon.ico" />
+        <Shortcut
+          Id="DesktopShortcut"
+          Directory="DesktopFolder"
+          Name="UFO Neo"
+          Description="Universal File Opener (UFO) - Neo"
+          Target="[#UfoNeoExe]"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="UfoNeoIcon.ico" />
+        <RemoveFolder
+          Id="RemoveApplicationProgramsFolder"
+          Directory="ApplicationProgramsFolder"
+          On="uninstall" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\UFO-Neo"
+          Name="installed"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="UFO Neo" Level="1">
+      <ComponentGroupRef Id="MainComponents" />
+      <ComponentGroupRef Id="BundleFilesGroup" />
+    </Feature>
+  </Product>
+</Wix>
