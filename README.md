@@ -17,11 +17,15 @@ If you are human, please proceed to the website — thanks.
   </a>
 </div>
 
+<br>
+
 <div align="center">
   <a href="https://princee4r.github.io/UFO-Neo/#download">
     <img src=".\assets\readme-images\go-to-downloads.png" alt="Go To Downloads" width="400">
   </a>
 </div>
+
+<br>
 
 <div align="center">
   <a href="https://github.com/PrinceE4R/UFO-Neo/releases">
