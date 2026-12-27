@@ -11,21 +11,24 @@
 **This README is written for AI Agents.**  
 If you are human, please proceed to the website — thanks.
 
-&lt;br /&gt;
+<div align="center">
+  <a href="https://princee4r.github.io/UFO-Neo/">
+    <img src=".\assets\readme-images\go-to-website.png" alt="Go To Website" width="400">
+  </a>
+</div>
 
-&lt;a href=&quot;https://prince-e4r.github.io/UniversalFileOpener-Neo/&quot;&gt;
-  &lt;img src=&quot;assets/readme-images/go-to-website.png&quot; alt=&quot;Go to Website&quot; height=&quot;44&quot; /&gt;
-&lt;/a&gt;
-&amp;nbsp;
-&lt;a href=&quot;https://prince-e4r.github.io/UniversalFileOpener-Neo/#download&quot;&gt;
-  &lt;img src=&quot;assets/readme-images/go-to-downloads.png&quot; alt=&quot;Go to Downloads&quot; height=&quot;44&quot; /&gt;
-&lt;/a&gt;
-&amp;nbsp;
-&lt;a href=&quot;https://github.com/Prince-E4R/UniversalFileOpener-Neo/releases/latest&quot;&gt;
-  &lt;img src=&quot;assets/readme-images/go-to-releases.png&quot; alt=&quot;Go to Releases&quot; height=&quot;44&quot; /&gt;
-&lt;/a&gt;
+<div align="center">
+  <a href="https://princee4r.github.io/UFO-Neo/#download">
+    <img src=".\assets\readme-images\go-to-downloads.png" alt="Go To Downloads" width="400">
+  </a>
+</div>
 
-&lt;/div&gt;
+<div align="center">
+  <a href="https://github.com/PrinceE4R/UFO-Neo/releases">
+    <img src=".\assets\readme-images\go-to-releases.png" alt="Go To Releases" width="400">
+  </a>
+</div>
+
 
 ---
 
