@@ -284,7 +284,7 @@ fn render_system_fields(
     p: &Palette,
 ) {
     major_block(ui, "STATUS", "IDLE / READY", p);
-    major_block(ui, "ENGINE", "UFO NEO v0.8.0 // WGPU", p);
+    major_block(ui, "ENGINE", concat!("UFO NEO v", env!("CARGO_PKG_VERSION"), " // WGPU"), p);
 
     ui.label(
         egui::RichText::new("RECENT FILES")
@@ -475,6 +475,45 @@ fn render_image_metadata_and_controls(
     image_thumb: Option<&TextureHandle>,
     p: &Palette,
 ) {
+    // Chamfered Image Thumbnail Preview card
+    if let Some(tex) = image_thumb {
+        let card_w = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(card_w, 122.0), Sense::hover());
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter();
+            paint_chamfered_frame(
+                painter,
+                rect,
+                16.0,
+                Color32::from_rgb(0x0B, 0x0B, 0x0B),
+                Stroke::new(1.5, p.sidebar_fg),
+            );
+            let inner = rect.shrink(10.0);
+            let tsz = tex.size_vec2();
+            let scale = (inner.width() / tsz.x.max(1.0)).min((inner.height() - 16.0) / tsz.y.max(1.0));
+            let draw_sz = tsz * scale;
+            let img_r = Rect::from_center_size(
+                Pos2::new(inner.center().x, inner.top() + (inner.height() - 16.0) * 0.5),
+                draw_sz,
+            );
+            painter.image(
+                tex.id(),
+                img_r,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            painter.text(
+                Pos2::new(rect.left() + 12.0, rect.bottom() - 12.0),
+                egui::Align2::LEFT_CENTER,
+                truncate_end(&meta.file_name.to_uppercase(), 26),
+                FontId::monospace(9.0),
+                Color32::WHITE,
+            );
+        }
+    }
+    if image_thumb.is_some() {
+        ui.add_space(10.0);
+    }
     tagged_meta_row(ui, "FILE NAME", &meta.file_name.to_uppercase(), "[FN]", p);
     tagged_meta_row(ui, "FILE TYPE", &fmt.type_label(&meta.extension), "[FT]", p);
 
@@ -872,10 +911,24 @@ fn render_image_metadata_and_controls(
     );
     ui.add_space(12.0);
 
-    // Chamfered Image Thumbnail Preview card
-    if let Some(tex) = image_thumb {
+
+}
+
+
+#[allow(clippy::too_many_arguments)]
+fn render_pdf_metadata_and_controls(
+    ui: &mut Ui,
+    meta: &FileMetadata,
+    fmt: &FileFormat,
+    doc: &LoadedPdf,
+    opts: &mut PdfViewOptions,
+    pdf_thumb: Option<&TextureHandle>,
+    p: &Palette,
+) {
+    // Chamfered Page Preview Card
+    if let Some(tex) = pdf_thumb {
         let card_w = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(card_w, 122.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(card_w, 132.0), Sense::hover());
         if ui.is_rect_visible(rect) {
             let painter = ui.painter();
             paint_chamfered_frame(
@@ -887,7 +940,8 @@ fn render_image_metadata_and_controls(
             );
             let inner = rect.shrink(10.0);
             let tsz = tex.size_vec2();
-            let scale = (inner.width() / tsz.x.max(1.0)).min((inner.height() - 16.0) / tsz.y.max(1.0));
+            let scale = (inner.width() / tsz.x.max(1.0))
+                .min((inner.height() - 16.0) / tsz.y.max(1.0));
             let draw_sz = tsz * scale;
             let img_r = Rect::from_center_size(
                 Pos2::new(inner.center().x, inner.top() + (inner.height() - 16.0) * 0.5),
@@ -902,25 +956,15 @@ fn render_image_metadata_and_controls(
             painter.text(
                 Pos2::new(rect.left() + 12.0, rect.bottom() - 12.0),
                 egui::Align2::LEFT_CENTER,
-                truncate_end(&meta.file_name.to_uppercase(), 26),
+                format!("PAGE {} // {}", opts.current_page + 1, opts.filter.label()),
                 FontId::monospace(9.0),
                 Color32::WHITE,
             );
         }
     }
-}
-
-
-#[allow(clippy::too_many_arguments)]
-fn render_pdf_metadata_and_controls(
-    ui: &mut Ui,
-    meta: &FileMetadata,
-    fmt: &FileFormat,
-    doc: &LoadedPdf,
-    opts: &mut PdfViewOptions,
-    pdf_thumb: Option<&TextureHandle>,
-    p: &Palette,
-) {
+    if pdf_thumb.is_some() {
+        ui.add_space(10.0);
+    }
     tagged_meta_row(ui, "FILE NAME", &meta.file_name.to_uppercase(), "[FN]", p);
     tagged_meta_row(ui, "FILE TYPE", &fmt.type_label(&meta.extension), "[FT]", p);
     tagged_meta_row(
@@ -1089,43 +1133,7 @@ fn render_pdf_metadata_and_controls(
     );
     ui.add_space(12.0);
 
-    // Chamfered Page Preview Card
-    if let Some(tex) = pdf_thumb {
-        let card_w = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(card_w, 132.0), Sense::hover());
-        if ui.is_rect_visible(rect) {
-            let painter = ui.painter();
-            paint_chamfered_frame(
-                painter,
-                rect,
-                16.0,
-                Color32::from_rgb(0x0B, 0x0B, 0x0B),
-                Stroke::new(1.5, p.sidebar_fg),
-            );
-            let inner = rect.shrink(10.0);
-            let tsz = tex.size_vec2();
-            let scale = (inner.width() / tsz.x.max(1.0))
-                .min((inner.height() - 16.0) / tsz.y.max(1.0));
-            let draw_sz = tsz * scale;
-            let img_r = Rect::from_center_size(
-                Pos2::new(inner.center().x, inner.top() + (inner.height() - 16.0) * 0.5),
-                draw_sz,
-            );
-            painter.image(
-                tex.id(),
-                img_r,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
-            painter.text(
-                Pos2::new(rect.left() + 12.0, rect.bottom() - 12.0),
-                egui::Align2::LEFT_CENTER,
-                format!("PAGE {} // {}", opts.current_page + 1, opts.filter.label()),
-                FontId::monospace(9.0),
-                Color32::WHITE,
-            );
-        }
-    }
+
 }
 
 fn sidebar_toggle_chip(ui: &mut Ui, label: &str, active: bool, p: &Palette) -> bool {
@@ -1163,52 +1171,54 @@ fn render_metadata_fields(
     tagged_meta_row(ui, "FILE TYPE", &fmt.type_label(&meta.extension), "[FT]", p);
     tagged_meta_row(ui, "LANGUAGE", &fmt.language_label(), "[LG]", p);
     tagged_meta_row(ui, "ENCODING", &meta.encoding.to_uppercase(), "[ENC]", p);
-    tagged_meta_row(ui, "LINE ENDINGS", &meta.line_endings, "[EOF]", p);
+    if matches!(fmt, FileFormat::Text { .. }) {
+        tagged_meta_row(ui, "LINE ENDINGS", &meta.line_endings, "[EOF]", p);
 
-    ui.columns(2, |cols| {
-        cols[0].label(
-            egui::RichText::new("LINES")
-                .size(10.0)
-                .color(p.sidebar_muted)
-                .strong(),
-        );
-        cols[0].label(
-            egui::RichText::new(format!("{} LINES", format_number(meta.line_count)))
-                .size(12.0)
-                .color(p.sidebar_fg)
-                .strong(),
-        );
+        ui.columns(2, |cols| {
+            cols[0].label(
+                egui::RichText::new("LINES")
+                    .size(10.0)
+                    .color(p.sidebar_muted)
+                    .strong(),
+            );
+            cols[0].label(
+                egui::RichText::new(format!("{} LINES", format_number(meta.line_count)))
+                    .size(12.0)
+                    .color(p.sidebar_fg)
+                    .strong(),
+            );
 
-        cols[1].label(
-            egui::RichText::new("CHARACTERS")
-                .size(10.0)
-                .color(p.sidebar_muted)
-                .strong(),
+            cols[1].label(
+                egui::RichText::new("CHARACTERS")
+                    .size(10.0)
+                    .color(p.sidebar_muted)
+                    .strong(),
+            );
+            cols[1].label(
+                egui::RichText::new(format_number(meta.char_count))
+                    .size(12.0)
+                    .color(p.sidebar_fg)
+                    .strong(),
+            );
+        });
+        draw_tagged_subrule(ui, "[CNT]", p);
+        let read_mins = ((meta.word_count as f32 / 200.0).ceil() as usize).max(1);
+        tagged_meta_row(
+            ui,
+            "WORDS / READ TIME",
+            &format!("{} WORDS (~{} MIN)", format_number(meta.word_count), read_mins),
+            "[WRD]",
+            p,
         );
-        cols[1].label(
-            egui::RichText::new(format_number(meta.char_count))
-                .size(12.0)
-                .color(p.sidebar_fg)
-                .strong(),
+        tagged_meta_row(
+            ui,
+            "NON-EMPTY / MAX LINE",
+            &format!("{} LINES · {} CHARS MAX", format_number(meta.non_empty_lines), meta.max_line_len),
+            "[LEN]",
+            p,
         );
-    });
-    draw_tagged_subrule(ui, "[CNT]", p);
-    let read_mins = ((meta.word_count as f32 / 200.0).ceil() as usize).max(1);
-    tagged_meta_row(
-        ui,
-        "WORDS / READ TIME",
-        &format!("{} WORDS (~{} MIN)", format_number(meta.word_count), read_mins),
-        "[WRD]",
-        p,
-    );
-    tagged_meta_row(
-        ui,
-        "NON-EMPTY / MAX LINE",
-        &format!("{} LINES · {} CHARS MAX", format_number(meta.non_empty_lines), meta.max_line_len),
-        "[LEN]",
-        p,
-    );
-    tagged_meta_row(ui, "INDENTATION", &meta.indent_style, "[IND]", p);
+        tagged_meta_row(ui, "INDENTATION", &meta.indent_style, "[IND]", p);
+    }
 
     tagged_meta_row(
         ui,
@@ -2008,7 +2018,7 @@ fn render_audio_metadata_and_controls(
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new(format!("FOLDER QUEUE ({})", player.playlist.len()))
+                egui::RichText::new(format!("FOLDER MEDIA ({})", player.playlist.len()))
                     .size(10.0)
                     .color(p.sidebar_muted)
                     .strong(),
@@ -2036,20 +2046,15 @@ fn render_audio_metadata_and_controls(
             });
         });
         if player.folder_search_open {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut player.folder_search_query)
-                        .hint_text("Filter tracks...")
-                        .desired_width((ui.available_width() - 24.0).max(90.0))
-                        .font(egui::FontId::monospace(10.5)),
-                );
-                if !player.folder_search_query.is_empty() {
-                    if ui.small_button("×").clicked() {
-                        player.folder_search_query.clear();
-                    }
-                }
-            });
+            ui.add_space(6.0);
+            crate::theme::pill_search_bar(
+                ui,
+                &mut player.folder_search_query,
+                "Search folder media...",
+                ui.available_width(),
+                true,
+                p,
+            );
         }
         ui.add_space(6.0);
         let fq = player.folder_search_query.trim().to_ascii_lowercase();
@@ -2319,7 +2324,7 @@ fn render_video_metadata_and_controls(
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new(format!("FOLDER VIDEOS ({})", player.playlist.len()))
+                egui::RichText::new(format!("FOLDER MEDIA ({})", player.playlist.len()))
                     .size(10.0)
                     .color(p.sidebar_muted)
                     .strong(),
@@ -2347,20 +2352,15 @@ fn render_video_metadata_and_controls(
             });
         });
         if player.folder_search_open {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut player.folder_search_query)
-                        .hint_text("Filter videos...")
-                        .desired_width((ui.available_width() - 24.0).max(90.0))
-                        .font(egui::FontId::monospace(10.5)),
-                );
-                if !player.folder_search_query.is_empty() {
-                    if ui.small_button("×").clicked() {
-                        player.folder_search_query.clear();
-                    }
-                }
-            });
+            ui.add_space(6.0);
+            crate::theme::pill_search_bar(
+                ui,
+                &mut player.folder_search_query,
+                "Search folder media...",
+                ui.available_width(),
+                true,
+                p,
+            );
         }
         ui.add_space(6.0);
         let fq = player.folder_search_query.trim().to_ascii_lowercase();

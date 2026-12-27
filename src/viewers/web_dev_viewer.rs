@@ -40,6 +40,7 @@ pub fn render_jupyter_notebook(
         .id_salt("ufo_ipynb_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            crate::viewers::text_common::handle_middle_or_alt_pan(ui);
             egui::Frame::NONE
                 .inner_margin(Margin::symmetric(24, 18))
                 .show(ui, |ui| {
@@ -238,12 +239,7 @@ pub fn render_har_viewer(ui: &mut Ui, source: &str, p: &Palette) {
                         .color(p.accent),
                 );
                 ui.add_space(12.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut filter)
-                        .hint_text("Filter URL / method / status...")
-                        .desired_width(240.0)
-                        .font(FontId::monospace(11.0)),
-                );
+                crate::theme::pill_search_bar(ui, &mut filter, "Filter URL / method / status...", 250.0, false, p);
             });
         });
 
@@ -252,6 +248,7 @@ pub fn render_har_viewer(ui: &mut Ui, source: &str, p: &Palette) {
         .id_salt("ufo_har_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            crate::viewers::text_common::handle_middle_or_alt_pan(ui);
             egui::Frame::NONE
                 .inner_margin(Margin::symmetric(18, 12))
                 .show(ui, |ui| {
@@ -362,6 +359,7 @@ pub fn render_feed_viewer(ui: &mut Ui, source: &str, p: &Palette) {
         .id_salt("ufo_feed_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            crate::viewers::text_common::handle_middle_or_alt_pan(ui);
             egui::Frame::NONE
                 .inner_margin(Margin::symmetric(24, 18))
                 .show(ui, |ui| {
@@ -512,6 +510,7 @@ pub fn render_http_request_viewer(ui: &mut Ui, source: &str, p: &Palette) {
         .id_salt("ufo_http_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            crate::viewers::text_common::handle_middle_or_alt_pan(ui);
             egui::Frame::NONE
                 .inner_margin(Margin::symmetric(24, 18))
                 .show(ui, |ui| {
@@ -553,6 +552,7 @@ pub fn render_json_rich_viewer(ui: &mut Ui, source: &str, p: &Palette) {
         .id_salt("ufo_json_tree_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            crate::viewers::text_common::handle_middle_or_alt_pan(ui);
             egui::Frame::NONE
                 .inner_margin(Margin::symmetric(22, 16))
                 .show(ui, |ui| {

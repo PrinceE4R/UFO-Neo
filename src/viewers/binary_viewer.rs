@@ -776,6 +776,7 @@ fn render_structure_tab(ui: &mut Ui, state: &mut BinaryViewerState, p: &Palette)
         .id_salt(("bin_struct_scroll", &state.path))
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            crate::viewers::text_common::handle_middle_or_alt_pan(ui);
             egui::Frame::NONE
                 .inner_margin(Margin::symmetric(20, 16))
                 .show(ui, |ui| {
@@ -874,12 +875,7 @@ fn render_structure_tab(ui: &mut Ui, state: &mut BinaryViewerState, p: &Palette)
                                     .color(p.accent),
                             );
                             ui.add_space(10.0);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut state.package_search)
-                                    .hint_text("Filter package files...")
-                                    .desired_width(240.0)
-                                    .font(FontId::monospace(11.0)),
-                            );
+                            crate::theme::pill_search_bar(ui, &mut state.package_search, "Filter package files...", 240.0, false, p);
                         });
                         ui.add_space(6.0);
 
@@ -960,6 +956,7 @@ fn render_structure_tab(ui: &mut Ui, state: &mut BinaryViewerState, p: &Palette)
                                         .id_salt(("pkg_prev", &state.path))
                                         .max_height(240.0)
                                         .show(ui, |ui| {
+                                            crate::viewers::text_common::handle_middle_or_alt_pan(ui);
                                             ui.label(
                                                 RichText::new(preview)
                                                     .monospace()
@@ -997,12 +994,7 @@ fn render_hex_tab(ui: &mut Ui, state: &mut BinaryViewerState, p: &Palette) {
                 }
                 ui.add_space(12.0);
                 ui.label(RichText::new("FIND HEX / ASCII:").monospace().size(10.5).color(p.text_secondary));
-                let find_resp = ui.add(
-                    egui::TextEdit::singleline(&mut state.hex_search_input)
-                        .hint_text("e.g. MZ or 50 4B 03 04")
-                        .desired_width(180.0)
-                        .font(FontId::monospace(11.0)),
-                );
+                let find_resp = crate::theme::pill_search_bar(ui, &mut state.hex_search_input, "Find hex or ASCII...", 210.0, false, p);
                 if find_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     state.run_hex_search();
                 }
@@ -1094,13 +1086,7 @@ fn render_strings_tab(ui: &mut Ui, state: &mut BinaryViewerState, p: &Palette) {
         .stroke(Stroke::new(1.0, p.border_subtle))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("FILTER:").monospace().size(10.5).color(p.text_secondary));
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.strings_search)
-                        .hint_text("Search strings...")
-                        .desired_width(220.0)
-                        .font(FontId::monospace(11.0)),
-                );
+                crate::theme::pill_search_bar(ui, &mut state.strings_search, "Search strings...", 240.0, false, p);
                 ui.add_space(10.0);
                 ui.label(RichText::new("MIN LEN:").monospace().size(10.5).color(p.text_secondary));
                 for ml in [4usize, 6, 8, 12] {

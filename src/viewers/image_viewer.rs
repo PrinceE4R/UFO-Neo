@@ -98,7 +98,7 @@ impl ImageViewOptions {
 
     pub fn set_zoom_target(&mut self, target_zoom: f32) {
         self.scale_mode = ImageScaleMode::Free;
-        self.zoom_spring.target = target_zoom.clamp(0.05, 64.0);
+        self.zoom_spring.target = target_zoom.clamp(0.05, 512.0);
     }
 }
 
@@ -108,6 +108,8 @@ struct CachedSvgViewport {
     img_rect: Rect,
     vis_rect: Rect,
     rotation: u8,
+    raster_zoom: f32,
+    is_draft: bool,
     settle_timer: f32,
 }
 
@@ -420,7 +422,8 @@ fn render_2d_viewport(
             .input(|i| (i.zoom_delta(), i.smooth_scroll_delta, i.modifiers.shift));
         if (zoom_d - 1.0).abs() > 0.001 {
             let old_target = opts.zoom_spring.target.max(0.001);
-            let new_target = (old_target * zoom_d).clamp(0.05, 64.0);
+            let max_z = (fit_scale * 128.0).max(256.0);
+            let new_target = (old_target * zoom_d).clamp(0.05, max_z);
             opts.scale_mode = ImageScaleMode::Free;
             opts.zoom_spring.target = new_target;
 
@@ -440,7 +443,8 @@ fn render_2d_viewport(
         } else if scroll_delta.y.abs() > 0.1 {
             let factor = (1.0 + scroll_delta.y * 0.0022).clamp(0.70, 1.45);
             let old_target = opts.zoom_spring.target.max(0.001);
-            let new_target = (old_target * factor).clamp(0.05, 64.0);
+            let max_z = (fit_scale * 128.0).max(256.0);
+            let new_target = (old_target * factor).clamp(0.05, max_z);
             opts.scale_mode = ImageScaleMode::Free;
             opts.zoom_spring.target = new_target;
 
@@ -524,52 +528,87 @@ fn render_2d_viewport(
             let geom_changed = match cached {
                 Some(ref c) => {
                     c.rotation != opts.rotation_steps
-                        || (c.img_rect.width() - img_rect.width()).abs() > 2.0
-                        || (c.img_rect.height() - img_rect.height()).abs() > 2.0
-                        || (c.vis_rect.min - vis_rect.min).length() > 2.0
-                        || (c.vis_rect.max - vis_rect.max).length() > 2.0
+                        || (c.img_rect.width() - img_rect.width()).abs() > 1.5
+                        || (c.img_rect.height() - img_rect.height()).abs() > 1.5
+                        || (c.vis_rect.min - vis_rect.min).length() > 1.5
+                        || (c.vis_rect.max - vis_rect.max).length() > 1.5
                 }
                 None => true,
             };
 
-            let should_rasterize = if cached.is_none() {
-                true
+            // Overscan raster rect by 22% around the visible viewport (clamped to img_rect)
+            // so panning/zooming NEVER exposes a blank clipped chunk smaller than the screen!
+            let pad_x = canvas_rect.width() * 0.22;
+            let pad_y = canvas_rect.height() * 0.22;
+            let raster_rect = vis_rect.expand2(Vec2::new(pad_x, pad_y)).intersect(img_rect);
+
+            // Check whether the currently visible screen area extends outside the cached patch
+            let uncovered = match cached {
+                Some(ref c) if c.rotation == opts.rotation_steps && c.img_rect.width() > 1.0 && c.img_rect.height() > 1.0 => {
+                    let u0 = (c.vis_rect.left() - c.img_rect.left()) / c.img_rect.width();
+                    let v0 = (c.vis_rect.top() - c.img_rect.top()) / c.img_rect.height();
+                    let u1 = (c.vis_rect.right() - c.img_rect.left()) / c.img_rect.width();
+                    let v1 = (c.vis_rect.bottom() - c.img_rect.top()) / c.img_rect.height();
+                    let m_left = img_rect.left() + u0 * img_rect.width();
+                    let m_top = img_rect.top() + v0 * img_rect.height();
+                    let m_right = img_rect.left() + u1 * img_rect.width();
+                    let m_bottom = img_rect.top() + v1 * img_rect.height();
+                    vis_rect.left() < m_left - 2.0
+                        || vis_rect.top() < m_top - 2.0
+                        || vis_rect.right() > m_right + 2.0
+                        || vis_rect.bottom() > m_bottom + 2.0
+                }
+                _ => true,
+            };
+
+            // Dynamic LOD: fast 768px draft if uncovered or zoom jumped during interaction,
+            // and crisp 1536px Hi-DPI refine 45ms after interaction settles!
+            let (should_rasterize, draft_pass) = if cached.is_none() {
+                (true, false)
             } else if let Some(ref mut c) = cached {
+                let zoom_ratio = (opts.zoom / c.raster_zoom.max(0.0001)).max(0.0001);
+                let lod_jumped = zoom_ratio >= 1.55 || zoom_ratio <= 0.65;
                 if c.rotation != opts.rotation_steps {
-                    true
+                    (true, false)
+                } else if uncovered {
+                    (true, is_interacting)
                 } else if is_interacting {
-                    // Defer expensive resvg rasterization until user finishes panning/zooming
-                    c.settle_timer = 0.095;
+                    c.settle_timer = 0.045;
                     ui.ctx().data_mut(|d| d.insert_temp(cache_key, c.clone()));
-                    false
-                } else if geom_changed {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+                    if lod_jumped {
+                        (true, true)
+                    } else {
+                        (false, false)
+                    }
+                } else if geom_changed || c.is_draft {
                     if c.settle_timer > 0.0 {
                         c.settle_timer = (c.settle_timer - dt).max(0.0);
                         ui.ctx().data_mut(|d| d.insert_temp(cache_key, c.clone()));
                         ui.ctx().request_repaint();
-                        c.settle_timer <= 0.0
+                        (c.settle_timer <= 0.0, false)
                     } else {
-                        true
+                        (true, false)
                     }
                 } else {
-                    false
+                    (false, false)
                 }
             } else {
-                false
+                (false, false)
             };
 
             let live_entry = if should_rasterize {
-                let ppp = ui.ctx().pixels_per_point().clamp(1.0, 2.0);
-                let max_side = 1920.0f32;
-                let raw_w = (vis_rect.width() * ppp).max(2.0);
-                let raw_h = (vis_rect.height() * ppp).max(2.0);
+                let ppp = ui.ctx().pixels_per_point().clamp(1.0, 1.75);
+                let max_side = if draft_pass { 768.0f32 } else { 1536.0f32 };
+                let raw_w = (raster_rect.width() * ppp).max(2.0);
+                let raw_h = (raster_rect.height() * ppp).max(2.0);
                 let cap = (max_side / raw_w.max(raw_h)).min(1.0);
-                let px_w = (raw_w * cap).ceil().clamp(2.0, 1920.0) as u32;
-                let px_h = (raw_h * cap).ceil().clamp(2.0, 1920.0) as u32;
+                let px_w = (raw_w * cap).ceil().clamp(2.0, max_side) as u32;
+                let px_h = (raw_h * cap).ceil().clamp(2.0, max_side) as u32;
 
                 if let Some(mut pixmap) = tiny_skia::Pixmap::new(px_w, px_h) {
-                    let eff_ppp_x = px_w as f32 / vis_rect.width().max(1.0);
-                    let eff_ppp_y = px_h as f32 / vis_rect.height().max(1.0);
+                    let eff_ppp_x = px_w as f32 / raster_rect.width().max(1.0);
+                    let eff_ppp_y = px_h as f32 / raster_rect.height().max(1.0);
 
                     let mut tf = tiny_skia::Transform::identity();
                     match opts.rotation_steps % 4 {
@@ -586,8 +625,8 @@ fn render_2d_viewport(
                     }
                     let sx = (img_rect.width() / base_size.x) * eff_ppp_x;
                     let sy = (img_rect.height() / base_size.y) * eff_ppp_y;
-                    let tx = (img_rect.left() - vis_rect.left()) * eff_ppp_x;
-                    let ty = (img_rect.top() - vis_rect.top()) * eff_ppp_y;
+                    let tx = (img_rect.left() - raster_rect.left()) * eff_ppp_x;
+                    let ty = (img_rect.top() - raster_rect.top()) * eff_ppp_y;
                     tf = tf.post_scale(sx, sy).post_translate(tx, ty);
 
                     resvg::render(tree, tf, &mut pixmap.as_mut());
@@ -610,11 +649,16 @@ fn render_2d_viewport(
                     let entry = CachedSvgViewport {
                         tex: handle,
                         img_rect,
-                        vis_rect,
+                        vis_rect: raster_rect,
                         rotation: opts.rotation_steps,
-                        settle_timer: 0.0,
+                        raster_zoom: opts.zoom,
+                        is_draft: draft_pass,
+                        settle_timer: if draft_pass { 0.045 } else { 0.0 },
                     };
                     ui.ctx().data_mut(|d| d.insert_temp(cache_key, entry.clone()));
+                    if draft_pass {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(75));
+                    }
                     Some(entry)
                 } else {
                     cached
@@ -632,13 +676,7 @@ fn render_2d_viewport(
                         Color32::WHITE,
                     );
                 } else {
-                    // Active 120fps pan/zoom: draw full base texture + remapped cached high-res patch
-                    painter.image(
-                        tex.id(),
-                        img_rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
+                    // Active 120fps pan/zoom: draw ONLY the remapped crisp SVG patch (never low-res base tex behind it!)
                     if entry.rotation == opts.rotation_steps
                         && entry.img_rect.width() > 1.0
                         && entry.img_rect.height() > 1.0
@@ -671,12 +709,73 @@ fn render_2d_viewport(
     }
 
     if !drew_live_svg {
+        // When zoomed into individual pixels (>=6x), use crisp Nearest-Neighbor filtering like Figma!
+        let draw_id = if opts.zoom >= 6.0 && img.svg_tree.is_none() {
+            let near_key = egui::Id::new(("ufo_near_tex", tex.id(), opts.rotation_steps, opts.current_frame));
+            let near_tex: Option<TextureHandle> = ui.ctx().data(|d| d.get_temp(near_key));
+            if let Some(nt) = near_tex {
+                nt.id()
+            } else if let Some(rgba) = img.current_rgba(opts.current_frame) {
+                let (rw, rh, rot_opt) = rotate_rgba_cow(rgba, img.width, img.height, opts.rotation_steps);
+                let pixels = rot_opt.as_deref().unwrap_or(rgba);
+                let ci = ColorImage::from_rgba_unmultiplied([rw as usize, rh as usize], pixels);
+                let nt = ui.ctx().load_texture(
+                    format!("ufo_near_{}_{}x{}", opts.current_frame, rw, rh),
+                    ci,
+                    TextureOptions::NEAREST,
+                );
+                let id = nt.id();
+                ui.ctx().data_mut(|d| d.insert_temp(near_key, nt));
+                id
+            } else {
+                tex.id()
+            }
+        } else {
+            tex.id()
+        };
         painter.image(
-            tex.id(),
+            draw_id,
             img_rect,
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
             Color32::WHITE,
         );
+    }
+
+    // Figma-style Pixel Grid overlay when zoomed in hard (each source pixel / SVG unit >= 8 screen pts)
+    if opts.zoom >= 8.0 {
+        let vis = img_rect.intersect(canvas_rect);
+        if vis.width() > 2.0 && vis.height() > 2.0 {
+            let step = opts.zoom;
+            let alpha = (((opts.zoom - 8.0) / 10.0).clamp(0.0, 1.0) * 62.0) as u8;
+            if alpha > 4 {
+                let grid_col = Color32::from_rgba_unmultiplied(150, 150, 160, alpha);
+                let stroke = Stroke::new(1.0, grid_col);
+                let x_start_idx = ((vis.left() - img_rect.left()) / step).floor().max(0.0) as i32;
+                let x_end_idx = ((vis.right() - img_rect.left()) / step).ceil().max(0.0) as i32;
+                let y_start_idx = ((vis.top() - img_rect.top()) / step).floor().max(0.0) as i32;
+                let y_end_idx = ((vis.bottom() - img_rect.top()) / step).ceil().max(0.0) as i32;
+                if (x_end_idx - x_start_idx) <= 420 && (y_end_idx - y_start_idx) <= 420 {
+                    for ix in x_start_idx..=x_end_idx {
+                        let x = img_rect.left() + ix as f32 * step;
+                        if x >= vis.left() && x <= vis.right() {
+                            painter.line_segment(
+                                [Pos2::new(x, vis.top()), Pos2::new(x, vis.bottom())],
+                                stroke,
+                            );
+                        }
+                    }
+                    for iy in y_start_idx..=y_end_idx {
+                        let y = img_rect.top() + iy as f32 * step;
+                        if y >= vis.top() && y <= vis.bottom() {
+                            painter.line_segment(
+                                [Pos2::new(vis.left(), y), Pos2::new(vis.right(), y)],
+                                stroke,
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Pixel inspector on hover (no outer border around image)

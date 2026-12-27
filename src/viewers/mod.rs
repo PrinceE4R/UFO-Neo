@@ -1,5 +1,12 @@
+pub mod archive_security_viewer;
 pub mod audio_viewer;
 pub mod binary_viewer;
+pub mod data_viewer;
+pub mod electronics_viewer;
+pub mod font_viewer;
+pub mod system_viewer;
+pub mod office_convert;
+pub mod office_viewer;
 pub mod web_dev_viewer;
 pub mod figma_decode;
 pub mod media_probe;
@@ -180,6 +187,72 @@ pub fn render_document_body(
             ui.centered_and_justified(|ui| {
                 ui.label(
                     egui::RichText::new(format!("{} — binary inspector unavailable", format_name))
+                        .monospace()
+                        .size(13.0)
+                        .color(p.text_secondary),
+                );
+            });
+            ViewerAction::default()
+        }
+        FileFormat::Data { format_name, .. } => {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{} — data viewer unavailable", format_name))
+                        .monospace()
+                        .size(13.0)
+                        .color(p.text_secondary),
+                );
+            });
+            ViewerAction::default()
+        }
+        FileFormat::Font { format_name } => {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{} — font specimen viewer unavailable", format_name))
+                        .monospace()
+                        .size(13.0)
+                        .color(p.text_secondary),
+                );
+            });
+            ViewerAction::default()
+        }
+        FileFormat::Office { format_name, .. } => {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{} — office document viewer unavailable", format_name))
+                        .monospace()
+                        .size(13.0)
+                        .color(p.text_secondary),
+                );
+            });
+            ViewerAction::default()
+        }
+        FileFormat::System { format_name, .. } => {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{} — system inspector unavailable", format_name))
+                        .monospace()
+                        .size(13.0)
+                        .color(p.text_secondary),
+                );
+            });
+            ViewerAction::default()
+        }
+        FileFormat::Electronics { format_name, .. } => {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{} — electronics viewer unavailable", format_name))
+                        .monospace()
+                        .size(13.0)
+                        .color(p.text_secondary),
+                );
+            });
+            ViewerAction::default()
+        }
+        FileFormat::ArchiveSecurity { format_name, .. } => {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{} — archive/security viewer unavailable", format_name))
                         .monospace()
                         .size(13.0)
                         .color(p.text_secondary),

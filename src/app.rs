@@ -23,6 +23,12 @@ use crate::viewers::model3d_decode::{decode_model3d_file, LoadedModel3D};
 use crate::viewers::model3d_viewer::{render_model3d_viewer, Model3DViewOptions};
 use crate::viewers::pdf_viewer::{render_pdf_viewer, LoadedPdf, PdfScaleMode, PdfViewOptions};
 use crate::viewers::binary_viewer::{render_binary_viewer, BinaryViewerState};
+use crate::viewers::data_viewer::{render_data_viewer, DataViewerState};
+use crate::viewers::electronics_viewer::{render_electronics_viewer, ElectronicsViewerState};
+use crate::viewers::archive_security_viewer::{render_archive_security_viewer, ArchiveSecurityState};
+use crate::viewers::system_viewer::{render_system_viewer, SystemViewerState};
+use crate::viewers::font_viewer::{render_font_viewer, FontViewerState};
+use crate::viewers::office_viewer::{render_office_viewer, OfficeViewerState};
 use crate::viewers::render_document_body;
 use crate::viewers::text_common::TextViewOptions;
 use eframe::egui::{
@@ -53,6 +59,12 @@ pub struct OpenTab {
     pub audio_player: Option<AudioPlayer>,
     pub video_player: Option<VideoPlayer>,
     pub binary_state: Option<BinaryViewerState>,
+    pub data_state: Option<DataViewerState>,
+    pub system_state: Option<SystemViewerState>,
+    pub electronics_state: Option<ElectronicsViewerState>,
+    pub archive_sec_state: Option<ArchiveSecurityState>,
+    pub font_state: Option<FontViewerState>,
+    pub office_state: Option<OfficeViewerState>,
     pub notebook_textures: std::collections::HashMap<String, TextureHandle>,
 }
 
@@ -219,6 +231,12 @@ impl UfoApp {
         let mut audio_player: Option<AudioPlayer> = None;
         let mut video_player: Option<VideoPlayer> = None;
         let mut binary_state: Option<BinaryViewerState> = None;
+        let mut data_state: Option<DataViewerState> = None;
+        let mut system_state: Option<SystemViewerState> = None;
+        let mut electronics_state: Option<ElectronicsViewerState> = None;
+        let mut archive_sec_state: Option<ArchiveSecurityState> = None;
+        let mut font_state: Option<FontViewerState> = None;
+        let mut office_state: Option<OfficeViewerState> = None;
         let (text_content, lines, enc, le) = match &format {
             FileFormat::Text { kind, .. } => {
                 let decoded = decode_bytes(&bytes, *kind);
@@ -293,6 +311,70 @@ impl UfoApp {
                 binary_state = Some(bs);
                 (None, Vec::new(), Some(info), Some("BINARY".to_string()))
             }
+            FileFormat::Data { kind, format_name } => {
+                let ds = DataViewerState::load(path, *kind, format_name.clone());
+                let info = if !ds.sheets.is_empty() {
+                    format!("{} SHEETS", ds.sheets.len())
+                } else if !ds.tensors.is_empty() {
+                    format!("{} TENSORS", ds.tensors.len())
+                } else if !ds.geo_points.is_empty() {
+                    format!("{} POINTS", ds.geo_points.len())
+                } else {
+                    "DATA".to_string()
+                };
+                data_state = Some(ds);
+                (None, Vec::new(), Some(info), Some(kind.short_badge().to_string()))
+            }
+            FileFormat::Font { format_name } => {
+                let fs = FontViewerState::load(path, format_name.clone());
+                let info = format!("{} GLYPHS", fs.num_glyphs);
+                font_state = Some(fs);
+                (None, Vec::new(), Some(info), Some("FONT".to_string()))
+            }
+            FileFormat::Office { kind, format_name } => {
+                let os = OfficeViewerState::load(path, *kind, format_name.clone());
+                let info = if !os.slides.is_empty() {
+                    format!("{} SLIDES", os.slides.len())
+                } else {
+                    format!("{} BLOCKS", os.blocks.len())
+                };
+                office_state = Some(os);
+                (None, Vec::new(), Some(info), Some(kind.short_badge().to_string()))
+            }
+            FileFormat::System { kind, format_name } => {
+                let ss = SystemViewerState::load(path, *kind, format_name.clone());
+                let info = if !ss.entries.is_empty() {
+                    format!("{} ENTRIES", ss.entries.len())
+                } else {
+                    format!("{} STRINGS", ss.strings.len())
+                };
+                system_state = Some(ss);
+                (None, Vec::new(), Some(info), Some(kind.short_badge().to_string()))
+            }
+            FileFormat::Electronics { kind, format_name } => {
+                let es = ElectronicsViewerState::load(path, *kind, format_name.clone());
+                let info = if !es.pcb_segments.is_empty() || !es.pcb_pads.is_empty() {
+                    format!("{} TRACES / {} PADS", es.pcb_segments.len(), es.pcb_pads.len())
+                } else if !es.vcd_signals.is_empty() {
+                    format!("{} SIGNALS", es.vcd_signals.len())
+                } else if !es.fw_blocks.is_empty() {
+                    format!("{} BLOCKS", es.fw_blocks.len())
+                } else {
+                    "ELECTRONICS".to_string()
+                };
+                electronics_state = Some(es);
+                (None, Vec::new(), Some(info), Some(kind.short_badge().to_string()))
+            }
+            FileFormat::ArchiveSecurity { kind, format_name } => {
+                let st = ArchiveSecurityState::load(path, *kind, format_name.clone());
+                let info = if !st.items.is_empty() {
+                    format!("{} ITEMS", st.items.len())
+                } else {
+                    kind.short_badge().to_string()
+                };
+                archive_sec_state = Some(st);
+                (None, Vec::new(), Some(info), Some(kind.short_badge().to_string()))
+            }
             FileFormat::UnsupportedPhase { .. } => (None, Vec::new(), None, None),
         };
 
@@ -331,6 +413,12 @@ impl UfoApp {
             audio_player,
             video_player,
             binary_state,
+            data_state,
+            system_state,
+            electronics_state,
+            archive_sec_state,
+            font_state,
+            office_state,
             notebook_textures: std::collections::HashMap::new(),
         });
         self.active_tab = Some(self.tabs.len() - 1);
@@ -1492,9 +1580,39 @@ impl eframe::App for UfoApp {
                                     doc,
                                     &mut tab.pdf_options,
                                     self.saved_feedback,
+                                    "PDF",
                                     &p,
                                 ) {
                                     request_resave = true;
+                                }
+                            } else if tab
+                                .office_state
+                                .as_ref()
+                                .map_or(false, |o| o.prefer_pdf_view && o.pdf_bridge.is_ready())
+                            {
+                                let ext_badge = tab
+                                    .metadata
+                                    .extension
+                                    .trim_start_matches('.')
+                                    .to_uppercase();
+                                let badge = if ext_badge.is_empty() {
+                                    "DOC"
+                                } else {
+                                    ext_badge.as_str()
+                                };
+                                if let Some(ref mut off) = tab.office_state {
+                                    if let Some(ref doc) = off.pdf_bridge.pdf {
+                                        if render_pdf_bottom_bar(
+                                            ui,
+                                            doc,
+                                            &mut off.pdf_bridge.pdf_opts,
+                                            self.saved_feedback,
+                                            badge,
+                                            &p,
+                                        ) {
+                                            request_resave = true;
+                                        }
+                                    }
                                 }
                             } else if let Some(ref model) = tab.model3d_data {
                                 let act = render_model3d_bottom_bar(
@@ -1972,20 +2090,22 @@ impl eframe::App for UfoApp {
                                             );
                                         } else if let Some(ref mut ap) = tab.audio_player {
                                             let _ = render_audio_viewer(ui, ap, &p);
-                                            if ap.path != tab.metadata.full_path {
-                                                if let Ok(b) = std::fs::read(&ap.path) {
-                                                    tab.metadata = FileMetadata::from_file(&ap.path, &b, None, Some("AUDIO"), None);
-                                                }
-                                            }
                                         } else if let Some(ref mut vp) = tab.video_player {
                                             render_video_viewer(ui, vp, is_fullscreen, &p);
-                                            if vp.path != tab.metadata.full_path {
-                                                if let Ok(b) = read_header_bytes(&vp.path, 65_536) {
-                                                    tab.metadata = FileMetadata::from_file(&vp.path, &b, None, Some("VIDEO"), None);
-                                                }
-                                            }
                                         } else if let Some(ref mut bin) = tab.binary_state {
                                             render_binary_viewer(ui, bin, &p);
+                                        } else if let Some(ref mut data) = tab.data_state {
+                                            render_data_viewer(ui, data, &self.theme_cfg, &p);
+                                        } else if let Some(ref mut font) = tab.font_state {
+                                            render_font_viewer(ui, font, &self.theme_cfg, &p);
+                                        } else if let Some(ref mut off) = tab.office_state {
+                                            render_office_viewer(ui, off, &self.theme_cfg, &p);
+                                        } else if let Some(ref mut sys) = tab.system_state {
+                                            render_system_viewer(ui, sys, &p);
+                                        } else if let Some(ref mut elec) = tab.electronics_state {
+                                            render_electronics_viewer(ui, elec, &p);
+                                        } else if let Some(ref mut arch) = tab.archive_sec_state {
+                                            render_archive_security_viewer(ui, arch, &p);
                                         } else {
                                             let act = render_document_body(
                                                 ui,
@@ -2002,6 +2122,7 @@ impl eframe::App for UfoApp {
                                                 pending_open_link = act.open_file;
                                             }
                                         }
+                                        sync_tab_media_path(tab);
                                     });
                                 }
                             }
@@ -2043,20 +2164,22 @@ impl eframe::App for UfoApp {
                                     );
                                 } else if let Some(ref mut ap) = tab.audio_player {
                                     let _ = render_audio_viewer(ui, ap, &p);
-                                    if ap.path != tab.metadata.full_path {
-                                        if let Ok(b) = std::fs::read(&ap.path) {
-                                            tab.metadata = FileMetadata::from_file(&ap.path, &b, None, Some("AUDIO"), None);
-                                        }
-                                    }
                                 } else if let Some(ref mut vp) = tab.video_player {
                                     render_video_viewer(ui, vp, is_fullscreen, &p);
-                                    if vp.path != tab.metadata.full_path {
-                                        if let Ok(b) = read_header_bytes(&vp.path, 65_536) {
-                                            tab.metadata = FileMetadata::from_file(&vp.path, &b, None, Some("VIDEO"), None);
-                                        }
-                                    }
                                 } else if let Some(ref mut bin) = tab.binary_state {
                                     render_binary_viewer(ui, bin, &p);
+                                } else if let Some(ref mut data) = tab.data_state {
+                                    render_data_viewer(ui, data, &self.theme_cfg, &p);
+                                } else if let Some(ref mut font) = tab.font_state {
+                                    render_font_viewer(ui, font, &self.theme_cfg, &p);
+                                } else if let Some(ref mut off) = tab.office_state {
+                                    render_office_viewer(ui, off, &self.theme_cfg, &p);
+                                } else if let Some(ref mut sys) = tab.system_state {
+                                    render_system_viewer(ui, sys, &p);
+                                } else if let Some(ref mut elec) = tab.electronics_state {
+                                    render_electronics_viewer(ui, elec, &p);
+                                } else if let Some(ref mut arch) = tab.archive_sec_state {
+                                    render_archive_security_viewer(ui, arch, &p);
                                 } else {
                                     let act = render_document_body(
                                         ui,
@@ -2071,6 +2194,7 @@ impl eframe::App for UfoApp {
                                     );
                                     pending_open_link = act.open_file;
                                 }
+                                sync_tab_media_path(tab);
                             });
                     }
                 } else {
@@ -2207,4 +2331,51 @@ pub fn load_window_icon() -> Option<egui::IconData> {
         width,
         height,
     })
+}
+
+fn sync_tab_media_path(tab: &mut OpenTab) {
+    let ap_new = tab
+        .audio_player
+        .as_ref()
+        .filter(|ap| ap.path != tab.metadata.full_path)
+        .map(|ap| ap.path.clone());
+    if let Some(new_path) = ap_new {
+        let new_ext = new_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let b = read_header_bytes(&new_path, 65_536).unwrap_or_default();
+        tab.format = detect_format(&new_path, &b);
+        if crate::detector::detect_video_extension(&new_ext).is_some() {
+            tab.metadata = FileMetadata::from_file(&new_path, &b, None, Some("VIDEO"), None);
+            tab.audio_player = None;
+            tab.video_player = Some(VideoPlayer::open_at(&new_path, None, false));
+        } else {
+            tab.metadata = FileMetadata::from_file(&new_path, &b, None, Some("AUDIO"), None);
+        }
+        return;
+    }
+
+    let vp_new = tab
+        .video_player
+        .as_ref()
+        .filter(|vp| vp.path != tab.metadata.full_path)
+        .map(|vp| vp.path.clone());
+    if let Some(new_path) = vp_new {
+        let new_ext = new_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let b = read_header_bytes(&new_path, 65_536).unwrap_or_default();
+        tab.format = detect_format(&new_path, &b);
+        if crate::detector::detect_audio_extension(&new_ext).is_some() {
+            tab.metadata = FileMetadata::from_file(&new_path, &b, None, Some("AUDIO"), None);
+            tab.video_player = None;
+            tab.audio_player = Some(AudioPlayer::open_at(&new_path, None, false));
+        } else {
+            tab.metadata = FileMetadata::from_file(&new_path, &b, None, Some("VIDEO"), None);
+        }
+    }
 }

@@ -345,7 +345,7 @@ impl VideoPlayer {
         });
 
         let (out_w, out_h) = compute_decode_dims(info.width, info.height);
-        let playlist = discover_sibling_playlist(path, is_video_path);
+        let playlist = discover_sibling_playlist(path, crate::detector::is_media_extension);
         let playlist_idx = playlist.iter().position(|p| p == path).unwrap_or(0);
 
         // Load sidecar .srt/.vtt subtitles first, else first embedded text subtitle track
@@ -429,7 +429,7 @@ impl VideoPlayer {
         let (ow, oh) = compute_decode_dims(self.info.width, self.info.height);
         self.out_w = ow;
         self.out_h = oh;
-        self.playlist = discover_sibling_playlist(new_path, is_video_path);
+        self.playlist = discover_sibling_playlist(new_path, crate::detector::is_media_extension);
         self.playlist_idx = self
             .playlist
             .iter()

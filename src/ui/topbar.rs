@@ -91,47 +91,74 @@ pub fn render_topbar(
         .show(ui, |ui| {
             // Row 1: Brand Logo + "UNIVERSAL FILE OPENER" + Draggable middle spacer + Right Controls
             let row_resp = ui.horizontal(|ui| {
-                // Clickable brand block (icon tinted with accent + "UNIVERSAL FILE OPENER" in display font)
-                let brand_resp = ui
-                    .horizontal(|ui| {
-                        if let Some(tex) = logo {
-                            let img = egui::Image::new(tex)
-                                .fit_to_exact_size(Vec2::new(30.0, 19.0))
-                                .tint(p.accent);
-                            ui.add(img);
-                            ui.add_space(8.0);
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new("UNIVERSAL FILE OPENER")
-                                    .font(display_font(14.0))
-                                    .color(p.accent_text),
-                            )
-                            .selectable(false),
-                        );
+                // Sleek framed brand pill (click to go home, hold & drag to move window!)
+                let brand_resp = egui::Frame::new()
+                    .fill(p.bg_surface)
+                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::symmetric(11, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            if let Some(tex) = logo {
+                                let img = egui::Image::new(tex)
+                                    .fit_to_exact_size(Vec2::new(24.0, 15.0))
+                                    .tint(p.accent);
+                                ui.add(img);
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new("UNIVERSAL FILE OPENER")
+                                        .font(display_font(12.5))
+                                        .color(p.accent_text),
+                                )
+                                .selectable(false),
+                            );
+                        });
                     })
                     .response
-                    .interact(Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                track_tooltip(&brand_resp, "RETURN TO HOME");
+                    .interact(Sense::click_and_drag())
+                    .on_hover_cursor(egui::CursorIcon::Grab);
+                track_tooltip(&brand_resp, "CLICK: HOME  ·  DRAG: MOVE WINDOW");
 
-                if brand_resp.clicked() {
+                if brand_resp.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                } else if brand_resp.double_clicked() {
+                    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                } else if brand_resp.clicked() {
                     actions.go_home = true;
                 }
 
                 if let Some(path) = active_path {
-                    ui.add_space(10.0);
-                    let display_path = truncate_path(path, 44);
-                    let path_resp = ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(format!("//  {}", display_path.to_uppercase()))
-                                .monospace()
-                                .size(11.0)
-                                .color(p.text_secondary),
-                        )
-                        .selectable(false),
-                    );
+                    ui.add_space(6.0);
+                    let display_path = truncate_path(path, 42);
+                    let path_resp = egui::Frame::new()
+                        .fill(p.bg_surface_alt)
+                        .stroke(Stroke::new(1.0, p.border_subtle))
+                        .corner_radius(CornerRadius::same(13))
+                        .inner_margin(Margin::symmetric(10, 4))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(display_path.to_uppercase())
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(p.text_secondary),
+                                )
+                                .selectable(false),
+                            );
+                        })
+                        .response
+                        .interact(Sense::click_and_drag())
+                        .on_hover_cursor(egui::CursorIcon::Grab);
                     track_tooltip(&path_resp, path);
+                    if path_resp.drag_started_by(egui::PointerButton::Primary) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    } else if path_resp.double_clicked() {
+                        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                    }
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -167,6 +194,52 @@ pub fn render_topbar(
                         actions.toggle_color_picker = true;
                     }
 
+                    // Tab overflow scroll arrows (< and >) appear right beside THEME ONLY when tabs exceed available width
+                    let scroll_id_ref = egui::Id::new("ufo_tab_strip_scroll");
+                    let tabs_overflow = !tabs.is_empty()
+                        && ui
+                            .ctx()
+                            .data(|d| d.get_temp::<bool>(scroll_id_ref.with("overflow")))
+                            .unwrap_or(false);
+                    if tabs_overflow {
+                        let cur_off = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<f32>(scroll_id_ref.with("off")))
+                            .unwrap_or(0.0);
+                        let max_off = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<f32>(scroll_id_ref.with("max_off")))
+                            .unwrap_or(0.0);
+                        let r_next = pill_button(
+                            ui,
+                            egui_phosphor::regular::CARET_RIGHT,
+                            false,
+                            p,
+                        );
+                        track_tooltip(&r_next, "SCROLL TABS RIGHT");
+                        if r_next.clicked() {
+                            let next = (cur_off + 220.0).min(max_off.max(0.0));
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(scroll_id_ref.with("pending_off"), next);
+                            });
+                            ui.ctx().request_repaint();
+                        }
+                        let r_prev = pill_button(
+                            ui,
+                            egui_phosphor::regular::CARET_LEFT,
+                            false,
+                            p,
+                        );
+                        track_tooltip(&r_prev, "SCROLL TABS LEFT");
+                        if r_prev.clicked() {
+                            let prev = (cur_off - 220.0).max(0.0);
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(scroll_id_ref.with("pending_off"), prev);
+                            });
+                            ui.ctx().request_repaint();
+                        }
+                    }
+
                     // Remaining middle header space acts as a native frameless window drag handle
                     let drag_w = ui.available_width().max(16.0);
                     let (_, drag_resp) =
@@ -196,10 +269,10 @@ pub fn render_topbar(
                 let split_count = tabs.iter().filter(|t| t.in_split_group).count();
                 ui.add_space(10.0);
 
-                // Reserve exact right space for pinned '+' and optional 'UNGROUP (N)' buttons
-                let pinned_w = if split_count >= 2 { 156.0 } else { 42.0 };
+                // Reserve right space only for optional 'UNGROUP (N)' button ('+' now lives inline right after the last tab!)
+                let pinned_w = if split_count >= 2 { 122.0 } else { 0.0 };
                 let total_row_w = ui.available_width();
-                let scroll_w = (total_row_w - pinned_w - 8.0).max(80.0);
+                let scroll_w = (total_row_w - pinned_w - if pinned_w > 0.0 { 8.0 } else { 0.0 }).max(80.0);
 
                 ui.horizontal(|ui| {
                     // Left/middle: horizontal scrollable strip with mouse-wheel horizontal scroll
@@ -227,7 +300,18 @@ pub fn render_topbar(
                                     egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
                                 )
                                 .auto_shrink([false, true]);
-                            if scroll_delta_x.abs() > 0.1 {
+                            let pending_off: Option<f32> = ui
+                                .ctx()
+                                .data_mut(|d| {
+                                    let v = d.get_temp::<f32>(scroll_id.with("pending_off"));
+                                    if v.is_some() {
+                                        d.remove::<f32>(scroll_id.with("pending_off"));
+                                    }
+                                    v
+                                });
+                            if let Some(target_off) = pending_off {
+                                sa = sa.horizontal_scroll_offset(target_off.max(0.0));
+                            } else if scroll_delta_x.abs() > 0.1 {
                                 let cur_off = ui
                                     .ctx()
                                     .data(|d| d.get_temp::<f32>(scroll_id.with("off")))
@@ -496,6 +580,12 @@ pub fn render_topbar(
                                             });
                                         tab_rects.push(frame_resp.response.rect);
                                     }
+                                    // '+' button sits inline immediately after the last tab!
+                                    let plus_resp = pill_button(ui, egui_phosphor::regular::PLUS, false, p);
+                                    track_tooltip(&plus_resp, "OPEN FILE (CTRL+O)");
+                                    if plus_resp.clicked() {
+                                        actions.open_new_file = true;
+                                    }
                                 });
                             });
 
@@ -598,15 +688,19 @@ pub fn render_topbar(
                                 }
                             }
 
+                            let max_off = (out.content_size.x - scroll_w).max(0.0);
+                            let overflows = out.content_size.x > scroll_w + 2.0;
                             ui.ctx().data_mut(|d| {
                                 d.insert_temp(scroll_id.with("off"), out.state.offset.x);
+                                d.insert_temp(scroll_id.with("max_off"), max_off);
+                                d.insert_temp(scroll_id.with("overflow"), overflows);
                             });
                         },
                     );
 
-                    // Right-pinned controls: always visible regardless of tab count or sidebar state
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if split_count >= 2 {
+                    // Optional right-pinned UNGROUP button when split view is active
+                    if split_count >= 2 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let ungroup_lbl = format!(
                                 "{} UNGROUP ({})",
                                 egui_phosphor::regular::LINK_BREAK,
@@ -617,14 +711,8 @@ pub fn render_topbar(
                             if ug_resp.clicked() {
                                 actions.ungroup_all = true;
                             }
-                        }
-
-                        let plus_resp = pill_button(ui, egui_phosphor::regular::PLUS, false, p);
-                        track_tooltip(&plus_resp, "OPEN FILE (CTRL+O)");
-                        if plus_resp.clicked() {
-                            actions.open_new_file = true;
-                        }
-                    });
+                        });
+                    }
                 });
             }
         });
@@ -716,17 +804,17 @@ fn unified_theme_pill(
         Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
-    // Two swatch dots (Major + Minor)
+    // Two swatch dots (Major + Minor) + Sun/Moon icon right beside them + "THEME"
     let c1 = Pos2::new(rect.left() + 14.0, rect.center().y);
-    let c2 = Pos2::new(rect.left() + 26.0, rect.center().y);
+    let c2 = Pos2::new(rect.left() + 25.0, rect.center().y);
     ui.painter().circle_filled(c1, 5.0, major);
     ui.painter().circle_stroke(c1, 5.0, Stroke::new(1.0, fg));
     ui.painter().circle_filled(c2, 5.0, minor);
     ui.painter().circle_stroke(c2, 5.0, Stroke::new(1.0, fg));
     ui.painter().text(
-        Pos2::new(rect.left() + 36.0, rect.center().y),
+        Pos2::new(rect.left() + 35.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
-        format!("THEME {}", mode_icon),
+        format!("{} THEME", mode_icon),
         egui::FontId::proportional(11.0),
         fg,
     );
@@ -751,13 +839,75 @@ pub fn render_color_picker_window(
         return (false, false);
     }
 
-    egui::Window::new(format!("{} THEME & FONTS", egui_phosphor::regular::PALETTE))
-        .open(open)
+    let mut close_clicked = false;
+    let win_frame = egui::Frame::NONE
+        .fill(p.bg_surface)
+        .stroke(Stroke::new(1.2, p.border_strong))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(0));
+
+    egui::Window::new("ufo_theme_fonts_window")
+        .title_bar(false)
+        .frame(win_frame)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-324.0, 56.0))
         .show(ctx, |ui| {
-            ui.set_width(304.0);
+            let total_win_w = 620.0;
+            ui.set_min_width(total_win_w);
+            ui.set_max_width(total_win_w);
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            // Custom full-bleed themed header bar (exact width = total_win_w, zero inner border artifact)
+            let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(total_win_w, 36.0), Sense::hover());
+            ui.painter().rect_filled(
+                hdr_rect,
+                CornerRadius {
+                    nw: 13,
+                    ne: 13,
+                    sw: 0,
+                    se: 0,
+                },
+                p.bg_surface_alt,
+            );
+            ui.painter().line_segment(
+                [Pos2::new(hdr_rect.left(), hdr_rect.bottom()), Pos2::new(hdr_rect.right(), hdr_rect.bottom())],
+                Stroke::new(1.0, p.border_subtle),
+            );
+            ui.painter().text(
+                Pos2::new(hdr_rect.left() + 14.0, hdr_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                format!("{}  THEME & FONTS", egui_phosphor::regular::PALETTE),
+                egui::FontId::proportional(12.0),
+                p.accent,
+            );
+            let close_rect = Rect::from_center_size(
+                Pos2::new(hdr_rect.right() - 18.0, hdr_rect.center().y),
+                Vec2::splat(24.0),
+            );
+            let close_r = ui.interact(close_rect, ui.id().with("ufo_theme_close"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if close_r.hovered() {
+                ui.painter().circle_filled(close_rect.center(), 10.0, p.bg_surface);
+            }
+            ui.painter().text(
+                close_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                egui_phosphor::regular::X,
+                egui::FontId::proportional(13.0),
+                p.text_primary,
+            );
+            if close_r.clicked() {
+                close_clicked = true;
+            }
+
+            ui.spacing_mut().item_spacing.y = 4.0;
+            egui::Frame::NONE
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(276.0);
 
             // Row 1: Dark / Light Mode
             ui.horizontal(|ui| {
@@ -882,11 +1032,13 @@ pub fn render_color_picker_window(
                 });
             });
 
-            // ── Typography Section: Display / Body / Coding installed system fonts ──
-            ui.add_space(12.0);
-            let (sep_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-            ui.painter().rect_filled(sep_r, CornerRadius::ZERO, p.border_subtle);
-            ui.add_space(8.0);
+                });
+                ui.add_space(10.0);
+                let (vsep, _) = ui.allocate_exact_size(Vec2::new(1.0, 396.0), Sense::hover());
+                ui.painter().rect_filled(vsep, CornerRadius::ZERO, p.border_subtle);
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.set_width(268.0);
 
             ui.label(
                 egui::RichText::new("TYPOGRAPHY (INSTALLED SYSTEM FONTS)")
@@ -936,7 +1088,7 @@ pub fn render_color_picker_window(
             });
 
             ui.add_space(4.0);
-            styled_text_input(ui, font_search, "Search installed fonts...", ui.available_width(), false, p);
+            crate::theme::pill_search_bar(ui, font_search, "Search installed fonts...", ui.available_width(), false, p);
             ui.add_space(4.0);
 
             let fq = font_search.trim().to_ascii_lowercase();
@@ -956,7 +1108,7 @@ pub fn render_color_picker_window(
                     } else {
                         egui::ScrollArea::vertical()
                             .id_salt("ufo_sys_font_list")
-                            .max_height(132.0)
+                            .max_height(288.0)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 let mut shown = 0usize;
@@ -996,7 +1148,14 @@ pub fn render_color_picker_window(
                             });
                     }
                 });
+                });
+            });
+            });
         });
+
+    if close_clicked {
+        *open = false;
+    }
 
     (changed, fonts_changed)
 }
@@ -1037,11 +1196,11 @@ pub fn render_bottom_bar(
                         .color(p.accent_text)
                         .strong(),
                     );
-                    let resp = styled_text_input(
+                    let resp = crate::theme::pill_search_bar(
                         ui,
                         &mut opts.search_query,
                         "Search text in document...",
-                        280.0,
+                        290.0,
                         false,
                         p,
                     );
@@ -1069,16 +1228,23 @@ pub fn render_bottom_bar(
                 ui.add_space(6.0);
             }
 
+            let is_text_file = matches!(format, FileFormat::Text { .. });
             ui.horizontal(|ui| {
-                badge_pill(
-                    ui,
-                    &format!("{} LINES", format_number(meta.line_count)),
-                    p,
-                );
-                badge_pill(ui, &meta.encoding.to_uppercase(), p);
-                badge_pill(ui, &meta.line_endings, p);
-                if let FileFormat::Text { kind, .. } = format {
-                    badge_pill(ui, kind.short_badge(), p);
+                if is_text_file {
+                    badge_pill(
+                        ui,
+                        &format!("{} LINES", format_number(meta.line_count)),
+                        p,
+                    );
+                    badge_pill(ui, &meta.encoding.to_uppercase(), p);
+                    badge_pill(ui, &meta.line_endings, p);
+                    if let FileFormat::Text { kind, .. } = format {
+                        badge_pill(ui, kind.short_badge(), p);
+                    }
+                } else {
+                    badge_pill(ui, &format.language_label(), p);
+                    badge_pill(ui, &meta.encoding.to_uppercase(), p);
+                    badge_pill(ui, &meta.size_human, p);
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1093,43 +1259,45 @@ pub fn render_bottom_bar(
                         resave_clicked = true;
                     }
 
-                    let copy_label = if *copied_feedback > 0.0 {
-                        format!("{} COPIED", egui_phosphor::regular::CHECK)
-                    } else {
-                        format!("{} COPY", egui_phosphor::regular::COPY)
-                    };
-                    let r = pill_button(ui, &copy_label, *copied_feedback > 0.0, p);
-                    track_tooltip(&r, "COPY ALL TEXT TO CLIPBOARD");
-                    if r.clicked() {
-                        if let Some(txt) = text_content {
-                            ui.ctx().copy_text(txt.to_string());
-                            *copied_feedback = 1.6;
+                    if is_text_file {
+                        let copy_label = if *copied_feedback > 0.0 {
+                            format!("{} COPIED", egui_phosphor::regular::CHECK)
+                        } else {
+                            format!("{} COPY", egui_phosphor::regular::COPY)
+                        };
+                        let r = pill_button(ui, &copy_label, *copied_feedback > 0.0, p);
+                        track_tooltip(&r, "COPY ALL TEXT TO CLIPBOARD");
+                        if r.clicked() {
+                            if let Some(txt) = text_content {
+                                ui.ctx().copy_text(txt.to_string());
+                                *copied_feedback = 1.6;
+                            }
                         }
-                    }
 
-                    let find_label = format!("{} FIND", egui_phosphor::regular::MAGNIFYING_GLASS);
-                    let r = pill_button(ui, &find_label, *search_open, p);
-                    track_tooltip(&r, "SEARCH IN FILE (CTRL+F)");
-                    if r.clicked() {
-                        *search_open = !*search_open;
-                        if *search_open {
-                            *focus_search = true;
+                        let find_label = format!("{} FIND", egui_phosphor::regular::MAGNIFYING_GLASS);
+                        let r = pill_button(ui, &find_label, *search_open, p);
+                        track_tooltip(&r, "SEARCH IN FILE (CTRL+F)");
+                        if r.clicked() {
+                            *search_open = !*search_open;
+                            if *search_open {
+                                *focus_search = true;
+                            }
                         }
-                    }
 
-                    let r_up = pill_button(ui, "A+", false, p);
-                    track_tooltip(&r_up, "INCREASE FONT SIZE");
-                    if r_up.clicked() {
-                        opts.font_size = (opts.font_size + 1.5).min(28.0);
-                    }
-                    let r_dn = pill_button(ui, "A-", false, p);
-                    track_tooltip(&r_dn, "DECREASE FONT SIZE");
-                    if r_dn.clicked() {
-                        opts.font_size = (opts.font_size - 1.5).max(10.0);
-                    }
+                        let r_up = pill_button(ui, "A+", false, p);
+                        track_tooltip(&r_up, "INCREASE FONT SIZE");
+                        if r_up.clicked() {
+                            opts.font_size = (opts.font_size + 1.5).min(28.0);
+                        }
+                        let r_dn = pill_button(ui, "A-", false, p);
+                        track_tooltip(&r_dn, "DECREASE FONT SIZE");
+                        if r_dn.clicked() {
+                            opts.font_size = (opts.font_size - 1.5).max(10.0);
+                        }
 
-                    let wrap_resp = pill_toggle(ui, "WRAP", &mut opts.wrap, p);
-                    track_tooltip(&wrap_resp, if opts.wrap { "WORD WRAP: ON" } else { "WORD WRAP: OFF" });
+                        let wrap_resp = pill_toggle(ui, "WRAP", &mut opts.wrap, p);
+                        track_tooltip(&wrap_resp, if opts.wrap { "WORD WRAP: ON" } else { "WORD WRAP: OFF" });
+                    }
 
                     if let FileFormat::Text { kind, .. } = format {
                         if kind.has_rich_view() {
@@ -1326,6 +1494,7 @@ pub fn render_pdf_bottom_bar(
     doc: &LoadedPdf,
     opts: &mut PdfViewOptions,
     saved_feedback: f32,
+    doc_badge: &str,
     p: &Palette,
 ) -> bool {
     let mut resave_clicked = false;
@@ -1345,7 +1514,7 @@ pub fn render_pdf_bottom_bar(
                     &format!("PAGE {} / {}", opts.current_page + 1, doc.page_count.max(1)),
                     p,
                 );
-                badge_pill(ui, "PDF", p);
+                badge_pill(ui, doc_badge, p);
                 badge_pill(ui, &format!("{:.0}%", opts.zoom * 100.0), p);
                 if opts.filter != PdfColorFilter::Original {
                     badge_pill(ui, opts.filter.label(), p);

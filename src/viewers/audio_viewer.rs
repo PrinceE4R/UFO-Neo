@@ -163,7 +163,7 @@ impl AudioPlayer {
     pub fn open_at(path: &Path, seek_secs: Option<f64>, start_paused: bool) -> Self {
         let info = probe_media(path).unwrap_or_default();
         let cover_rgba = extract_embedded_cover_art(path);
-        let playlist = discover_sibling_playlist(path, is_audio_path);
+        let playlist = discover_sibling_playlist(path, crate::detector::is_media_extension);
         let playlist_idx = playlist.iter().position(|p| p == path).unwrap_or(0);
 
         let (_stream, stream_handle, init_err) = match OutputStream::try_default() {
@@ -218,7 +218,7 @@ impl AudioPlayer {
         self.info = probe_media(new_path).unwrap_or_default();
         self.cover_rgba = extract_embedded_cover_art(new_path);
         self.cover_tex = None;
-        self.playlist = discover_sibling_playlist(new_path, is_audio_path);
+        self.playlist = discover_sibling_playlist(new_path, crate::detector::is_media_extension);
         self.playlist_idx = self
             .playlist
             .iter()
@@ -784,6 +784,14 @@ pub fn render_audio_viewer(
             player.scrub_preview_secs = None;
             player.seek_to(new_frac as f64 * dur);
         }
+    }
+
+    if let Some(hpos) = scrub_resp.hover_pos() {
+        let hf = ((hpos.x - scrub_rect.left()) / scrub_rect.width().max(1.0)).clamp(0.0, 1.0);
+        let hover_tc = format_timecode(hf as f64 * dur);
+        crate::spring::track_tooltip(&scrub_resp, &format!("SEEK TO {}", hover_tc));
+    } else {
+        crate::spring::track_tooltip(&scrub_resp, "CLICK OR DRAG TO SEEK");
     }
 
     let shown_secs = player.scrub_preview_secs.unwrap_or(player.position_secs);

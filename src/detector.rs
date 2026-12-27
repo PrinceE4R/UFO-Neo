@@ -461,6 +461,131 @@ impl BinaryKind {
     }
 }
 
+
+/// Section 12: Spreadsheets, Databases & Scientific/ML Data (Phase 9)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataKind {
+    Spreadsheet,
+    Database,
+    MlModel,
+    Geospatial,
+    Scientific,
+}
+
+impl DataKind {
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::Spreadsheet => "SHEET",
+            Self::Database => "DB",
+            Self::MlModel => "ML/DATA",
+            Self::Geospatial => "GEO",
+            Self::Scientific => "SCI",
+        }
+    }
+}
+
+/// Section 14: Office, Presentations & Publishing (Phase 9)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfficeKind {
+    PowerPoint,
+    OdpPresentation,
+    WordDoc,
+    OdtDoc,
+    Epub,
+    Xps,
+    Idml,
+    Publisher,
+    Keynote,
+}
+
+impl OfficeKind {
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::PowerPoint => "PPTX",
+            Self::OdpPresentation => "ODP",
+            Self::WordDoc => "DOCX",
+            Self::OdtDoc => "ODT",
+            Self::Epub => "EPUB",
+            Self::Xps => "XPS",
+            Self::Idml => "IDML",
+            Self::Publisher => "PUB",
+            Self::Keynote => "KEY",
+        }
+    }
+}
+
+/// Section 15 & 16 Operating System, Windows, Linux, Firmware & Disk Image formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemKind {
+    WindowsSystem,
+    DiskImage,
+    Firmware,
+    LinuxSystem,
+    MiscBinary,
+}
+
+impl SystemKind {
+    pub fn short_badge(&self) -> &'static str {
+        match self {
+            Self::WindowsSystem => "WIN",
+            Self::DiskImage => "DISK",
+            Self::Firmware => "FW",
+            Self::LinuxSystem => "SYS",
+            Self::MiscBinary => "MISC",
+        }
+    }
+}
+
+/// Section 18 Electronics, PCB, Waveform & Embedded Systems formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElectronicsKind {
+    Gerber,
+    Drill,
+    Waveform,
+    Firmware,
+    PcbCad,
+    Spice,
+    NetlistBom,
+}
+
+impl ElectronicsKind {
+    pub fn short_badge(&self) -> &'static str {
+        match self {
+            Self::Gerber => "GERBER",
+            Self::Drill => "DRILL",
+            Self::Waveform => "WAVE",
+            Self::Firmware => "HEX/UF2",
+            Self::PcbCad => "PCB",
+            Self::Spice => "SPICE",
+            Self::NetlistBom => "NET/BOM",
+        }
+    }
+}
+
+/// Sections 17, 20 & 21 Archives, Compression, Networking, Security, Certificates & Mobile Dev Packages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveSecurityKind {
+    Archive,
+    PacketCapture,
+    Torrent,
+    CertificateKey,
+    VaultEncrypted,
+    MobilePkg,
+}
+
+impl ArchiveSecurityKind {
+    pub fn short_badge(&self) -> &'static str {
+        match self {
+            Self::Archive => "ARCHIVE",
+            Self::PacketCapture => "PCAP",
+            Self::Torrent => "TORRENT",
+            Self::CertificateKey => "CERT/KEY",
+            Self::VaultEncrypted => "VAULT",
+            Self::MobilePkg => "MOBILE",
+        }
+    }
+}
+
 /// High-level format classification across the UFO-Neo roadmap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileFormat {
@@ -489,6 +614,29 @@ pub enum FileFormat {
         kind: BinaryKind,
         format_name: String,
     },
+    Data {
+        kind: DataKind,
+        format_name: String,
+    },
+    Font {
+        format_name: String,
+    },
+    Office {
+        kind: OfficeKind,
+        format_name: String,
+    },
+    System {
+        kind: SystemKind,
+        format_name: String,
+    },
+    Electronics {
+        kind: ElectronicsKind,
+        format_name: String,
+    },
+    ArchiveSecurity {
+        kind: ArchiveSecurityKind,
+        format_name: String,
+    },
     UnsupportedPhase {
         category: &'static str,
         format_name: String,
@@ -511,6 +659,12 @@ impl FileFormat {
             Self::Audio { format_name, .. } => format!("{}{}", format_name.to_uppercase(), ext_upper),
             Self::Video { format_name, .. } => format!("{}{}", format_name.to_uppercase(), ext_upper),
             Self::Binary { format_name, .. } => format!("{}{}", format_name.to_uppercase(), ext_upper),
+            Self::Data { format_name, .. } => format!("{}{}", format_name.to_uppercase(), ext_upper),
+            Self::Font { format_name } => format!("{}{}", format_name.to_uppercase(), ext_upper),
+            Self::Office { format_name, .. } => format!("{}{}", format_name.to_uppercase(), ext_upper),
+            Self::System { format_name, .. } => format!("{}{}", format_name.to_uppercase(), ext_upper),
+            Self::Electronics { format_name, .. } => format!("{}{}", format_name.to_uppercase(), ext_upper),
+            Self::ArchiveSecurity { format_name, .. } => format!("{}{}", format_name.to_uppercase(), ext_upper),
             Self::UnsupportedPhase { format_name, .. } => {
                 format!("{}{}", format_name.to_uppercase(), ext_upper)
             }
@@ -526,6 +680,12 @@ impl FileFormat {
             Self::Audio { kind, .. } => kind.short_badge().to_string(),
             Self::Video { kind, .. } => kind.short_badge().to_string(),
             Self::Binary { kind, .. } => kind.short_badge().to_string(),
+            Self::Data { kind, .. } => kind.short_badge().to_string(),
+            Self::Font { .. } => "FONT".to_string(),
+            Self::Office { kind, .. } => kind.short_badge().to_string(),
+            Self::System { kind, .. } => kind.short_badge().to_string(),
+            Self::Electronics { kind, .. } => kind.short_badge().to_string(),
+            Self::ArchiveSecurity { kind, .. } => kind.short_badge().to_string(),
             Self::UnsupportedPhase { category, .. } => category.to_uppercase(),
         }
     }
@@ -615,6 +775,41 @@ pub fn detect_format(path: &Path, bytes: &[u8]) -> FileFormat {
     // 3g. Section 10 Compiled Code, Libraries, Bytecode & Packages (Phase 8)
     if let Some(bin_fmt) = detect_binary_extension(&ext) {
         return bin_fmt;
+    }
+
+    // 3h. Section 12 Spreadsheets, Databases & Scientific/ML Data (Phase 9)
+    if let Some(data_fmt) = detect_data_extension(&ext) {
+        return data_fmt;
+    }
+
+    // 3i. Section 13 Fonts & Typography (Phase 9)
+    if let Some(font_fmt) = detect_font_extension(&ext) {
+        return font_fmt;
+    }
+
+    // 3j. Section 14 Office, Presentations & Publishing (Phase 9)
+    if let Some(off_fmt) = detect_office_extension(&ext) {
+        return off_fmt;
+    }
+
+    // 3k. Section 18 Electronics, PCB, Waveform & Embedded Systems (Phase 10)
+    if let Some(elec_fmt) = detect_electronics_extension(&ext) {
+        return elec_fmt;
+    }
+
+    // 3k2. Sections 17, 20, 21 & 22 Archives, Security, Mobile Dev & Dev Tooling (Phase 11)
+    if let Some(as_fmt) = detect_archive_security_mobile_dev(&ext, filename, bytes) {
+        return as_fmt;
+    }
+
+    // 3l. Sections 15 & 16 Operating System, Windows, Linux, Firmware & Disk Images (Phase 10)
+    if let Some(sys_fmt) = detect_system_extension(&ext, filename, bytes) {
+        return sys_fmt;
+    }
+
+    // 3m. Section 23 Generic & Miscellaneous Files (Phase 10 — smart text vs binary routing)
+    if let Some(misc_fmt) = detect_misc_extension(&ext, bytes) {
+        return misc_fmt;
     }
 
     // 4. Common source code, config, subtitle & structured text formats.
@@ -954,15 +1149,39 @@ fn detect_by_magic_bytes(bytes: &[u8], ext: &str) -> Option<FileFormat> {
         ) {
             return Some(binary(BinaryKind::PackageArchive, "Compiled Package Archive"));
         }
+        match ext {
+            "docx" | "docm" | "dotx" | "dotm" => {
+                return Some(office(OfficeKind::WordDoc, "Microsoft Word Document (OOXML)"));
+            }
+            "odt" => return Some(office(OfficeKind::OdtDoc, "OpenDocument Text (ODT)")),
+            "xlsx" | "xlsm" | "xltx" | "xltm" => {
+                return Some(data(DataKind::Spreadsheet, "Microsoft Excel Workbook (OOXML)"));
+            }
+            "ods" | "ots" => {
+                return Some(data(DataKind::Spreadsheet, "OpenDocument Spreadsheet (ODS)"));
+            }
+            "numbers" => {
+                return Some(data(DataKind::Spreadsheet, "Apple Numbers Spreadsheet"));
+            }
+            "pptx" | "pptm" | "ppsx" | "potx" => {
+                return Some(office(OfficeKind::PowerPoint, "Microsoft PowerPoint Presentation"));
+            }
+            "odp" | "otp" => {
+                return Some(office(OfficeKind::OdpPresentation, "OpenDocument Presentation (ODP)"));
+            }
+            "key" => return Some(office(OfficeKind::Keynote, "Apple Keynote Presentation")),
+            "pages" => return Some(office(OfficeKind::WordDoc, "Apple Pages Document")),
+            "epub" => return Some(office(OfficeKind::Epub, "EPUB E-Book")),
+            "xps" | "oxps" => return Some(office(OfficeKind::Xps, "OpenXPS Document")),
+            "idml" => return Some(office(OfficeKind::Idml, "Adobe InDesign Markup (IDML)")),
+            "kmz" => return Some(data(DataKind::Geospatial, "Compressed KML (KMZ)")),
+            "npz" => return Some(data(DataKind::MlModel, "NumPy Compressed Archive (NPZ)")),
+            _ => {}
+        }
         let (cat, name, phase) = match ext {
-            "docx" | "docm" | "dotx" | "dotm" => ("Document", "Microsoft Word (OOXML)", "Phase 3 (Rich Binary Documents)"),
-            "odt" | "ods" | "odp" => ("Document", "OpenDocument Container", "Phase 3 (Rich Binary Documents)"),
-            "xlsx" | "xlsm" => ("Spreadsheet", "Microsoft Excel (OOXML)", "Phase 4 (Spreadsheets & Data)"),
-            "pptx" | "pptm" => ("Presentation", "Microsoft PowerPoint", "Phase 4 (Office & Presentations)"),
-            "epub" => ("E-Book", "EPUB E-Book", "Phase 3 (Rich Binary Documents)"),
-            "cbz" => ("Comic", "Comic Book ZIP", "Phase 3 (Comics & Archives)"),
-            "3mf" => ("3D / CAD", "3D Manufacturing Format", "Phase 4 (3D & CAD)"),
-            _ => ("Archive", "ZIP Archive", "Phase 4 (Archives & Packages)"),
+            "cbz" => ("Comic", "Comic Book ZIP", "Phase 10 (Comics & Archives)"),
+            "3mf" => ("3D / CAD", "3D Manufacturing Format", "Phase 10 (CAD & Archives)"),
+            _ => ("Archive", "ZIP Archive", "Phase 10 (Archives & Packages)"),
         };
         return Some(FileFormat::UnsupportedPhase {
             category: cat,
@@ -1063,11 +1282,37 @@ fn detect_by_magic_bytes(bytes: &[u8], ext: &str) -> Option<FileFormat> {
         return Some(video(VideoKind::Flv, "Flash Video (FLV)"));
     }
     if bytes.starts_with(b"SQLite format 3\0") {
-        return Some(FileFormat::UnsupportedPhase {
-            category: "Database",
-            format_name: "SQLite 3 Database".into(),
-            planned_phase: "Phase 4 (Spreadsheets & Data)",
-        });
+        return Some(data(DataKind::Database, "SQLite 3 Database"));
+    }
+    if bytes.starts_with(b"PAR1") {
+        return Some(data(DataKind::MlModel, "Apache Parquet Columnar Data"));
+    }
+    if bytes.starts_with(b"\x89HDF\r\n\x1a\n") {
+        return Some(data(DataKind::Scientific, "HDF5 Hierarchical Data"));
+    }
+    if bytes.starts_with(b"GGUF") {
+        return Some(data(DataKind::MlModel, "GGUF Quantized ML Model"));
+    }
+    if bytes.starts_with(b"\x93NUMPY") {
+        return Some(data(DataKind::MlModel, "NumPy Array (.npy)"));
+    }
+    if bytes.starts_with(b"SIMPLE  =") {
+        return Some(data(DataKind::Scientific, "FITS Astronomical Data"));
+    }
+    if bytes.starts_with(b"wOFF") {
+        return Some(font("WOFF 1.0 Web Font"));
+    }
+    if bytes.starts_with(b"wOF2") {
+        return Some(font("WOFF 2.0 Web Font"));
+    }
+    if bytes.starts_with(b"OTTO") {
+        return Some(font("OpenType Font (CFF)"));
+    }
+    if bytes.starts_with(b"ttcf") {
+        return Some(font("TrueType Font Collection"));
+    }
+    if bytes.starts_with(&[0x00, 0x01, 0x00, 0x00]) && matches!(ext, "ttf" | "otf") {
+        return Some(font("TrueType Font (TTF)"));
     }
     None
 }
@@ -1329,4 +1574,413 @@ pub fn detect_binary_extension(ext: &str) -> Option<FileFormat> {
         _ => return None,
     };
     Some(binary(kind, name))
+}
+
+fn data(kind: DataKind, format_name: &str) -> FileFormat {
+    FileFormat::Data {
+        kind,
+        format_name: format_name.into(),
+    }
+}
+
+fn font(format_name: &str) -> FileFormat {
+    FileFormat::Font {
+        format_name: format_name.into(),
+    }
+}
+
+fn office(kind: OfficeKind, format_name: &str) -> FileFormat {
+    FileFormat::Office {
+        kind,
+        format_name: format_name.into(),
+    }
+}
+
+pub fn detect_data_extension(ext: &str) -> Option<FileFormat> {
+    let (kind, name) = match ext {
+        // Spreadsheets & tabular
+        "xlsx" => (DataKind::Spreadsheet, "Microsoft Excel Workbook (XLSX)"),
+        "xlsm" => (DataKind::Spreadsheet, "Excel Macro-Enabled Workbook (XLSM)"),
+        "xltx" | "xltm" => (DataKind::Spreadsheet, "Excel Spreadsheet Template"),
+        "xls" => (DataKind::Spreadsheet, "Microsoft Excel Legacy (XLS)"),
+        "xlsb" => (DataKind::Spreadsheet, "Excel Binary Workbook (XLSB)"),
+        "ods" | "ots" | "fods" => (DataKind::Spreadsheet, "OpenDocument Spreadsheet (ODS)"),
+        "csv" => (DataKind::Spreadsheet, "Comma-Separated Values (CSV)"),
+        "tsv" => (DataKind::Spreadsheet, "Tab-Separated Values (TSV)"),
+        "dif" => (DataKind::Spreadsheet, "Data Interchange Format (DIF)"),
+        "slk" => (DataKind::Spreadsheet, "Symbolic Link Spreadsheet (SYLK)"),
+        "numbers" => (DataKind::Spreadsheet, "Apple Numbers Spreadsheet"),
+        "prn" => (DataKind::Spreadsheet, "Space-Delimited Table (PRN)"),
+        // Databases
+        "sqlite" | "sqlite3" | "db" | "db3" => (DataKind::Database, "SQLite 3 Database"),
+        "mdb" | "accdb" => (DataKind::Database, "Microsoft Access Database"),
+        "rdb" => (DataKind::Database, "Redis Snapshot Database (RDB)"),
+        "aof" => (DataKind::Database, "Redis Append-Only Log (AOF)"),
+        // ML / Columnar / Serialization
+        "safetensors" => (DataKind::MlModel, "SafeTensors Model Weights"),
+        "gguf" => (DataKind::MlModel, "GGUF Quantized ML Model"),
+        "ggml" => (DataKind::MlModel, "GGML Legacy ML Model"),
+        "npy" => (DataKind::MlModel, "NumPy Array (.npy)"),
+        "npz" => (DataKind::MlModel, "NumPy Compressed Archive (.npz)"),
+        "parquet" => (DataKind::MlModel, "Apache Parquet Columnar Data"),
+        "arrow" | "feather" => (DataKind::MlModel, "Apache Arrow / Feather Table"),
+        "avro" => (DataKind::MlModel, "Apache Avro Data Container"),
+        "bson" => (DataKind::MlModel, "Binary JSON (BSON)"),
+        "onnx" => (DataKind::MlModel, "ONNX Neural Network Model"),
+        "pt" | "pth" => (DataKind::MlModel, "PyTorch Model Checkpoint"),
+        "tflite" => (DataKind::MlModel, "TensorFlow Lite Model"),
+        "pkl" | "pickle" => (DataKind::MlModel, "Python Pickle Binary"),
+        // Scientific & Geospatial
+        "h5" | "hdf5" => (DataKind::Scientific, "HDF5 Hierarchical Data"),
+        "fits" | "fit" | "fts" => (DataKind::Scientific, "FITS Astronomical Data"),
+        "vtk" | "vtu" => (DataKind::Scientific, "VTK Scientific Visualization"),
+        "sdf" | "mol" | "cif" => (DataKind::Scientific, "Molecular / Crystallographic Data"),
+        "geojson" => (DataKind::Geospatial, "GeoJSON Spatial Data"),
+        "gpx" => (DataKind::Geospatial, "GPS Exchange Format (GPX)"),
+        "kml" => (DataKind::Geospatial, "Keyhole Markup Language (KML)"),
+        "kmz" => (DataKind::Geospatial, "Compressed KML (KMZ)"),
+        _ => return None,
+    };
+    Some(data(kind, name))
+}
+
+pub fn detect_font_extension(ext: &str) -> Option<FileFormat> {
+    let name = match ext {
+        "ttf" => "TrueType Font (TTF)",
+        "otf" => "OpenType Font (OTF)",
+        "woff" => "Web Open Font Format 1.0 (WOFF)",
+        "woff2" => "Web Open Font Format 2.0 (WOFF2)",
+        "ttc" | "otc" => "TrueType / OpenType Font Collection",
+        "fnt" | "fon" => "Windows Bitmap Font",
+        "sfd" => "FontForge Spline Font Database (SFD)",
+        "ufo" => "Unified Font Object (UFO)",
+        "designspace" => "OpenType Variable Designspace",
+        "pfb" | "pfa" => "PostScript Type 1 Font",
+        "afm" => "Adobe Font Metrics (AFM)",
+        "bdf" => "Glyph Bitmap Distribution Format (BDF)",
+        "pcf" => "X11 Portable Compiled Font (PCF)",
+        "eot" => "Embedded OpenType Font (EOT)",
+        _ => return None,
+    };
+    Some(font(name))
+}
+
+pub fn detect_office_extension(ext: &str) -> Option<FileFormat> {
+    let (kind, name) = match ext {
+        "pptx" => (OfficeKind::PowerPoint, "Microsoft PowerPoint Presentation (PPTX)"),
+        "pptm" => (OfficeKind::PowerPoint, "PowerPoint Macro-Enabled Deck (PPTM)"),
+        "ppsx" => (OfficeKind::PowerPoint, "PowerPoint Slide Show (PPSX)"),
+        "potx" => (OfficeKind::PowerPoint, "PowerPoint Template (POTX)"),
+        "ppt" | "pps" => (OfficeKind::PowerPoint, "Microsoft PowerPoint Legacy (PPT)"),
+        "odp" | "otp" => (OfficeKind::OdpPresentation, "OpenDocument Presentation (ODP)"),
+        "key" => (OfficeKind::Keynote, "Apple Keynote Presentation"),
+        "docx" => (OfficeKind::WordDoc, "Microsoft Word Document (DOCX)"),
+        "docm" => (OfficeKind::WordDoc, "Word Macro-Enabled Document (DOCM)"),
+        "dotx" | "dotm" => (OfficeKind::WordDoc, "Word Document Template"),
+        "doc" => (OfficeKind::WordDoc, "Microsoft Word Legacy (DOC)"),
+        "pages" => (OfficeKind::WordDoc, "Apple Pages Document"),
+        "wps" => (OfficeKind::WordDoc, "WPS / Microsoft Works Document"),
+        "odt" | "fodt" => (OfficeKind::OdtDoc, "OpenDocument Text (ODT)"),
+        "epub" => (OfficeKind::Epub, "EPUB E-Book"),
+        "xps" | "oxps" => (OfficeKind::Xps, "OpenXPS Document"),
+        "idml" | "indd" => (OfficeKind::Idml, "Adobe InDesign Document"),
+        "pub" => (OfficeKind::Publisher, "Microsoft Publisher Document"),
+        _ => return None,
+    };
+    Some(office(kind, name))
+}
+
+
+fn system_fmt(kind: SystemKind, format_name: &str) -> FileFormat {
+    FileFormat::System {
+        kind,
+        format_name: format_name.into(),
+    }
+}
+
+fn electronics_fmt(kind: ElectronicsKind, format_name: &str) -> FileFormat {
+    FileFormat::Electronics {
+        kind,
+        format_name: format_name.into(),
+    }
+}
+
+/// Section 18: Electronics, PCB, Waveform & Embedded Systems
+pub fn detect_electronics_extension(ext: &str) -> Option<FileFormat> {
+    let (kind, name) = match ext {
+        // Gerber PCB layers
+        "gerber" | "gbr" | "gbx" => (ElectronicsKind::Gerber, "Gerber PCB Artwork Layer"),
+        "gtl" => (ElectronicsKind::Gerber, "Gerber Top Copper Layer (GTL)"),
+        "gbl" => (ElectronicsKind::Gerber, "Gerber Bottom Copper Layer (GBL)"),
+        "gts" => (ElectronicsKind::Gerber, "Gerber Top Soldermask (GTS)"),
+        "gbs" => (ElectronicsKind::Gerber, "Gerber Bottom Soldermask (GBS)"),
+        "gto" => (ElectronicsKind::Gerber, "Gerber Top Silkscreen (GTO)"),
+        "gbo" => (ElectronicsKind::Gerber, "Gerber Bottom Silkscreen (GBO)"),
+        // Excellon Drill
+        "drl" | "xln" => (ElectronicsKind::Drill, "Excellon PCB Drill File"),
+        // Digital & Analog Waveforms
+        "vcd" => (ElectronicsKind::Waveform, "Value Change Dump Waveform (VCD)"),
+        "fst" => (ElectronicsKind::Waveform, "Fast Signal Trace Waveform (FST)"),
+        "wlf" => (ElectronicsKind::Waveform, "ModelSim Wave Log File (WLF)"),
+        "fsdb" => (ElectronicsKind::Waveform, "Fast Signal Database (FSDB)"),
+        "gtkw" => (ElectronicsKind::Waveform, "GTKWave Save Configuration"),
+        // Embedded Firmware & EEPROM
+        "hex" | "ihx" => (ElectronicsKind::Firmware, "Intel HEX Firmware Image"),
+        "uf2" => (ElectronicsKind::Firmware, "USB Flashing Format Firmware (UF2)"),
+        "dfu" => (ElectronicsKind::Firmware, "Device Firmware Upgrade Image (DFU)"),
+        "eep" | "eeprom" => (ElectronicsKind::Firmware, "EEPROM Memory Image"),
+        // KiCad / Eagle / Schematic / PCB CAD
+        "kicad_sch" => (ElectronicsKind::PcbCad, "KiCad Schematic"),
+        "kicad_pcb" => (ElectronicsKind::PcbCad, "KiCad PCB Layout"),
+        "kicad_pro" => (ElectronicsKind::PcbCad, "KiCad Project File"),
+        "kicad_mod" | "footprint" => (ElectronicsKind::PcbCad, "KiCad Footprint Module"),
+        "kicad_sym" | "sym" => (ElectronicsKind::PcbCad, "KiCad / Schematic Symbol Library"),
+        "kicad_wks" => (ElectronicsKind::PcbCad, "KiCad Drawing Sheet"),
+        "sch" => (ElectronicsKind::PcbCad, "Electronic Schematic (SCH)"),
+        "brd" | "pcb" => (ElectronicsKind::PcbCad, "PCB Board Layout"),
+        "ino" | "pde" => (ElectronicsKind::PcbCad, "Arduino / Processing Sketch"),
+        // SPICE & Circuit Simulation
+        "sp" | "cir" | "ckt" => (ElectronicsKind::Spice, "SPICE Circuit Netlist"),
+        "asc" => (ElectronicsKind::Spice, "LTspice Schematic (ASC)"),
+        "asy" => (ElectronicsKind::Spice, "LTspice Symbol (ASY)"),
+        "plt" => (ElectronicsKind::Spice, "LTspice Plot Settings (PLT)"),
+        "model" | "sub" => (ElectronicsKind::Spice, "SPICE Device Model / Subcircuit"),
+        // Netlists & BOM
+        "bom" => (ElectronicsKind::NetlistBom, "Bill of Materials (BOM)"),
+        "net" | "netlist" => (ElectronicsKind::NetlistBom, "Electronic Circuit Netlist"),
+        _ => return None,
+    };
+    Some(electronics_fmt(kind, name))
+}
+
+/// Sections 15 & 16: Operating System, Windows, Linux, Unix, Firmware & Disk Images
+pub fn detect_system_extension(ext: &str, filename: &str, bytes: &[u8]) -> Option<FileFormat> {
+    let fname_low = filename.to_ascii_lowercase();
+    if matches!(fname_low.as_str(), ".bashrc" | ".zshrc" | ".profile" | "bashrc" | "zshrc" | "profile") {
+        return Some(text(TextKind::SourceCode, "Shell Script"));
+    }
+
+    // Text-based OS config / unit / patch / registry files -> Syntax-highlighted Text Viewer
+    match ext {
+        "inf" | "ini" | "cfg" | "url" | "theme" | "wer" => {
+            return Some(text(TextKind::SourceCode, "INI / Config"));
+        }
+        "reg" => return Some(text(TextKind::SourceCode, "Windows Registry")),
+        "service" | "socket" | "timer" | "mount" | "target" | "desktop" => {
+            return Some(text(TextKind::SourceCode, "systemd / Desktop Entry"));
+        }
+        "patch" | "diff" => return Some(text(TextKind::SourceCode, "Diff / Patch")),
+        "ovf" => return Some(text(TextKind::SourceCode, "XML")),
+        "bashrc" | "zshrc" | "profile" => return Some(text(TextKind::SourceCode, "Shell Script")),
+        _ => {}
+    }
+
+    // Binary OS, Windows, Linux, Firmware & Disk Image files -> SystemViewerState
+    let (kind, name) = match ext {
+        // Section 15 Windows System
+        "sys" | "drv" => (SystemKind::WindowsSystem, "Windows Kernel / Device Driver"),
+        "dat" => {
+            if bytes.starts_with(b"regf") {
+                (SystemKind::WindowsSystem, "Windows Registry Hive (DAT)")
+            } else if looks_like_text(bytes) {
+                return Some(text(TextKind::PlainText, "Data Text (DAT)"));
+            } else {
+                (SystemKind::WindowsSystem, "Binary Data / Registry File (DAT)")
+            }
+        }
+        "msc" => (SystemKind::WindowsSystem, "Microsoft Management Console Snap-in"),
+        "cpl" => (SystemKind::WindowsSystem, "Windows Control Panel Applet"),
+        "lnk" => (SystemKind::WindowsSystem, "Windows Shell Link Shortcut (LNK)"),
+        "cab" => (SystemKind::WindowsSystem, "Microsoft Cabinet Archive (CAB)"),
+        "evtx" => (SystemKind::WindowsSystem, "Windows XML Event Log (EVTX)"),
+        "etl" => (SystemKind::WindowsSystem, "Windows Event Trace Log (ETL)"),
+        "dmp" | "mdmp" => (SystemKind::WindowsSystem, "Windows Crash Minidump"),
+        "scr" => (SystemKind::WindowsSystem, "Windows Screen Saver Executable"),
+        "pif" => (SystemKind::WindowsSystem, "Program Information File (PIF)"),
+        "ocx" => (SystemKind::WindowsSystem, "ActiveX Control Module (OCX)"),
+        "mo" => (SystemKind::LinuxSystem, "GNU Gettext Compiled Translation (MO)"),
+        "mui" => (SystemKind::WindowsSystem, "Multilingual User Interface Resource (MUI)"),
+        "themepack" | "deskthemepack" => (SystemKind::WindowsSystem, "Windows Theme Pack"),
+        "cur" | "ani" => (SystemKind::WindowsSystem, "Windows Cursor / Animated Cursor"),
+        "bcd" => (SystemKind::WindowsSystem, "Windows Boot Configuration Data (BCD)"),
+        // Section 16 Linux, Firmware & Disk Images
+        "journal" => (SystemKind::LinuxSystem, "systemd Binary Journal"),
+        "ko" => (SystemKind::LinuxSystem, "Linux Kernel Module (KO)"),
+        "core" | "crash" => (SystemKind::LinuxSystem, "Process Core / Crash Dump"),
+        "swp" | "swo" => (SystemKind::LinuxSystem, "Vim Swap File"),
+        "efi" => (SystemKind::Firmware, "UEFI Executable Image (EFI)"),
+        "fd" | "rom" | "bios" | "cap" => (SystemKind::Firmware, "System Firmware / BIOS / UEFI Capsule"),
+        "wim" | "esd" | "swm" => (SystemKind::DiskImage, "Windows Imaging Format (WIM / ESD)"),
+        "iso" => (SystemKind::DiskImage, "ISO 9660 Optical Disc Image"),
+        "img" | "raw" => (SystemKind::DiskImage, "Raw Disk / Partition Image"),
+        "vhd" | "vhdx" => (SystemKind::DiskImage, "Hyper-V Virtual Hard Disk"),
+        "vmdk" => (SystemKind::DiskImage, "VMware Virtual Disk (VMDK)"),
+        "vdi" => (SystemKind::DiskImage, "VirtualBox Disk Image (VDI)"),
+        "qcow" | "qcow2" => (SystemKind::DiskImage, "QEMU Copy-On-Write Disk (QCOW2)"),
+        "ova" => (SystemKind::DiskImage, "Open Virtualization Appliance (OVA)"),
+        "gpt" | "mbr" => (SystemKind::DiskImage, "Disk Partition Table (GPT / MBR)"),
+        _ => return None,
+    };
+    Some(system_fmt(kind, name))
+}
+
+/// Section 23: Generic & Miscellaneous Files (auto-routes text vs binary cleanly)
+pub fn detect_misc_extension(ext: &str, bytes: &[u8]) -> Option<FileFormat> {
+    let label = match ext {
+        "todo" => "TODO Checklist",
+        "test" | "spec" => "Test Specification",
+        "report" => "Report Document",
+        "trace" | "prof" | "stack" | "symbols" => "Trace / Profile / Stack",
+        "coverage" => "Code Coverage Report",
+        "template" | "tpl" | "sample" | "example" => "Template / Sample File",
+        "workflow" | "automator" | "action" => "Automation Workflow",
+        "rej" => "Patch Reject (REJ)",
+        "pid" => "Process ID File (PID)",
+        "blob" => "Binary Large Object (BLOB)",
+        "tmp" | "temp" => "Temporary File",
+        "bak" | "backup" | "old" | "orig" => "Backup / Original File",
+        "snap" | "snapshot" => "Snapshot File",
+        "gcda" | "gcno" => "GCC Coverage Data",
+        "fifo" | "pipe" => "Named Pipe / FIFO",
+        "symlink" | "link" | "shortcut" => "Link / Shortcut File",
+        "addon" | "extension" => "Addon / Extension Package",
+        _ => return None,
+    };
+    if looks_like_text(bytes) {
+        Some(text(TextKind::PlainText, label))
+    } else {
+        Some(system_fmt(SystemKind::MiscBinary, label))
+    }
+}
+
+
+fn archive_sec_fmt(kind: ArchiveSecurityKind, format_name: &str) -> FileFormat {
+    FileFormat::ArchiveSecurity {
+        kind,
+        format_name: format_name.into(),
+    }
+}
+
+/// Sections 17, 20, 21 & 22: Archives, Networking/Security/Certs, Android/Apple Dev & Dev Tooling
+pub fn detect_archive_security_mobile_dev(
+    ext: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Option<FileFormat> {
+    let fname_low = filename.to_ascii_lowercase();
+
+    // Section 22 exact dotfiles & build filenames -> Syntax-highlighted SourceCode
+    if matches!(
+        fname_low.as_str(),
+        ".gitignore" | ".gitattributes" | ".gitmodules" | ".gitconfig"
+            | ".editorconfig" | ".prettierrc" | ".eslintrc" | ".eslintignore"
+            | ".npmrc" | ".nvmrc" | ".node-version" | ".vimrc" | "init.lua"
+            | "yarn.lock" | "pnpm-lock.yaml" | "cargo.toml" | "package-lock.json"
+            | "pom.xml" | "dockerfile" | "makefile" | "cmakelists.txt" | "hosts"
+            | ".htaccess" | ".htpasswd"
+    ) || fname_low.ends_with(".gradle.kts")
+    {
+        let lang = if fname_low.ends_with(".json") || fname_low == ".prettierrc" || fname_low == ".eslintrc" {
+            "JSON"
+        } else if fname_low.ends_with(".yaml") || fname_low.ends_with(".yml") {
+            "YAML"
+        } else if fname_low.ends_with(".toml") {
+            "TOML"
+        } else if fname_low.ends_with(".xml") {
+            "XML"
+        } else if fname_low.ends_with(".lua") {
+            "Lua"
+        } else if fname_low.ends_with(".kts") {
+            "Kotlin"
+        } else if fname_low == "dockerfile" {
+            "Dockerfile"
+        } else if fname_low == "makefile" {
+            "Makefile"
+        } else if fname_low == "cmakelists.txt" {
+            "CMake"
+        } else {
+            "Config"
+        };
+        return Some(text(TextKind::SourceCode, lang));
+    }
+
+    // Section 22 IDE / Build / Project extensions -> Syntax-highlighted SourceCode
+    match ext {
+        "sln" | "csproj" | "vcxproj" | "vbproj" | "fsproj" | "props" | "targets" | "config"
+        | "project" | "classpath" | "iml" => return Some(text(TextKind::SourceCode, "XML / MSBuild")),
+        "code-workspace" | "sublime-project" | "sublime-workspace" | "launch" | "settings" => {
+            return Some(text(TextKind::SourceCode, "JSON / Workspace"));
+        }
+        "gitignore" | "gitattributes" | "gitmodules" | "gitconfig" | "editorconfig"
+        | "prettierrc" | "eslintrc" | "eslintignore" | "npmrc" | "nvmrc" | "node-version"
+        | "vimrc" => return Some(text(TextKind::SourceCode, "Dev Config")),
+        // Section 20 text-based networking / security / checksum / Apple profile configs
+        "sha256" | "sha1" | "md5" => return Some(text(TextKind::PlainText, "Checksum Manifest")),
+        "ovpn" | "wg" | "htaccess" | "htpasswd" | "zone" | "hosts" => {
+            return Some(text(TextKind::SourceCode, "Network / Security Config"));
+        }
+        "mobileconfig" | "entitlements" => return Some(text(TextKind::SourceCode, "Apple XML Profile")),
+        "plist" => {
+            if bytes.starts_with(b"bplist00") {
+                return Some(archive_sec_fmt(ArchiveSecurityKind::MobilePkg, "Apple Binary Property List (PLIST)"));
+            }
+            return Some(text(TextKind::SourceCode, "Apple Property List (XML)"));
+        }
+        // Section 21 text-based Apple / Xcode UI & localization files
+        "storyboard" | "xib" | "stringsdict" | "xcodeproj" | "xcworkspace" => {
+            return Some(text(TextKind::SourceCode, "Apple Xcode / XML"));
+        }
+        "strings" => return Some(text(TextKind::SourceCode, "Apple Localization Strings")),
+        "command" => return Some(text(TextKind::SourceCode, "macOS Shell Command")),
+        _ => {}
+    }
+
+    // Section 17, 20 & 21 binary / container / security formats -> ArchiveSecurityState
+    let (kind, name) = match ext {
+        // Section 17 Archives, Compression & Game/App Packages
+        "zip" => (ArchiveSecurityKind::Archive, "ZIP Compressed Archive"),
+        "rar" => (ArchiveSecurityKind::Archive, "WinRAR Archive (RAR)"),
+        "7z" => (ArchiveSecurityKind::Archive, "7-Zip Archive (7Z)"),
+        "tar" => (ArchiveSecurityKind::Archive, "TAR Tape Archive"),
+        "gz" | "tgz" => (ArchiveSecurityKind::Archive, "GZIP / TAR+GZIP Archive"),
+        "bz2" => (ArchiveSecurityKind::Archive, "Bzip2 Compressed Archive"),
+        "xz" => (ArchiveSecurityKind::Archive, "XZ / LZMA2 Compressed Archive"),
+        "zst" => (ArchiveSecurityKind::Archive, "Zstandard Compressed Archive (ZST)"),
+        "lz4" => (ArchiveSecurityKind::Archive, "LZ4 Compressed Stream"),
+        "lz" | "lzma" => (ArchiveSecurityKind::Archive, "Lzip / LZMA Compressed Stream"),
+        "ar" => (ArchiveSecurityKind::Archive, "Unix Static Archive (AR)"),
+        "cpio" => (ArchiveSecurityKind::Archive, "CPIO Archive"),
+        "dmg" => (ArchiveSecurityKind::Archive, "macOS Disk Image (DMG)"),
+        "pak" => (ArchiveSecurityKind::Archive, "Game / Application Package (PAK)"),
+        "pk3" | "pk4" => (ArchiveSecurityKind::Archive, "ZIP-Based Game Package (PK3/PK4)"),
+        "wad" => (ArchiveSecurityKind::Archive, "Game Resource Archive (WAD)"),
+        "vpk" => (ArchiveSecurityKind::Archive, "Valve Package Archive (VPK)"),
+        "bundle" => (ArchiveSecurityKind::Archive, "Asset Bundle Archive"),
+        "unitypackage" => (ArchiveSecurityKind::Archive, "Unity Asset Package"),
+        "apks" | "xapk" => (ArchiveSecurityKind::Archive, "Android Split/Extended Package (APKS/XAPK)"),
+        // Section 20 Networking, Security & Certificates
+        "pcap" | "pcapng" => (ArchiveSecurityKind::PacketCapture, "Network Packet Capture (PCAP)"),
+        "torrent" => (ArchiveSecurityKind::Torrent, "BitTorrent Metadata File"),
+        "pem" | "crt" | "cer" | "cert" | "der" | "csr" | "p12" | "pfx" | "p7b" | "p7c"
+        | "p7s" | "p8" | "key" | "pub" | "gpg" | "pgp" | "sig" => (
+            ArchiveSecurityKind::CertificateKey,
+            "Cryptographic Certificate / Key / Signature",
+        ),
+        "kdbx" => (ArchiveSecurityKind::VaultEncrypted, "KeePass Password Database (KDBX)"),
+        "keychain" | "wallet" | "vault" | "enc" | "encrypted" => (
+            ArchiveSecurityKind::VaultEncrypted,
+            "Encrypted Vault / Keychain Container",
+        ),
+        // Section 21 Android & Apple Development Binaries/Packages
+        "dex" | "odex" | "vdex" | "art" => (
+            ArchiveSecurityKind::MobilePkg,
+            "Android Dalvik / ART Executable",
+        ),
+        "obb" | "aar" => (ArchiveSecurityKind::MobilePkg, "Android Archive / Expansion (AAR/OBB)"),
+        "ipsw" => (ArchiveSecurityKind::MobilePkg, "Apple Firmware Restore Image (IPSW)"),
+        "car" | "assetcatalog" => (ArchiveSecurityKind::MobilePkg, "Apple Compiled Asset Catalog (CAR)"),
+        "framework" | "xcframework" => (ArchiveSecurityKind::MobilePkg, "Apple Framework Bundle"),
+        _ => return None,
+    };
+    Some(archive_sec_fmt(kind, name))
 }

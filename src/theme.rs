@@ -165,11 +165,13 @@ pub fn setup_fonts(ctx: &egui::Context, cfg: &ThemeConfig) {
         .or_default()
         .insert(0, "ufo_ui".to_owned());
 
-    fonts
-        .families
-        .entry(FontFamily::Monospace)
-        .or_default()
-        .insert(0, "ufo_mono".to_owned());
+    {
+        let mono_fam = fonts.families.entry(FontFamily::Monospace).or_default();
+        mono_fam.insert(0, "ufo_mono".to_owned());
+        if !mono_fam.iter().any(|n| n == "phosphor") {
+            mono_fam.push("phosphor".to_owned());
+        }
+    }
 
     fonts.families.insert(
         FontFamily::Name("display".into()),
@@ -653,7 +655,12 @@ pub fn pill_button(ui: &mut Ui, text: &str, active: bool, p: &Palette) -> Respon
 
 /// Draw an inline pill toggle switch.
 pub fn pill_toggle(ui: &mut Ui, label: &str, on: &mut bool, p: &Palette) -> Response {
-    let desired = Vec2::new(84.0, 26.0);
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(11.0), p.text_primary)
+        .size()
+        .x;
+    let desired = Vec2::new((text_w + 42.0).max(84.0), 26.0);
     let (rect, mut response) = ui.allocate_exact_size(desired, Sense::click());
     if response.clicked() {
         *on = !*on;
@@ -932,4 +939,90 @@ pub fn paint_morphing_stadium_bar(
         Stroke::new(stroke_w, border_color),
         StrokeKind::Inside,
     );
+}
+
+/// Unified full-pill search bar used across the entire app (sidebar folder search, font picker,
+/// binary strings/package/hex filter, HAR filter, text find, spreadsheet filter).
+pub fn pill_search_bar(
+    ui: &mut Ui,
+    query: &mut String,
+    hint: &str,
+    width: f32,
+    on_sidebar: bool,
+    p: &Palette,
+) -> Response {
+    let (bg, fg, hint_col, border_idle, border_focus) = if on_sidebar {
+        (
+            Color32::from_rgba_unmultiplied(0x09, 0x09, 0x09, 235),
+            Color32::from_rgb(0xF5, 0xF5, 0xF5),
+            Color32::from_rgb(0x9A, 0x9A, 0x9A),
+            p.sidebar_fg,
+            p.sidebar_fg,
+        )
+    } else {
+        (
+            p.bg_canvas,
+            p.text_primary,
+            p.text_muted,
+            p.border_subtle,
+            p.accent,
+        )
+    };
+
+    let id = ui.make_persistent_id(("ufo_pill_search", hint));
+    let is_focused = ui.ctx().memory(|m| m.has_focus(id));
+
+    let mut inner_resp: Option<Response> = None;
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(if is_focused { 1.5 } else { 1.0 }, if is_focused { border_focus } else { border_idle }))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin {
+            left: 11,
+            right: 8,
+            top: 4,
+            bottom: 4,
+        })
+        .show(ui, |ui| {
+            ui.set_width((width - 19.0).max(60.0));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    egui::RichText::new(egui_phosphor::regular::MAGNIFYING_GLASS)
+                        .size(12.0)
+                        .color(if is_focused { p.accent } else { hint_col }),
+                );
+                let clear_w = if query.is_empty() { 0.0 } else { 18.0 };
+                let edit_w = (ui.available_width() - clear_w).max(40.0);
+                let te = egui::TextEdit::singleline(query)
+                    .id(id)
+                    .frame(false)
+                    .desired_width(edit_w)
+                    .text_color(fg)
+                    .hint_text(egui::RichText::new(hint).size(11.0).color(hint_col))
+                    .font(FontId::monospace(11.0));
+                let r = ui.add(te);
+                inner_resp = Some(r);
+
+                if !query.is_empty() {
+                    let clr = ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(egui_phosphor::regular::X)
+                                    .size(10.5)
+                                    .color(hint_col),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(8)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if clr.clicked() {
+                        query.clear();
+                    }
+                }
+            });
+        });
+
+    inner_resp.unwrap_or_else(|| ui.allocate_response(Vec2::ZERO, Sense::hover()))
 }
