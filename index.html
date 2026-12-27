@@ -693,6 +693,10 @@
       border: 1px solid var(--border-strong);
       transition: border-color 0.2s ease, transform 0.2s ease;
     }
+    .dl-card.available {
+      justify-content: flex-start;
+      gap: 16px;
+    }
     .dl-card.available:hover {
       border-color: var(--accent);
       transform: translateY(-3px);
@@ -733,28 +737,64 @@
     .dl-btn {
       display: inline-flex;
       align-items: center;
-      justify-content: center;
-      gap: 8px;
+      justify-content: space-between;
+      gap: 10px;
       width: 100%;
-      padding: 13px 18px;
+      padding: 12px 18px;
       border-radius: 999px;
       background: var(--accent);
       color: var(--on-accent);
       text-decoration: none;
       font-family: "Roboto Mono", monospace;
-      font-size: 12px;
+      font-size: 11.5px;
       font-weight: 700;
-      letter-spacing: 0.1em;
+      letter-spacing: 0.08em;
       text-transform: uppercase;
-      transition: filter 0.18s ease;
+      transition: filter 0.18s ease, border-color 0.18s ease, color 0.18s ease, background 0.18s ease;
     }
     .dl-btn:hover { filter: brightness(1.06); }
 
+    .dl-btn.secondary {
+      background: var(--bg-surface-alt);
+      color: var(--text-primary);
+      border: 1px solid var(--border-strong);
+    }
+    .dl-btn.secondary:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+      filter: none;
+    }
+
     .dl-btn.disabled {
+      justify-content: center;
       background: var(--bg-surface-alt);
       color: var(--text-muted);
       border: 1px solid var(--border-subtle);
       pointer-events: none;
+    }
+
+    .dl-btn-size {
+      font-size: 10.5px;
+      font-weight: 500;
+      opacity: 0.88;
+      white-space: nowrap;
+    }
+
+    .dl-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-top: 14px;
+    }
+    .dl-item {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .dl-item .dl-file {
+      font-size: 10.5px;
+      padding: 0 6px;
+      opacity: 0.78;
     }
 
     /* =====================================================================
@@ -1623,6 +1663,23 @@
       return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB`;
     }
 
+    function describeAsset(name, platId) {
+      const lower = (name || "").toLowerCase();
+      if (lower.endsWith(".msi")) return { rank: 0, label: "Setup (.msi)", hint: "Installer + OCCT DLLs" };
+      if (lower.endsWith(".exe")) return { rank: 1, label: "Portable (.exe)", hint: "Standalone · No DLLs needed" };
+      if (lower.endsWith(".dmg")) return { rank: 0, label: "Installer (.dmg)", hint: "macOS disk image" };
+      if (lower.endsWith(".pkg")) return { rank: 1, label: "Installer (.pkg)", hint: "macOS package" };
+      if (lower.endsWith(".appimage")) return { rank: 0, label: "AppImage", hint: "Portable Linux binary" };
+      if (lower.endsWith(".deb")) return { rank: 1, label: "Package (.deb)", hint: "Debian / Ubuntu" };
+      if (lower.endsWith(".rpm")) return { rank: 2, label: "Package (.rpm)", hint: "Fedora / RHEL" };
+      if (lower.endsWith(".zip")) return { rank: 2, label: "Portable (.zip)", hint: platId === "windows" ? "Archive + OCCT DLLs" : "Portable archive" };
+      if (lower.endsWith(".tar.gz") || lower.endsWith(".tgz")) return { rank: 3, label: "Archive (.tar.gz)", hint: "Compressed binary" };
+      if (lower.endsWith(".apk")) return { rank: 0, label: "Android (.apk)", hint: "APK installer" };
+      if (lower.endsWith(".aab")) return { rank: 1, label: "Bundle (.aab)", hint: "App bundle" };
+      if (lower.endsWith(".ipa")) return { rank: 0, label: "iOS (.ipa)", hint: "iOS package" };
+      return { rank: 9, label: "Download", hint: "" };
+    }
+
     function renderDownloadCards(release) {
       const grid = document.getElementById("downloadGrid");
       const meta = document.getElementById("releaseMeta");
@@ -1644,19 +1701,33 @@
 
       grid.innerHTML = "";
       PLATFORMS.forEach((plat) => {
-        const asset = assets.find((a) => plat.match(a.name || ""));
+        const matched = assets
+          .filter((a) => plat.match(a.name || ""))
+          .map((a) => ({ asset: a, info: describeAsset(a.name, plat.id) }))
+          .sort((a, b) => a.info.rank - b.info.rank || (a.asset.name || "").localeCompare(b.asset.name || ""));
         const card = document.createElement("div");
-        card.className = `dl-card ${asset ? "available" : "soon"}`;
-        if (asset) {
-          card.innerHTML = `
-            <div>
-              <div class="dl-top">
-                <div class="dl-os">${plat.name}</div>
-                <span class="dl-arch">${plat.arch}</span>
+        card.className = `dl-card ${matched.length ? "available" : "soon"}`;
+        if (matched.length) {
+          const buttonsHtml = matched.map(({ asset, info }, idx) => {
+            const cls = idx === 0 ? "dl-btn" : "dl-btn secondary";
+            const sizeText = asset.size ? `${fmtSize(asset.size)} ↓` : "↓";
+            const metaLine = [info.hint, asset.name].filter(Boolean).join(" · ");
+            return `
+              <div class="dl-item">
+                <a class="${cls}" href="${asset.browser_download_url}">
+                  <span>${info.label}</span>
+                  <span class="dl-btn-size">${sizeText}</span>
+                </a>
+                <span class="dl-file">${metaLine}</span>
               </div>
-              <p class="dl-file" style="margin-top: 12px;">${asset.name} ${asset.size ? `· ${fmtSize(asset.size)}` : ""}</p>
+            `;
+          }).join("");
+          card.innerHTML = `
+            <div class="dl-top">
+              <div class="dl-os">${plat.name}</div>
+              <span class="dl-arch">${plat.arch}</span>
             </div>
-            <a class="dl-btn" href="${asset.browser_download_url}">DOWNLOAD ↓</a>
+            <div class="dl-actions">${buttonsHtml}</div>
           `;
         } else {
           card.innerHTML = `
