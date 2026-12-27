@@ -188,11 +188,14 @@ jobs:
           $msiVersion = "$major.$minor.$patch"
           Write-Host "MSI version: $msiVersion"
 
-          $wixBin = @(
-            (if ($env:WIX) { Join-Path $env:WIX "bin" }),
-            "C:\Program Files (x86)\WiX Toolset v3.14\bin",
-            "C:\Program Files (x86)\WiX Toolset v3.11\bin"
-          ) | Where-Object { $_ -and (Test-Path (Join-Path $_ "candle.exe")) } | Select-Object -First 1
+          $candidates = @()
+          if ($env:WIX) {
+            $candidates += (Join-Path $env:WIX "bin")
+            $candidates += $env:WIX
+          }
+          $candidates += "C:\Program Files (x86)\WiX Toolset v3.14\bin"
+          $candidates += "C:\Program Files (x86)\WiX Toolset v3.11\bin"
+          $wixBin = $candidates | Where-Object { $_ -and (Test-Path (Join-Path $_ "candle.exe")) } | Select-Object -First 1
           if (-not $wixBin) {
             throw "WiX Toolset v3 bin directory not found on runner."
           }
