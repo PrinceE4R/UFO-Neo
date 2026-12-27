@@ -87,7 +87,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Linux system & OpenCASCADE dependencies
         if: runner.os == 'Linux'
@@ -113,7 +113,7 @@ jobs:
 
       - name: Install Windows OpenCASCADE (OCCT via micromamba)
         if: runner.os == 'Windows'
-        uses: mamba-org/setup-micromamba@v2
+        uses: mamba-org/setup-micromamba@v3
         with:
           environment-name: occt-env
           create-args: >-
@@ -179,7 +179,7 @@ jobs:
           echo "ASSET_PATH=$ASSET" >> "$GITHUB_ENV"
 
       - name: Upload asset to GitHub Release (independent per OS)
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.validate-tag.outputs.tag }}
           name: UFO Neo ${{ needs.validate-tag.outputs.tag }}
