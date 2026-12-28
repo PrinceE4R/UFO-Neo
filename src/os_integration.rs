@@ -4,9 +4,6 @@ use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 const LINUX_ICON_PNG: &[u8] = include_bytes!("../assets/Logo.png");
 
-/// Common file extensions registered for OS "Open With" integration.
-#[allow(dead_code)]
-
 #[cfg(target_os = "windows")]
 const THUMB_CLSID: &str = "{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}";
 #[cfg(target_os = "windows")]
@@ -22,6 +19,8 @@ const THUMBNAIL_EXTS: &[&str] = &[
     ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico",
 ];
 
+/// Common file extensions registered for OS "Open With" integration.
+#[allow(dead_code)]
 const OPEN_WITH_EXTS: &[&str] = &[
     ".txt", ".md", ".markdown", ".mdx", ".json", ".yaml", ".yml", ".toml", ".xml", ".csv", ".tsv",
     ".html", ".htm", ".css", ".js", ".ts", ".rs", ".py", ".c", ".cpp", ".h", ".java", ".go", ".sh",
@@ -115,6 +114,22 @@ fn run_reg(args: &[&str]) -> Result<(), String> {
 fn refresh_windows_shell_icons() {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+    const SHCNF_IDLIST: u32 = 0x0000;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHChangeNotify(
+            w_event_id: i32,
+            u_flags: u32,
+            dw_item1: *const std::ffi::c_void,
+            dw_item2: *const std::ffi::c_void,
+        );
+    }
+
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, std::ptr::null(), std::ptr::null());
+    }
 
     let _ = std::process::Command::new("ie4uinit.exe")
         .arg("-show")

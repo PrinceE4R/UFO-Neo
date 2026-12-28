@@ -294,7 +294,7 @@ jobs:
             -out $depsObj $depsWxs
           if ($LASTEXITCODE -ne 0) { throw "candle.exe (deps) failed with exit code $LASTEXITCODE" }
 
-          & (Join-Path $wixBin "light.exe") -out $msiAsset $mainObj $depsObj
+          & (Join-Path $wixBin "light.exe") -ext WixUIExtension -ext WixUtilExtension -out $msiAsset $mainObj $depsObj
           if ($LASTEXITCODE -ne 0) { throw "light.exe failed with exit code $LASTEXITCODE" }
 
           echo "WIN_MSI_ASSET=$msiAsset" >> $env:GITHUB_ENV
