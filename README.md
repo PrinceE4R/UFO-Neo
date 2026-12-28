@@ -97,6 +97,8 @@ This section contains the concise architectural specification, invariants, file 
    - Runs on WGPU (`src/viewers/video_crt_wgpu.rs`) instead of per-pixel CPU loops to keep CPU usage low during playback.
 5. **Known Format Limitations**:
    - Proprietary binary formats (`.blend`, `.dwg`, `.c4d`, `.max`, `.psd`, `.uasset`, `.sldprt`, etc.) have partial/experimental parsers or metadata-only inspection and may fail on complex files.
+6. **WARNING**:
+   - Avoid fucking with OS-level file explorer thumbnail handlers (Windows, Linux, or macOS). Working with shell thumbnail registration previously crashed explorer.exe and altered system icons, which required cleaning up and making the feature opt-in via a toggle. In-app thumbnails and previews are unaffected and safe to modify.
 
 ## 4. Extension Recipes for AI Agents
 - **Add a new file extension**: Map it in `src/detector.rs` (`detect_format`), route its `FileFormat` variant in `src/app.rs` (`open_file` + central panel render), and add inspector controls in `src/ui/sidebar.rs`.
