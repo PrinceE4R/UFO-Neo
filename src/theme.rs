@@ -114,10 +114,9 @@ pub fn font_label_for_path(path: Option<&str>, default_label: &str) -> String {
 pub fn setup_fonts(ctx: &egui::Context, cfg: &ThemeConfig) {
     let mut fonts = FontDefinitions::default();
 
-    // 1. Display font: custom path > drop-in ZenDots > bundled Syne-Bold
+    // 1. Display font (mode-dependent): custom path > drop-in ZenDots > bundled Syne-Bold
     let display_bytes = cfg
-        .display_font_path
-        .as_deref()
+        .active_font_path(FontRole::Display)
         .and_then(|p| std::fs::read(p).ok())
         .or_else(|| std::fs::read("assets/fonts/ZenDots-Regular.ttf").ok())
         .or_else(|| {
@@ -131,20 +130,18 @@ pub fn setup_fonts(ctx: &egui::Context, cfg: &ThemeConfig) {
         None => Arc::new(FontData::from_static(DISPLAY_FONT_BYTES)),
     };
 
-    // 2. Body (UI) font: custom path > bundled SpaceGrotesk
+    // 2. Body (UI) font (mode-dependent): custom path > bundled SpaceGrotesk
     let body_data = match cfg
-        .body_font_path
-        .as_deref()
+        .active_font_path(FontRole::Body)
         .and_then(|p| std::fs::read(p).ok())
     {
         Some(b) => Arc::new(FontData::from_owned(b)),
         None => Arc::new(FontData::from_static(UI_FONT_BYTES)),
     };
 
-    // 3. Coding (Monospace) font: custom path > bundled RobotoMono
+    // 3. Coding (Monospace) font (mode-dependent): custom path > bundled RobotoMono
     let mono_data = match cfg
-        .coding_font_path
-        .as_deref()
+        .active_font_path(FontRole::Coding)
         .and_then(|p| std::fs::read(p).ok())
     {
         Some(b) => Arc::new(FontData::from_owned(b)),
@@ -244,9 +241,12 @@ pub struct ThemeConfig {
     pub dark_minor: Color32,
     pub light_major: Color32,
     pub light_minor: Color32,
-    pub display_font_path: Option<String>,
-    pub body_font_path: Option<String>,
-    pub coding_font_path: Option<String>,
+    pub dark_display_font_path: Option<String>,
+    pub dark_body_font_path: Option<String>,
+    pub dark_coding_font_path: Option<String>,
+    pub light_display_font_path: Option<String>,
+    pub light_body_font_path: Option<String>,
+    pub light_coding_font_path: Option<String>,
 }
 
 impl Default for ThemeConfig {
@@ -257,9 +257,12 @@ impl Default for ThemeConfig {
             dark_minor: DEFAULT_DARK_MINOR,
             light_major: DEFAULT_LIGHT_MAJOR,
             light_minor: DEFAULT_LIGHT_MINOR,
-            display_font_path: None,
-            body_font_path: None,
-            coding_font_path: None,
+            dark_display_font_path: None,
+            dark_body_font_path: None,
+            dark_coding_font_path: None,
+            light_display_font_path: None,
+            light_body_font_path: None,
+            light_coding_font_path: None,
         }
     }
 }
@@ -334,19 +337,65 @@ impl ThemeConfig {
                             cfg.light_minor = c;
                         }
                     }
+                    "dark_display_font" => {
+                        if !v.is_empty() {
+                            cfg.dark_display_font_path = Some(v.to_string());
+                        }
+                    }
+                    "dark_body_font" => {
+                        if !v.is_empty() {
+                            cfg.dark_body_font_path = Some(v.to_string());
+                        }
+                    }
+                    "dark_coding_font" => {
+                        if !v.is_empty() {
+                            cfg.dark_coding_font_path = Some(v.to_string());
+                        }
+                    }
+                    "light_display_font" => {
+                        if !v.is_empty() {
+                            cfg.light_display_font_path = Some(v.to_string());
+                        }
+                    }
+                    "light_body_font" => {
+                        if !v.is_empty() {
+                            cfg.light_body_font_path = Some(v.to_string());
+                        }
+                    }
+                    "light_coding_font" => {
+                        if !v.is_empty() {
+                            cfg.light_coding_font_path = Some(v.to_string());
+                        }
+                    }
+                    // Legacy fallback for older theme.ini files
                     "display_font" => {
                         if !v.is_empty() {
-                            cfg.display_font_path = Some(v.to_string());
+                            if cfg.dark_display_font_path.is_none() {
+                                cfg.dark_display_font_path = Some(v.to_string());
+                            }
+                            if cfg.light_display_font_path.is_none() {
+                                cfg.light_display_font_path = Some(v.to_string());
+                            }
                         }
                     }
                     "body_font" => {
                         if !v.is_empty() {
-                            cfg.body_font_path = Some(v.to_string());
+                            if cfg.dark_body_font_path.is_none() {
+                                cfg.dark_body_font_path = Some(v.to_string());
+                            }
+                            if cfg.light_body_font_path.is_none() {
+                                cfg.light_body_font_path = Some(v.to_string());
+                            }
                         }
                     }
                     "coding_font" => {
                         if !v.is_empty() {
-                            cfg.coding_font_path = Some(v.to_string());
+                            if cfg.dark_coding_font_path.is_none() {
+                                cfg.dark_coding_font_path = Some(v.to_string());
+                            }
+                            if cfg.light_coding_font_path.is_none() {
+                                cfg.light_coding_font_path = Some(v.to_string());
+                            }
                         }
                     }
                     _ => {}
@@ -356,7 +405,7 @@ impl ThemeConfig {
         cfg
     }
 
-    /// Persist theme mode and Dark/Light Major & Minor colors to disk for next launch.
+    /// Persist theme mode, Dark/Light Major & Minor colors, and per-mode fonts to disk.
     pub fn save(&self) {
         let Some(path) = Self::config_path() else {
             return;
@@ -369,17 +418,42 @@ impl ThemeConfig {
             ThemeMode::Light => "light",
         };
         let body = format!(
-            "# UFO-Neo Theme Configuration\nmode={}\ndark_major={}\ndark_minor={}\nlight_major={}\nlight_minor={}\ndisplay_font={}\nbody_font={}\ncoding_font={}\n",
+            "# UFO-Neo Theme Configuration\nmode={}\ndark_major={}\ndark_minor={}\nlight_major={}\nlight_minor={}\ndark_display_font={}\ndark_body_font={}\ndark_coding_font={}\nlight_display_font={}\nlight_body_font={}\nlight_coding_font={}\n",
             mode_str,
             color_to_hex(self.dark_major),
             color_to_hex(self.dark_minor),
             color_to_hex(self.light_major),
             color_to_hex(self.light_minor),
-            self.display_font_path.as_deref().unwrap_or(""),
-            self.body_font_path.as_deref().unwrap_or(""),
-            self.coding_font_path.as_deref().unwrap_or(""),
+            self.dark_display_font_path.as_deref().unwrap_or(""),
+            self.dark_body_font_path.as_deref().unwrap_or(""),
+            self.dark_coding_font_path.as_deref().unwrap_or(""),
+            self.light_display_font_path.as_deref().unwrap_or(""),
+            self.light_body_font_path.as_deref().unwrap_or(""),
+            self.light_coding_font_path.as_deref().unwrap_or(""),
         );
         let _ = std::fs::write(&path, body);
+    }
+
+    pub fn active_font_path(&self, role: FontRole) -> Option<&str> {
+        match (self.mode, role) {
+            (ThemeMode::Dark, FontRole::Display) => self.dark_display_font_path.as_deref(),
+            (ThemeMode::Dark, FontRole::Body) => self.dark_body_font_path.as_deref(),
+            (ThemeMode::Dark, FontRole::Coding) => self.dark_coding_font_path.as_deref(),
+            (ThemeMode::Light, FontRole::Display) => self.light_display_font_path.as_deref(),
+            (ThemeMode::Light, FontRole::Body) => self.light_body_font_path.as_deref(),
+            (ThemeMode::Light, FontRole::Coding) => self.light_coding_font_path.as_deref(),
+        }
+    }
+
+    pub fn active_font_path_mut(&mut self, role: FontRole) -> &mut Option<String> {
+        match (self.mode, role) {
+            (ThemeMode::Dark, FontRole::Display) => &mut self.dark_display_font_path,
+            (ThemeMode::Dark, FontRole::Body) => &mut self.dark_body_font_path,
+            (ThemeMode::Dark, FontRole::Coding) => &mut self.dark_coding_font_path,
+            (ThemeMode::Light, FontRole::Display) => &mut self.light_display_font_path,
+            (ThemeMode::Light, FontRole::Body) => &mut self.light_body_font_path,
+            (ThemeMode::Light, FontRole::Coding) => &mut self.light_coding_font_path,
+        }
     }
 
     pub fn active_major(&self) -> Color32 {
@@ -414,6 +488,42 @@ impl ThemeConfig {
 
     pub fn active_accent(&self) -> Color32 {
         self.active_major()
+    }
+}
+
+/// Persisted media preference path (sibling `media.ini` beside `theme.ini`).
+fn media_prefs_path() -> Option<std::path::PathBuf> {
+    ThemeConfig::config_path().and_then(|p| p.parent().map(|d| d.join("media.ini")))
+}
+
+/// Load persisted media loop mode (`"off"`, `"one"`, `"all"`). Defaults to `"one"`.
+pub fn load_saved_loop_mode_str() -> String {
+    if let Some(path) = media_prefs_path() {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            for line in content.lines() {
+                let line = line.trim();
+                if let Some((k, v)) = line.split_once('=') {
+                    if k.trim() == "loop_mode" {
+                        let val = v.trim().to_ascii_lowercase();
+                        if matches!(val.as_str(), "off" | "one" | "all") {
+                            return val;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "one".to_string()
+}
+
+/// Save media loop mode preference (`"off"`, `"one"`, `"all"`) across sessions.
+pub fn save_loop_mode_str(val: &str) {
+    if let Some(path) = media_prefs_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let body = format!("# UFO-Neo Media Preferences\nloop_mode={}\n", val);
+        let _ = std::fs::write(&path, body);
     }
 }
 

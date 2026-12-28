@@ -59,8 +59,7 @@ pub fn unregister_open_with() -> Result<String, String> {
         let clsid_key = format!(r"HKCU\Software\Classes\CLSID\{}", THUMB_CLSID);
         let _ = run_reg(&["delete", &clsid_key, "/f"]);
         for ext in THUMBNAIL_EXTS {
-            let ext_sh = format!(r"HKCU\Software\Classes\{}\ShellEx\{}", ext, ITHUMBNAILPROVIDER_IID);
-            let _ = run_reg(&["delete", &ext_sh, "/f"]);
+            delete_hkcu_ext_thumb_if_owned(ext);
         }
         refresh_windows_shell_icons();
         Ok("REMOVED FROM WINDOWS OPEN WITH".into())
@@ -107,6 +106,28 @@ fn run_reg(args: &[&str]) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("reg.exe exited with {:?}", status.code()))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn delete_hkcu_ext_thumb_if_owned(ext: &str) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let ext_sh = format!(r"HKCU\Software\Classes\{}\ShellEx\{}", ext, ITHUMBNAILPROVIDER_IID);
+    let Ok(out) = std::process::Command::new("reg.exe")
+        .args(["query", &ext_sh, "/ve"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if stdout.to_ascii_lowercase().contains(&THUMB_CLSID.to_ascii_lowercase()) {
+        let _ = run_reg(&["delete", &ext_sh, "/f"]);
     }
 }
 
@@ -326,9 +347,10 @@ fn register_open_with_exe(exe: &std::path::Path) -> Result<String, String> {
                 let _ = run_reg(&["add", &app_sh, "/ve", "/t", "REG_SZ", "/d", THUMB_CLSID, "/f"]);
                 let _ = run_reg(&["add", &prog_sh, "/ve", "/t", "REG_SZ", "/d", THUMB_CLSID, "/f"]);
 
+                // Remove any legacy global per-extension ShellEx overrides created by older versions
+                // so changing "Open with -> Always" to another app cleanly restores its thumbnails.
                 for ext in THUMBNAIL_EXTS {
-                    let ext_sh = format!(r"HKCU\Software\Classes\{}\ShellEx\{}", ext, ITHUMBNAILPROVIDER_IID);
-                    let _ = run_reg(&["add", &ext_sh, "/ve", "/t", "REG_SZ", "/d", THUMB_CLSID, "/f"]);
+                    delete_hkcu_ext_thumb_if_owned(ext);
                 }
                 thumb_registered = true;
             }

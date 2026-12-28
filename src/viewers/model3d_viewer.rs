@@ -234,8 +234,6 @@ pub fn resolve_nav_drag_action(
                 NavDragAction::Orbit
             } else if mmb {
                 if shift { NavDragAction::Orbit } else { NavDragAction::Pan }
-            } else if lmb {
-                if shift { NavDragAction::Pan } else { NavDragAction::Orbit }
             } else {
                 NavDragAction::None
             }
@@ -681,7 +679,7 @@ impl Default for Model3DViewOptions {
             themed_color_mode: false,
             custom_color: [235, 240, 246],
             random_seed: 1,
-            nav_preset: NavPreset3D::OpenSCAD,
+            nav_preset: NavPreset3D::Blender,
             fly_offset: [0.0, 0.0, 0.0],
             orthographic: false,
             show_grid: true,
@@ -1028,10 +1026,10 @@ pub fn render_model3d_viewer(
         }
 
         // Game-Engine Fly Navigation: WASD + Space (Up) + Ctrl (Down) + Shift (Boost)
-        // Always active in GodotFly preset when viewport hovered, and in GodotOrbit/any preset while holding Right-Click!
+        // Strictly scoped to GodotFly preset so it never fights with RMB orbit/zoom in other presets!
         let fly_allowed = !wants_kb
             && (resp.hovered() || rmb)
-            && (opts.nav_preset == NavPreset3D::GodotFly || rmb);
+            && opts.nav_preset == NavPreset3D::GodotFly;
         if fly_allowed {
             let fwd_in = (if w_down { 1.0_f32 } else { 0.0 }) - (if s_down { 1.0_f32 } else { 0.0 });
             let right_in = (if d_down { 1.0_f32 } else { 0.0 }) - (if a_down { 1.0_f32 } else { 0.0 });
@@ -1055,7 +1053,8 @@ pub fn render_model3d_viewer(
             }
         }
 
-        if resp.hovered() {
+        // Process wheel / trackpad only when no mouse drag gesture is active so two navigations never fight
+        if resp.hovered() && drag_action == NavDragAction::None {
             let (zoom_d, smooth_scroll, shift_or_alt) = ui.ctx().input(|i| {
                 (
                     i.zoom_delta(),
@@ -1071,8 +1070,10 @@ pub fn render_model3d_viewer(
                 is_interacting = true;
                 opts.dirty = true;
                 ui.ctx().request_repaint();
-            } else if smooth_scroll.x.abs() > 0.1 {
-                // Touchpad two-finger gesture: pan with Shift/Alt, else smooth 360° quaternion orbit
+            } else if opts.nav_preset == NavPreset3D::Touchpad
+                && (smooth_scroll.x.abs() > 0.1 || (smooth_scroll.y.abs() > 0.1 && shift_or_alt))
+            {
+                // Touchpad two-finger gesture (strictly in Touchpad preset)
                 if shift_or_alt {
                     let scale = opts.dist_spring.value * 0.0026;
                     opts.pan_x -= smooth_scroll.x * scale;

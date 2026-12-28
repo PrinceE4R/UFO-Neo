@@ -95,7 +95,7 @@
                  ShowCondition="WIX_UPGRADE_DETECTED" />
 
         <Control Id="Description" Type="Text" X="135" Y="80" Width="220" Height="110" Transparent="yes" NoPrefix="yes"
-                 Text="This wizard will install [ProductName] on your computer, add it to the Windows Open With menu, and register live File Explorer preview thumbnails.&#13;&#10;&#13;&#10;Click Next to choose an installation folder and continue."
+                 Text="This wizard will install [ProductName] on your computer, add it to the Windows Open With menu, and register Explorer thumbnails for files associated with UFO Neo.&#13;&#10;&#13;&#10;Click Next to choose an installation folder and continue."
                  HideCondition="WIX_UPGRADE_DETECTED"
                  ShowCondition="NOT WIX_UPGRADE_DETECTED" />
         <Control Id="UpgradeDescription" Type="Text" X="135" Y="80" Width="220" Height="110" Transparent="yes" NoPrefix="yes"
@@ -223,45 +223,8 @@
           <RegistryValue Key="command" Type="string" Value='"[INSTALLFOLDER]ufo-neo.exe" "%1"' />
         </RegistryKey>
 
-        <!-- Per-extension IThumbnailProvider registrations (matches os_integration.rs THUMBNAIL_EXTS) -->
-        <RegistryValue Root="HKLM" Key="Software\Classes\.glb\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.gltf\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.obj\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.stl\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.ply\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.fbx\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.3ds\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.dae\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.usd\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.usdz\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.step\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.stp\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.iges\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.igs\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.brep\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.dxf\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.splat\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.spz\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.ksplat\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.svg\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.exr\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.hdr\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.psd\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.avif\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.jxl\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.tga\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.dds\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.qoi\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.pdf\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.ttf\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.otf\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.png\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.jpg\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.jpeg\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.webp\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.gif\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.bmp\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
-        <RegistryValue Root="HKLM" Key="Software\Classes\.ico\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
+        <!-- ShellEx is scoped strictly to Applications\ufo-neo.exe & UFONeo.File above so changing
+             "Open with -> Always" to another app immediately switches thumbnails away from UFO Neo. -->
       </Component>
     </ComponentGroup>
 

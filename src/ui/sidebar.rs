@@ -37,10 +37,9 @@ pub fn render_sidebar(
     preview_lines: Option<&[String]>,
     active_image: Option<&mut LoadedImage>,
     image_opts: Option<&mut ImageViewOptions>,
-    image_thumb: Option<&TextureHandle>,
+    sidebar_thumb: Option<&TextureHandle>,
     active_pdf: Option<&LoadedPdf>,
     pdf_opts: Option<&mut PdfViewOptions>,
-    pdf_thumb: Option<&TextureHandle>,
     active_model3d: Option<&mut LoadedModel3D>,
     model3d_opts: Option<&mut Model3DViewOptions>,
     active_audio: Option<&mut AudioPlayer>,
@@ -159,6 +158,10 @@ pub fn render_sidebar(
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| {
                     if let (Some(meta), Some(fmt)) = (active_meta, active_format) {
+                        // Unified Explorer-synced Thumbnail Preview Card for ALL file types (3D, CAD, ZIP, Images, PDF, Video, Audio, Code, etc.)
+                        render_synced_preview_card(ui, meta, sidebar_thumb, p);
+                        ui.add_space(10.0);
+
                         if let (Some(img), Some(opts)) = (active_image, image_opts) {
                             render_image_metadata_and_controls(
                                 ui,
@@ -166,7 +169,6 @@ pub fn render_sidebar(
                                 fmt,
                                 img,
                                 opts,
-                                image_thumb,
                                 &mut actions,
                                 p,
                             );
@@ -177,7 +179,6 @@ pub fn render_sidebar(
                                 fmt,
                                 doc,
                                 popts,
-                                pdf_thumb,
                                 p,
                             );
                         } else if let (Some(model), Some(mopts)) = (active_model3d, model3d_opts) {
@@ -468,6 +469,61 @@ fn render_system_fields(
     }
 }
 
+/// Unified synced preview card rendered from the exact same `thumbnailer::render_file_thumbnail_card`
+/// pipeline used by Windows & Linux Explorer thumbnails so both views match 1:1 across all file types.
+fn render_synced_preview_card(
+    ui: &mut Ui,
+    meta: &FileMetadata,
+    sidebar_thumb: Option<&TextureHandle>,
+    p: &Palette,
+) {
+    let card_w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(card_w, 148.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter();
+    paint_chamfered_frame(
+        painter,
+        rect,
+        16.0,
+        Color32::from_rgb(0x0B, 0x0B, 0x0B),
+        Stroke::new(1.5_f32, p.sidebar_fg),
+    );
+    let inner = rect.shrink(8.0);
+    let avail_h = (inner.height() - 16.0).max(24.0);
+    if let Some(tex) = sidebar_thumb {
+        let tsz = tex.size_vec2();
+        let scale = (inner.width() / tsz.x.max(1.0)).min(avail_h / tsz.y.max(1.0));
+        let draw_sz = tsz * scale;
+        let img_r = Rect::from_center_size(
+            Pos2::new(inner.center().x, inner.top() + avail_h * 0.5),
+            draw_sz,
+        );
+        painter.image(
+            tex.id(),
+            img_r,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        painter.text(
+            Pos2::new(inner.center().x, inner.top() + avail_h * 0.5),
+            egui::Align2::CENTER_CENTER,
+            "SYNCING PREVIEW...",
+            FontId::monospace(9.5),
+            Color32::from_rgb(0x88, 0x8C, 0x96),
+        );
+    }
+    painter.text(
+        Pos2::new(rect.left() + 12.0, rect.bottom() - 12.0),
+        egui::Align2::LEFT_CENTER,
+        truncate_end(&meta.file_name.to_uppercase(), 26),
+        FontId::monospace(9.0),
+        Color32::WHITE,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_image_metadata_and_controls(
     ui: &mut Ui,
@@ -475,49 +531,9 @@ fn render_image_metadata_and_controls(
     fmt: &FileFormat,
     img: &mut LoadedImage,
     opts: &mut ImageViewOptions,
-    image_thumb: Option<&TextureHandle>,
     actions: &mut SidebarActions,
     p: &Palette,
 ) {
-    // Chamfered Image Thumbnail Preview card
-    if let Some(tex) = image_thumb {
-        let card_w = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(card_w, 122.0), Sense::hover());
-        if ui.is_rect_visible(rect) {
-            let painter = ui.painter();
-            paint_chamfered_frame(
-                painter,
-                rect,
-                16.0,
-                Color32::from_rgb(0x0B, 0x0B, 0x0B),
-                Stroke::new(1.5_f32, p.sidebar_fg),
-            );
-            let inner = rect.shrink(10.0);
-            let tsz = tex.size_vec2();
-            let scale = (inner.width() / tsz.x.max(1.0)).min((inner.height() - 16.0) / tsz.y.max(1.0));
-            let draw_sz = tsz * scale;
-            let img_r = Rect::from_center_size(
-                Pos2::new(inner.center().x, inner.top() + (inner.height() - 16.0) * 0.5),
-                draw_sz,
-            );
-            painter.image(
-                tex.id(),
-                img_r,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
-            painter.text(
-                Pos2::new(rect.left() + 12.0, rect.bottom() - 12.0),
-                egui::Align2::LEFT_CENTER,
-                truncate_end(&meta.file_name.to_uppercase(), 26),
-                FontId::monospace(9.0),
-                Color32::WHITE,
-            );
-        }
-    }
-    if image_thumb.is_some() {
-        ui.add_space(10.0);
-    }
     tagged_meta_row(ui, "FILE NAME", &meta.file_name.to_uppercase(), "[FN]", p);
     tagged_meta_row(ui, "FILE TYPE", &fmt.type_label(&meta.extension), "[FT]", p);
 
@@ -1029,49 +1045,8 @@ fn render_pdf_metadata_and_controls(
     fmt: &FileFormat,
     doc: &LoadedPdf,
     opts: &mut PdfViewOptions,
-    pdf_thumb: Option<&TextureHandle>,
     p: &Palette,
 ) {
-    // Chamfered Page Preview Card
-    if let Some(tex) = pdf_thumb {
-        let card_w = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(card_w, 132.0), Sense::hover());
-        if ui.is_rect_visible(rect) {
-            let painter = ui.painter();
-            paint_chamfered_frame(
-                painter,
-                rect,
-                16.0,
-                Color32::from_rgb(0x0B, 0x0B, 0x0B),
-                Stroke::new(1.5_f32, p.sidebar_fg),
-            );
-            let inner = rect.shrink(10.0);
-            let tsz = tex.size_vec2();
-            let scale = (inner.width() / tsz.x.max(1.0))
-                .min((inner.height() - 16.0) / tsz.y.max(1.0));
-            let draw_sz = tsz * scale;
-            let img_r = Rect::from_center_size(
-                Pos2::new(inner.center().x, inner.top() + (inner.height() - 16.0) * 0.5),
-                draw_sz,
-            );
-            painter.image(
-                tex.id(),
-                img_r,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
-            painter.text(
-                Pos2::new(rect.left() + 12.0, rect.bottom() - 12.0),
-                egui::Align2::LEFT_CENTER,
-                format!("PAGE {} // {}", opts.current_page + 1, opts.filter.label()),
-                FontId::monospace(9.0),
-                Color32::WHITE,
-            );
-        }
-    }
-    if pdf_thumb.is_some() {
-        ui.add_space(10.0);
-    }
     tagged_meta_row(ui, "FILE NAME", &meta.file_name.to_uppercase(), "[FN]", p);
     tagged_meta_row(ui, "FILE TYPE", &fmt.type_label(&meta.extension), "[FT]", p);
     tagged_meta_row(
@@ -2273,6 +2248,7 @@ fn render_audio_metadata_and_controls(
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             if btn.clicked() {
                 player.loop_mode = lm;
+                player.loop_mode.save();
             }
         }
     });
@@ -2388,6 +2364,39 @@ fn render_video_metadata_and_controls(
     tagged_meta_row(ui, "FILE SIZE", &meta.size_human, "[SZ]", p);
 
     draw_heavy_rule(ui, p.sidebar_rule);
+    ui.add_space(10.0);
+
+    // Video Loop Mode (persisted across sessions; defaults to Loop One)
+    ui.label(
+        egui::RichText::new("LOOP MODE")
+            .size(10.0)
+            .color(p.sidebar_muted)
+            .strong(),
+    );
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        for lm in [LoopMode::Off, LoopMode::All, LoopMode::One] {
+            let active = player.loop_mode == lm;
+            let btn = ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new(lm.label())
+                            .monospace()
+                            .size(9.5)
+                            .strong()
+                            .color(if active { p.sidebar_bg } else { p.sidebar_fg }),
+                    )
+                    .fill(if active { p.sidebar_fg } else { Color32::TRANSPARENT })
+                    .stroke(Stroke::new(1.0_f32, p.sidebar_fg))
+                    .corner_radius(CornerRadius::same(10)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if btn.clicked() {
+                player.loop_mode = lm;
+                player.loop_mode.save();
+            }
+        }
+    });
     ui.add_space(10.0);
 
     // Themed Alien CRT & CCTV Surveillance Filter Controls!

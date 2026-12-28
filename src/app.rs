@@ -68,6 +68,8 @@ pub struct OpenTab {
     pub font_state: Option<FontViewerState>,
     pub office_state: Option<OfficeViewerState>,
     pub notebook_textures: std::collections::HashMap<String, TextureHandle>,
+    pub sidebar_thumb_tex: Option<TextureHandle>,
+    pub sidebar_thumb_rx: Option<std::sync::mpsc::Receiver<Option<(u32, Vec<u8>)>>>,
 }
 
 pub struct UfoApp {
@@ -184,6 +186,38 @@ impl UfoApp {
         self.open_file_with_state(&req.path, req.seek_secs, req.start_paused);
     }
 
+    fn spawn_sidebar_thumb_worker(
+        path: &Path,
+    ) -> std::sync::mpsc::Receiver<Option<(u32, Vec<u8>)>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let bg_path = path.to_path_buf();
+        std::thread::spawn(move || {
+            let dim = 256u32;
+            let res = crate::thumbnailer::render_file_thumbnail_card(&bg_path, dim)
+                .ok()
+                .map(|rgba| (dim, rgba));
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    pub fn reload_active_tab(&mut self) {
+        let Some(idx) = self.active_tab else {
+            return;
+        };
+        let Some(path) = self.tabs.get(idx).map(|t| t.metadata.full_path.clone()) else {
+            return;
+        };
+        if !path.is_file() {
+            self.error_banner = Some(format!("FILE NO LONGER EXISTS: {}", path.display()));
+            return;
+        }
+        if let Some(fresh_tab) = self.build_tab_from_disk(&path, None, false) {
+            self.tabs[idx] = fresh_tab;
+            self.error_banner = None;
+        }
+    }
+
     pub fn open_file_with_state(&mut self, path: &Path, seek_secs: Option<f64>, start_paused: bool) {
         self.error_banner = None;
 
@@ -211,6 +245,23 @@ impl UfoApp {
             return;
         }
 
+        if let Some(new_tab) = self.build_tab_from_disk(path, seek_secs, start_paused) {
+            self.tabs.push(new_tab);
+            self.active_tab = Some(self.tabs.len() - 1);
+
+            let pb = path.to_path_buf();
+            self.recent_files.retain(|p| p != &pb);
+            self.recent_files.insert(0, pb);
+            self.recent_files.truncate(12);
+        }
+    }
+
+    fn build_tab_from_disk(
+        &mut self,
+        path: &Path,
+        seek_secs: Option<f64>,
+        start_paused: bool,
+    ) -> Option<OpenTab> {
         let ext_low = path
             .extension()
             .and_then(|s| s.to_str())
@@ -225,7 +276,7 @@ impl UfoApp {
                 Ok(b) => b,
                 Err(e) => {
                     self.error_banner = Some(format!("FAILED TO OPEN {}: {}", path.display(), e));
-                    return;
+                    return None;
                 }
             }
         } else {
@@ -233,7 +284,7 @@ impl UfoApp {
                 Ok(b) => b,
                 Err(e) => {
                     self.error_banner = Some(format!("FAILED TO OPEN {}: {}", path.display(), e));
-                    return;
+                    return None;
                 }
             }
         };
@@ -275,7 +326,7 @@ impl UfoApp {
                 }
                 Err(e) => {
                     self.error_banner = Some(e);
-                    return;
+                    return None;
                 }
             },
             FileFormat::Pdf => match LoadedPdf::from_bytes(bytes.clone()) {
@@ -286,7 +337,7 @@ impl UfoApp {
                 }
                 Err(e) => {
                     self.error_banner = Some(e);
-                    return;
+                    return None;
                 }
             },
             FileFormat::Model3D { kind, .. } => {
@@ -405,7 +456,9 @@ impl UfoApp {
             options.wrap = !matches!(kind, crate::detector::TextKind::SourceCode | crate::detector::TextKind::Log | crate::detector::TextKind::Nfo);
         }
 
-        self.tabs.push(OpenTab {
+        let sidebar_thumb_rx = Some(Self::spawn_sidebar_thumb_worker(path));
+
+        Some(OpenTab {
             metadata,
             format,
             text_content,
@@ -446,13 +499,9 @@ impl UfoApp {
             font_state,
             office_state,
             notebook_textures: std::collections::HashMap::new(),
-        });
-        self.active_tab = Some(self.tabs.len() - 1);
-
-        let pb = path.to_path_buf();
-        self.recent_files.retain(|p| p != &pb);
-        self.recent_files.insert(0, pb);
-        self.recent_files.truncate(12);
+            sidebar_thumb_tex: None,
+            sidebar_thumb_rx,
+        })
     }
 
     fn pick_files_dialog(&mut self) {
@@ -763,6 +812,7 @@ impl UfoApp {
         let mut save_active = false;
         let mut close_active = false;
         let mut toggle_search = false;
+        let mut reload_active = false;
         let mut toggle_fullscreen = false;
         let mut zoom_delta = 0.0f32;
         let mut escape = false;
@@ -779,6 +829,9 @@ impl UfoApp {
             }
             if i.modifiers.command && i.key_pressed(egui::Key::F) {
                 toggle_search = true;
+            }
+            if i.key_pressed(egui::Key::F5) || (i.modifiers.command && i.key_pressed(egui::Key::R)) {
+                reload_active = true;
             }
             if i.key_pressed(egui::Key::F11) {
                 toggle_fullscreen = true;
@@ -858,10 +911,41 @@ impl UfoApp {
                 }
             }
         }
-        if any_3d_loading {
+        // Poll async Explorer-synced sidebar thumbnail workers
+        let mut any_thumb_loading = false;
+        for tab in &mut self.tabs {
+            let mut thumb_done: Option<Option<(u32, Vec<u8>)>> = None;
+            if let Some(ref rx) = tab.sidebar_thumb_rx {
+                match rx.try_recv() {
+                    Ok(res) => thumb_done = Some(res),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => any_thumb_loading = true,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => thumb_done = Some(None),
+                }
+            }
+            if let Some(opt_buf) = thumb_done {
+                tab.sidebar_thumb_rx = None;
+                if let Some((dim, rgba)) = opt_buf {
+                    let ci = egui::ColorImage::from_rgba_unmultiplied(
+                        [dim as usize, dim as usize],
+                        &rgba,
+                    );
+                    let tex = ctx.load_texture(
+                        format!("ufo_sidebar_thumb_{}", tab.metadata.full_path.display()),
+                        ci,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    tab.sidebar_thumb_tex = Some(tex);
+                    ctx.request_repaint();
+                }
+            }
+        }
+        if any_3d_loading || any_thumb_loading {
             ctx.request_repaint();
         }
 
+        if reload_active {
+            self.reload_active_tab();
+        }
         if toggle_fullscreen {
             self.trigger_fullscreen_toggle(ctx);
         }
@@ -1492,10 +1576,9 @@ impl eframe::App for UfoApp {
                                 Some(tab.lines.as_slice()),
                                 tab.image_data.as_mut(),
                                 Some(&mut tab.image_options),
-                                tab.image_tex_2d.as_ref(),
+                                tab.sidebar_thumb_tex.as_ref(),
                                 tab.pdf_data.as_ref(),
                                 Some(&mut tab.pdf_options),
-                                tab.pdf_tex.as_ref(),
                                 tab.model3d_data.as_mut(),
                                 Some(&mut tab.model3d_options),
                                 tab.audio_player.as_mut(),
@@ -1519,7 +1602,6 @@ impl eframe::App for UfoApp {
                                 None,
                                 None,
                                 None,
-                                None,
                                 &self.recent_files,
                                 self.os_reg_status.as_deref(),
                                 &p,
@@ -1528,7 +1610,6 @@ impl eframe::App for UfoApp {
                     } else {
                         render_sidebar(
                             ui,
-                            None,
                             None,
                             None,
                             None,
@@ -1682,7 +1763,11 @@ impl eframe::App for UfoApp {
                             ThemeMode::Light => ThemeMode::Dark,
                         };
                         self.hex_input = color_to_hex(self.theme_cfg.active_slot(self.color_slot));
+                        setup_fonts(ctx, &self.theme_cfg);
                         self.theme_dirty = true;
+                    }
+                    if top_actions.reload_active {
+                        self.reload_active_tab();
                     }
                     if top_actions.toggle_color_picker {
                         self.color_picker_open = !self.color_picker_open;

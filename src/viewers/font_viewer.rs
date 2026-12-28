@@ -200,16 +200,13 @@ impl FontViewerState {
         // Build FontDefinitions cleanly once (preserving theme fonts + Phosphor icons + preview font)
         let mut fonts = FontDefinitions::default();
         let display_bytes = theme_cfg
-            .display_font_path
-            .as_deref()
+            .active_font_path(crate::theme::FontRole::Display)
             .and_then(|p| std::fs::read(p).ok());
         let body_bytes = theme_cfg
-            .body_font_path
-            .as_deref()
+            .active_font_path(crate::theme::FontRole::Body)
             .and_then(|p| std::fs::read(p).ok());
         let mono_bytes = theme_cfg
-            .coding_font_path
-            .as_deref()
+            .active_font_path(crate::theme::FontRole::Coding)
             .and_then(|p| std::fs::read(p).ok());
 
         fonts.font_data.insert(

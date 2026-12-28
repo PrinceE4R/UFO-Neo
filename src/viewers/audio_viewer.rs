@@ -91,6 +91,30 @@ impl LoopMode {
             Self::One => "LOOP ONE",
         }
     }
+
+    pub fn to_config_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::One => "one",
+            Self::All => "all",
+        }
+    }
+
+    pub fn from_config_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Self::Off,
+            "all" => Self::All,
+            _ => Self::One,
+        }
+    }
+
+    pub fn load_saved() -> Self {
+        Self::from_config_str(&crate::theme::load_saved_loop_mode_str())
+    }
+
+    pub fn save(self) {
+        crate::theme::save_loop_mode_str(self.to_config_str());
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +183,7 @@ pub struct AudioPlayer {
     pub viz_bars: Vec<f32>,
     pub viz_peaks: Vec<f32>,
     pub viz_wave: Vec<f32>,
+    viz_agc_peak: f32,
     pub disc_angle: f32,
     disc_drag_angle: Option<f32>,
 
@@ -202,7 +227,7 @@ impl AudioPlayer {
             volume: 0.85,
             muted: false,
             speed: 1.0,
-            loop_mode: LoopMode::Off,
+            loop_mode: LoopMode::load_saved(),
             shuffle: false,
             viz_style: VizStyle::Dual,
             backend_label: "READY".to_string(),
@@ -212,6 +237,7 @@ impl AudioPlayer {
             viz_bars: vec![0.0; 48],
             viz_peaks: vec![0.0; 48],
             viz_wave: vec![0.0; 128],
+            viz_agc_peak: 0.35,
             disc_angle: 0.0,
             disc_drag_angle: None,
             _stream,
@@ -460,32 +486,71 @@ impl AudioPlayer {
             self.last_tick = Instant::now();
         }
 
-        // Update live visualizer bars & waveform from AudioVizTap
+        // Update live visualizer bars & waveform from AudioVizTap using real log-spaced Goertzel spectrum + AGC
         self.tap.snapshot(&mut self.raw_samples);
         let n_bars = self.viz_bars.len();
-        if self.playing && self.raw_samples.len() >= n_bars {
-            let chunk_sz = (self.raw_samples.len() / n_bars).max(1);
-            for i in 0..n_bars {
-                let slice = &self.raw_samples[i * chunk_sz..((i + 1) * chunk_sz).min(self.raw_samples.len())];
-                let mut energy = 0.0f32;
-                let mut diff_energy = 0.0f32;
-                let mut prev = 0.0f32;
-                for &s in slice {
-                    energy += s * s;
-                    diff_energy += (s - prev).abs();
-                    prev = s;
+        if self.playing && self.raw_samples.len() >= 128 {
+            let win_len = self.raw_samples.len().min(512);
+            let start = self.raw_samples.len() - win_len;
+            let samples = &self.raw_samples[start..];
+            let sr = 48_000.0_f32;
+            let f_min = 48.0_f32;
+            let f_max = 14_500.0_f32;
+            let ratio = f_max / f_min;
+            let inv_n = 1.0 / win_len as f32;
+
+            // 1. Compute Hann-windowed Goertzel magnitudes across 48 logarithmic musical frequency bands
+            let mut band_mags = [0.0_f32; 64];
+            let mut frame_max = 0.0001_f32;
+            for i in 0..n_bars.min(64) {
+                let frac = i as f32 / (n_bars.saturating_sub(1).max(1)) as f32;
+                let freq = f_min * ratio.powf(frac);
+                let omega = std::f32::consts::TAU * freq / sr;
+                let coeff = 2.0 * omega.cos();
+                let mut s0;
+                let mut s1 = 0.0_f32;
+                let mut s2 = 0.0_f32;
+                for (j, &x) in samples.iter().enumerate() {
+                    // Hann window suppresses spectral leakage so individual bands move independently
+                    let w = 0.5 * (1.0 - (std::f32::consts::TAU * j as f32 * inv_n).cos());
+                    s0 = x * w + coeff * s1 - s2;
+                    s2 = s1;
+                    s1 = s0;
                 }
-                let rms = (energy / slice.len().max(1) as f32).sqrt();
-                let hi = diff_energy / slice.len().max(1) as f32;
-                // Shape frequency distribution across bars for musical response
-                let freq_t = i as f32 / (n_bars - 1) as f32;
-                let raw_h = ((rms * (1.0 - freq_t * 0.45) + hi * (0.25 + freq_t * 1.4)) * 2.4)
-                    .clamp(0.03, 1.0);
-                self.viz_bars[i] = self.viz_bars[i] * 0.68 + raw_h * 0.32;
+                let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
+                let mag = (power.sqrt() * inv_n * 2.0).max(0.0);
+                // Gentle pink-noise tilt compensation so bass doesn't drown out mids/highs
+                let tilt = 0.65 + frac * 1.45;
+                let shaped = (mag * tilt).powf(0.68);
+                band_mags[i] = shaped;
+                if shaped > frame_max {
+                    frame_max = shaped;
+                }
+            }
+
+            // 2. Adaptive rolling peak (AGC) so both quiet & loud tracks breathe across 8%..88% without ceiling pinning
+            if frame_max > self.viz_agc_peak {
+                self.viz_agc_peak = self.viz_agc_peak * 0.72 + frame_max * 0.28;
+            } else {
+                self.viz_agc_peak = (self.viz_agc_peak * (1.0 - (dt * 0.55).min(0.15))).max(0.06);
+            }
+            let norm_div = (self.viz_agc_peak * 1.18).max(0.06);
+
+            // 3. Soft-knee mapping + snappy attack / smooth gravity release
+            for i in 0..n_bars.min(64) {
+                let x = (band_mags[i] / norm_div).max(0.0);
+                let target = (x / (1.0 + x * 0.35)).clamp(0.02, 0.94);
+                let prev = self.viz_bars[i];
+                let alpha = if target > prev {
+                    (dt * 26.0).clamp(0.28, 0.65)
+                } else {
+                    (dt * 11.0).clamp(0.10, 0.32)
+                };
+                self.viz_bars[i] = prev + (target - prev) * alpha;
                 if self.viz_bars[i] > self.viz_peaks[i] {
                     self.viz_peaks[i] = self.viz_bars[i];
                 } else {
-                    self.viz_peaks[i] = (self.viz_peaks[i] - dt * 0.65).max(self.viz_bars[i]);
+                    self.viz_peaks[i] = (self.viz_peaks[i] - dt * 0.55).max(self.viz_bars[i]);
                 }
             }
             let wave_len = self.viz_wave.len();

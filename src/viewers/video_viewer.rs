@@ -1,6 +1,7 @@
 use crate::detector::detect_video_extension;
 use crate::spring::track_tooltip;
 use crate::theme::Palette;
+use crate::viewers::audio_viewer::LoopMode;
 use crate::viewers::media_probe::{
     active_subtitle_at, discover_sibling_playlist, extract_embedded_subtitles,
     find_sidecar_subtitles, find_tool, format_timecode, probe_media, silent_command,
@@ -300,6 +301,7 @@ pub struct VideoPlayer {
     pub volume: f32,
     pub muted: bool,
     pub speed: f32,
+    pub loop_mode: LoopMode,
     pub scale_mode: VideoScaleMode,
     pub crt: CrtConfig,
     pub active_audio_track: usize,
@@ -382,6 +384,7 @@ impl VideoPlayer {
             volume: 0.85,
             muted: false,
             speed: 1.0,
+            loop_mode: LoopMode::load_saved(),
             scale_mode: VideoScaleMode::Fit,
             crt: CrtConfig::default(),
             active_audio_track: 0,
@@ -696,7 +699,21 @@ impl VideoPlayer {
             if self.info.duration_secs <= 0.0
                 || self.position_secs >= self.info.duration_secs - 0.5
             {
-                self.playing = false;
+                match self.loop_mode {
+                    LoopMode::One => {
+                        self.start_from(0.0, true);
+                    }
+                    LoopMode::All => {
+                        if self.playlist.len() > 1 {
+                            let _ = self.next_video();
+                        } else {
+                            self.start_from(0.0, true);
+                        }
+                    }
+                    LoopMode::Off => {
+                        self.playing = false;
+                    }
+                }
             }
         }
     }

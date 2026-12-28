@@ -244,7 +244,8 @@ pub fn render_file_thumbnail_card(input: &Path, dim: u32) -> Result<Vec<u8>, Str
         FileFormat::Image { kind, .. } => {
             if let Ok(img) = decode_image_file(input, &bytes, kind) {
                 if let Some(src) = img.current_rgba(0) {
-                    let cover = style == ThumbStyle::PhotoLandscape;
+                    // Use "fit" mode for all image thumbnails & synced previews so nothing is cropped
+                    let cover = false;
                     blit_masked(
                         &mut fb,
                         &inner_mask,

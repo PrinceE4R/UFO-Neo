@@ -40,6 +40,7 @@ pub struct TopBarActions {
     pub toggle_theme: bool,
     pub toggle_color_picker: bool,
     pub toggle_clock_calendar: bool,
+    pub reload_active: bool,
     pub toggle_fullscreen: bool,
 }
 
@@ -80,6 +81,7 @@ pub fn render_topbar(
         toggle_theme: false,
         toggle_color_picker: false,
         toggle_clock_calendar: false,
+        reload_active: false,
         toggle_fullscreen: false,
     };
 
@@ -170,9 +172,9 @@ pub fn render_topbar(
                     }
 
                     // Visual left-to-right order (emitted right-to-left):
-                    // (calendar & clock) (theme) (scroll left) (scroll right) (full screen)
+                    // (calendar & clock) (theme) (scroll left) (scroll right) (reload) (full screen)
 
-                    // 5. Fullscreen (F11) icon button (rightmost)
+                    // 6. Fullscreen (F11) icon button (rightmost)
                     let fs_icon = if is_fullscreen {
                         egui_phosphor::regular::CORNERS_IN
                     } else {
@@ -184,7 +186,21 @@ pub fn render_topbar(
                         actions.toggle_fullscreen = true;
                     }
 
-                    // 4 & 3. Tab overflow scroll arrows (< and >) between Theme and Fullscreen
+                    // 5. Reload current/selected tab from disk (between scroll right and fullscreen)
+                    if !tabs.is_empty() {
+                        let rel_resp = pill_button(
+                            ui,
+                            egui_phosphor::regular::ARROW_CLOCKWISE,
+                            false,
+                            p,
+                        );
+                        track_tooltip(&rel_resp, "RELOAD ACTIVE FILE (F5 / CTRL+R)");
+                        if rel_resp.clicked() {
+                            actions.reload_active = true;
+                        }
+                    }
+
+                    // 4 & 3. Tab overflow scroll arrows (< and >) between Theme and Reload
                     let scroll_id_ref = egui::Id::new("ufo_tab_strip_scroll");
                     let tabs_overflow = !tabs.is_empty()
                         && ui
@@ -934,11 +950,13 @@ pub fn render_color_picker_window(
                     theme_cfg.mode = ThemeMode::Dark;
                     *hex_buf = color_to_hex(theme_cfg.active_slot(*color_slot));
                     changed = true;
+                    fonts_changed = true;
                 }
                 if pill_button(ui, &light_lbl, theme_cfg.mode == ThemeMode::Light, p).clicked() {
                     theme_cfg.mode = ThemeMode::Light;
                     *hex_buf = color_to_hex(theme_cfg.active_slot(*color_slot));
                     changed = true;
+                    fonts_changed = true;
                 }
             });
 
@@ -1057,8 +1075,12 @@ pub fn render_color_picker_window(
                 ui.vertical(|ui| {
                     ui.set_width(268.0);
 
+            let mode_tag = match theme_cfg.mode {
+                ThemeMode::Dark => "DARK MODE",
+                ThemeMode::Light => "LIGHT MODE",
+            };
             ui.label(
-                egui::RichText::new("TYPOGRAPHY (INSTALLED SYSTEM FONTS)")
+                egui::RichText::new(format!("TYPOGRAPHY · {} FONTS", mode_tag))
                     .monospace()
                     .size(10.0)
                     .color(p.text_muted),
@@ -1078,11 +1100,12 @@ pub fn render_color_picker_window(
             });
 
             ui.add_space(6.0);
-            let (cur_owned, def_name) = match *active_font_role {
-                crate::theme::FontRole::Display => (theme_cfg.display_font_path.clone(), "Default (Syne / Zen Dots)"),
-                crate::theme::FontRole::Body => (theme_cfg.body_font_path.clone(), "Default (Space Grotesk)"),
-                crate::theme::FontRole::Coding => (theme_cfg.coding_font_path.clone(), "Default (Roboto Mono)"),
+            let def_name = match *active_font_role {
+                crate::theme::FontRole::Display => "Default (Syne / Zen Dots)",
+                crate::theme::FontRole::Body => "Default (Space Grotesk)",
+                crate::theme::FontRole::Coding => "Default (Roboto Mono)",
             };
+            let cur_owned = theme_cfg.active_font_path(*active_font_role).map(|s| s.to_string());
             let cur_lbl = crate::theme::font_label_for_path(cur_owned.as_deref(), def_name);
             let is_default_font = cur_owned.is_none();
             ui.horizontal(|ui| {
@@ -1090,15 +1113,11 @@ pub fn render_color_picker_window(
                     egui::RichText::new(format!("ACTIVE: {}", cur_lbl))
                         .monospace()
                         .size(10.0)
-                        .color(p.accent),
+                        .color(p.accent_text),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if pill_button(ui, "DEFAULT", is_default_font, p).clicked() {
-                        match *active_font_role {
-                            crate::theme::FontRole::Display => theme_cfg.display_font_path = None,
-                            crate::theme::FontRole::Body => theme_cfg.body_font_path = None,
-                            crate::theme::FontRole::Coding => theme_cfg.coding_font_path = None,
-                        }
+                        *theme_cfg.active_font_path_mut(*active_font_role) = None;
                         changed = true;
                         fonts_changed = true;
                     }
@@ -1150,11 +1169,7 @@ pub fn render_color_picker_window(
                                         )
                                         .on_hover_cursor(CursorIcon::PointingHand);
                                     if resp.clicked() {
-                                        match *active_font_role {
-                                            crate::theme::FontRole::Display => theme_cfg.display_font_path = Some(path_str),
-                                            crate::theme::FontRole::Body => theme_cfg.body_font_path = Some(path_str),
-                                            crate::theme::FontRole::Coding => theme_cfg.coding_font_path = Some(path_str),
-                                        }
+                                        *theme_cfg.active_font_path_mut(*active_font_role) = Some(path_str);
                                         changed = true;
                                         fonts_changed = true;
                                     }
@@ -1989,6 +2004,7 @@ pub fn render_audio_bottom_bar(
                     track_tooltip(&loop_r, "CYCLE LOOP MODE");
                     if loop_r.clicked() {
                         player.loop_mode = player.loop_mode.next();
+                        player.loop_mode.save();
                     }
 
                     let shuf_r = pill_button(
@@ -2187,6 +2203,18 @@ pub fn render_video_bottom_bar(
                     track_tooltip(&fit_r, "FIT TO VIEWPORT");
                     if fit_r.clicked() {
                         player.scale_mode = VideoScaleMode::Fit;
+                    }
+
+                    let loop_r = pill_button(
+                        ui,
+                        player.loop_mode.label(),
+                        player.loop_mode != crate::viewers::audio_viewer::LoopMode::Off,
+                        p,
+                    );
+                    track_tooltip(&loop_r, "CYCLE VIDEO LOOP MODE (OFF / ALL / ONE)");
+                    if loop_r.clicked() {
+                        player.loop_mode = player.loop_mode.next();
+                        player.loop_mode.save();
                     }
 
                     let spd_lbl = format!("{:.2}x", player.speed);
@@ -2428,78 +2456,57 @@ pub fn render_clock_calendar_window(
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
                     ui.horizontal_top(|ui| {
+                        // Persistent interactive Calendar state (0=Days, 1=Months, 2=Years)
+                        let cal_mode_id = egui::Id::new("ufo_cal_picker_mode");
+                        let cal_sel_id = egui::Id::new("ufo_cal_selected_ymd");
+                        let cal_yr_page_id = egui::Id::new("ufo_cal_year_page");
+                        let mut cal_mode: u8 = ui.ctx().data(|d| d.get_temp(cal_mode_id)).unwrap_or(0);
+                        let mut sel_ymd: (i32, u32, u32) = ui
+                            .ctx()
+                            .data(|d| d.get_temp(cal_sel_id))
+                            .unwrap_or((today_y, today_m, today_d));
+                        let mut year_page_start: i32 = ui
+                            .ctx()
+                            .data(|d| d.get_temp(cal_yr_page_id))
+                            .unwrap_or((*cal_year / 12) * 12);
+
                         // =========================================================
-                        // LEFT COLUMN: REFINED NEO-SWISS CIRCULAR WATCH FACE
+                        // LEFT COLUMN: CLEAN MINIMALIST NEO-SWISS WATCH FACE
                         // =========================================================
                         ui.vertical(|ui| {
-                            ui.set_width(226.0);
-                            let dial_box = 204.0;
+                            ui.set_width(216.0);
+                            let dial_box = 186.0;
                             let (dial_rect, _) = ui.allocate_exact_size(
-                                Vec2::new(226.0, dial_box),
+                                Vec2::new(216.0, dial_box),
                                 Sense::hover(),
                             );
                             let painter = ui.painter();
                             let c = dial_rect.center();
-                            let r = 94.0f32;
+                            let r = 86.0f32;
 
-                            // Outer bezel + deep dial face
+                            // Clean recessed circular dial with subtle outer ring
                             painter.circle_filled(c, r, p.bg_canvas);
-                            painter.circle_stroke(c, r, Stroke::new(1.5_f32, p.border_strong));
-                            painter.circle_stroke(
-                                c,
-                                r - 4.0,
-                                Stroke::new(0.8_f32, p.border_subtle),
-                            );
+                            painter.circle_stroke(c, r, Stroke::new(1.4_f32, p.border_strong));
 
-                            // 60 precision ticks
-                            for i in 0..60 {
-                                let ang = (i as f32 / 60.0) * std::f32::consts::TAU
+                            // Minimal 12 hour markers (accented cardinals at 12/3/6/9, crisp dots elsewhere)
+                            for i in 0..12 {
+                                let ang = (i as f32 / 12.0) * std::f32::consts::TAU
                                     - std::f32::consts::FRAC_PI_2;
-                                let is_cardinal = i % 15 == 0;
-                                let is_hour = i % 5 == 0;
-                                let outer = r - 7.0;
-                                let inner = if is_cardinal {
-                                    r - 17.0
-                                } else if is_hour {
-                                    r - 13.5
+                                let is_cardinal = i % 3 == 0;
+                                if is_cardinal {
+                                    let outer = r - 7.0;
+                                    let inner = r - 17.0;
+                                    let p1 = Pos2::new(c.x + ang.cos() * inner, c.y + ang.sin() * inner);
+                                    let p2 = Pos2::new(c.x + ang.cos() * outer, c.y + ang.sin() * outer);
+                                    painter.line_segment([p1, p2], Stroke::new(2.4_f32, p.text_primary));
                                 } else {
-                                    r - 10.0
-                                };
-                                let (w, col) = if is_cardinal {
-                                    (2.2_f32, p.text_primary)
-                                } else if is_hour {
-                                    (1.3_f32, p.text_secondary)
-                                } else {
-                                    (0.7_f32, p.border_subtle)
-                                };
-                                let p1 = Pos2::new(c.x + ang.cos() * inner, c.y + ang.sin() * inner);
-                                let p2 = Pos2::new(c.x + ang.cos() * outer, c.y + ang.sin() * outer);
-                                painter.line_segment([p1, p2], Stroke::new(w, col));
+                                    let dot_r = r - 11.0;
+                                    let pt = Pos2::new(c.x + ang.cos() * dot_r, c.y + ang.sin() * dot_r);
+                                    painter.circle_filled(pt, 1.6, p.text_muted);
+                                }
                             }
 
-                            // Minimalist digital time readout inside upper dial
-                            let digital_main = if *clock_24h {
-                                now.format("%H:%M").to_string()
-                            } else {
-                                now.format("%-I:%M %p").to_string()
-                            };
-                            let digital_sec = now.format(":%S").to_string();
-                            painter.text(
-                                Pos2::new(c.x, c.y - r * 0.42),
-                                egui::Align2::CENTER_CENTER,
-                                digital_main,
-                                FontId::monospace(14.5),
-                                p.text_primary,
-                            );
-                            painter.text(
-                                Pos2::new(c.x, c.y - r * 0.24),
-                                egui::Align2::CENTER_CENTER,
-                                digital_sec,
-                                FontId::monospace(10.0),
-                                p.text_muted,
-                            );
-
-                            // Smooth continuous hand angles
+                            // Smooth continuous hand angles (no cluttered text inside the dial!)
                             let secs_f = now.second() as f32
                                 + (now.nanosecond() as f32 / 1_000_000_000.0);
                             let mins_f = now.minute() as f32 + secs_f / 60.0;
@@ -2512,61 +2519,76 @@ pub fn render_clock_calendar_window(
                             let sec_ang = (secs_f / 60.0) * std::f32::consts::TAU
                                 - std::f32::consts::FRAC_PI_2;
 
-                            // Hour hand: sleek hollow outlined capsule (elevated from reference)
+                            // Hour hand: refined solid pill
                             paint_capsule_hand(
                                 painter,
                                 c,
                                 hr_ang,
-                                -10.0,
-                                r * 0.50,
-                                5.6,
-                                Color32::from_rgba_unmultiplied(
-                                    p.bg_canvas.r(),
-                                    p.bg_canvas.g(),
-                                    p.bg_canvas.b(),
-                                    210,
-                                ),
-                                Stroke::new(1.5_f32, p.text_primary),
+                                -8.0,
+                                r * 0.48,
+                                4.4,
+                                p.text_primary,
+                                Stroke::NONE,
                             );
 
-                            // Minute hand: bold solid theme-accented capsule
+                            // Minute hand: slender precision capsule
                             paint_capsule_hand(
                                 painter,
                                 c,
                                 min_ang,
-                                -12.0,
+                                -10.0,
                                 r * 0.72,
-                                3.4,
-                                p.accent_text,
+                                2.8,
+                                p.text_secondary,
                                 Stroke::NONE,
                             );
 
-                            // Second hand: precision sweeping needle with counterweight tail
+                            // Second hand: crisp accent sweeping needle with counterweight tail
                             let sec_tail = Pos2::new(
-                                c.x - sec_ang.cos() * 16.0,
-                                c.y - sec_ang.sin() * 16.0,
+                                c.x - sec_ang.cos() * 14.0,
+                                c.y - sec_ang.sin() * 14.0,
                             );
                             let sec_tip = Pos2::new(
-                                c.x + sec_ang.cos() * (r * 0.80),
-                                c.y + sec_ang.sin() * (r * 0.80),
+                                c.x + sec_ang.cos() * (r * 0.78),
+                                c.y + sec_ang.sin() * (r * 0.78),
                             );
                             painter.line_segment(
                                 [sec_tail, sec_tip],
-                                Stroke::new(1.1_f32, p.text_secondary),
+                                Stroke::new(1.3_f32, p.accent_text),
                             );
 
                             // Center pivot jewel
-                            painter.circle_filled(c, 5.2, p.text_primary);
-                            painter.circle_filled(c, 2.4, p.bg_canvas);
+                            painter.circle_filled(c, 4.4, p.accent_text);
+                            painter.circle_filled(c, 1.9, p.bg_canvas);
 
                             ui.add_space(6.0);
-                            // Date & weekday readout centered below dial
+                            // Crisp digital time pill cleanly placed BELOW the dial (zero hand overlap!)
+                            let digital_full = if *clock_24h {
+                                now.format("%H:%M:%S").to_string()
+                            } else {
+                                now.format("%-I:%M:%S %p").to_string()
+                            };
                             ui.vertical_centered(|ui| {
+                                egui::Frame::NONE
+                                    .fill(p.bg_canvas)
+                                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                                    .corner_radius(CornerRadius::same(11))
+                                    .inner_margin(Margin::symmetric(12, 4))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(digital_full)
+                                                .monospace()
+                                                .size(13.5)
+                                                .strong()
+                                                .color(p.text_primary),
+                                        );
+                                    });
+                                ui.add_space(4.0);
                                 ui.label(
                                     egui::RichText::new(
                                         now.format("%A").to_string().to_uppercase(),
                                     )
-                                    .font(display_font(12.0))
+                                    .font(display_font(11.0))
                                     .color(p.accent_text),
                                 );
                                 ui.label(
@@ -2574,7 +2596,7 @@ pub fn render_clock_calendar_window(
                                         now.format("%d %B %Y").to_string().to_uppercase(),
                                     )
                                     .monospace()
-                                    .size(10.5)
+                                    .size(10.0)
                                     .color(p.text_secondary),
                                 );
                             });
@@ -2582,28 +2604,47 @@ pub fn render_clock_calendar_window(
 
                         // Crisp vertical divider
                         let (div_r, _) =
-                            ui.allocate_exact_size(Vec2::new(1.0, 248.0), Sense::hover());
+                            ui.allocate_exact_size(Vec2::new(1.0, 266.0), Sense::hover());
                         ui.painter()
                             .rect_filled(div_r, CornerRadius::ZERO, p.border_subtle);
                         ui.add_space(10.0);
 
                         // =========================================================
-                        // RIGHT COLUMN: INTERACTIVE MONTHLY CALENDAR
+                        // RIGHT COLUMN: INTERACTIVE YEAR / MONTH / DATE CALENDAR
                         // =========================================================
                         ui.vertical(|ui| {
-                            ui.set_width(278.0);
+                            ui.set_width(284.0);
 
-                            // Month navigation header
+                            // Interactive Month & Year selector pills + prev/today/next controls
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} {}",
-                                        month_name_upper(*cal_month),
-                                        *cal_year
-                                    ))
-                                    .font(display_font(12.5))
-                                    .color(p.text_primary),
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let m_lbl = format!(
+                                    "{} {}",
+                                    &month_name_upper(*cal_month)[..3],
+                                    if cal_mode == 1 { "▴" } else { "▾" }
                                 );
+                                let m_r = pill_button(ui, &m_lbl, cal_mode == 1, p);
+                                track_tooltip(&m_r, "PICK MONTH");
+                                if m_r.clicked() {
+                                    cal_mode = if cal_mode == 1 { 0 } else { 1 };
+                                }
+
+                                let y_lbl = format!(
+                                    "{} {}",
+                                    *cal_year,
+                                    if cal_mode == 2 { "▴" } else { "▾" }
+                                );
+                                let y_r = pill_button(ui, &y_lbl, cal_mode == 2, p);
+                                track_tooltip(&y_r, "PICK YEAR");
+                                if y_r.clicked() {
+                                    if cal_mode == 2 {
+                                        cal_mode = 0;
+                                    } else {
+                                        year_page_start = (*cal_year / 12) * 12;
+                                        cal_mode = 2;
+                                    }
+                                }
+
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -2616,18 +2657,28 @@ pub fn render_clock_calendar_window(
                                         )
                                         .clicked()
                                         {
-                                            if *cal_month >= 12 {
-                                                *cal_month = 1;
-                                                *cal_year += 1;
-                                            } else {
-                                                *cal_month += 1;
+                                            match cal_mode {
+                                                2 => year_page_start += 12,
+                                                1 => *cal_year += 1,
+                                                _ => {
+                                                    if *cal_month >= 12 {
+                                                        *cal_month = 1;
+                                                        *cal_year += 1;
+                                                    } else {
+                                                        *cal_month += 1;
+                                                    }
+                                                }
                                             }
                                         }
-                                        let is_cur_month =
-                                            *cal_year == today_y && *cal_month == today_m;
-                                        if pill_button(ui, "TODAY", is_cur_month, p).clicked() {
+                                        let is_today_view = *cal_year == today_y
+                                            && *cal_month == today_m
+                                            && cal_mode == 0
+                                            && sel_ymd == (today_y, today_m, today_d);
+                                        if pill_button(ui, "TODAY", is_today_view, p).clicked() {
                                             *cal_year = today_y;
                                             *cal_month = today_m;
+                                            sel_ymd = (today_y, today_m, today_d);
+                                            cal_mode = 0;
                                         }
                                         if pill_button(
                                             ui,
@@ -2637,11 +2688,17 @@ pub fn render_clock_calendar_window(
                                         )
                                         .clicked()
                                         {
-                                            if *cal_month <= 1 {
-                                                *cal_month = 12;
-                                                *cal_year -= 1;
-                                            } else {
-                                                *cal_month -= 1;
+                                            match cal_mode {
+                                                2 => year_page_start -= 12,
+                                                1 => *cal_year -= 1,
+                                                _ => {
+                                                    if *cal_month <= 1 {
+                                                        *cal_month = 12;
+                                                        *cal_year -= 1;
+                                                    } else {
+                                                        *cal_month -= 1;
+                                                    }
+                                                }
                                             }
                                         }
                                     },
@@ -2650,121 +2707,265 @@ pub fn render_clock_calendar_window(
 
                             ui.add_space(10.0);
 
-                            // Weekday headers (Monday - Sunday)
-                            let cell_w = 37.0;
-                            let cell_h = 28.0;
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 2.5;
-                                for (di, wd) in ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
-                                    .iter()
-                                    .enumerate()
-                                {
-                                    let (r_wd, _) = ui.allocate_exact_size(
-                                        Vec2::new(cell_w, 18.0),
-                                        Sense::hover(),
-                                    );
-                                    ui.painter().text(
-                                        r_wd.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        *wd,
-                                        FontId::monospace(10.0),
-                                        if di >= 5 { p.accent_text } else { p.text_muted },
-                                    );
+                            if cal_mode == 1 {
+                                // 3x4 Quick Month Grid
+                                let months = [
+                                    "JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+                                    "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+                                ];
+                                let mw = 88.0;
+                                let mh = 42.0;
+                                for row in 0..4 {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        for col in 0..3 {
+                                            let m_idx = (row * 3 + col + 1) as u32;
+                                            let is_cur = m_idx == *cal_month;
+                                            let (rect, resp) = ui.allocate_exact_size(
+                                                Vec2::new(mw, mh),
+                                                Sense::click(),
+                                            );
+                                            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                                            let bg = if is_cur {
+                                                p.accent
+                                            } else if resp.hovered() {
+                                                p.bg_surface_alt
+                                            } else {
+                                                p.bg_canvas
+                                            };
+                                            ui.painter().rect(
+                                                rect,
+                                                CornerRadius::same(10),
+                                                bg,
+                                                Stroke::new(
+                                                    1.0_f32,
+                                                    if is_cur { p.border_strong } else { p.border_subtle },
+                                                ),
+                                                StrokeKind::Inside,
+                                            );
+                                            ui.painter().text(
+                                                rect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                months[(m_idx - 1) as usize],
+                                                FontId::monospace(11.5),
+                                                if is_cur { p.on_accent } else { p.text_primary },
+                                            );
+                                            if resp.clicked() {
+                                                *cal_month = m_idx;
+                                                cal_mode = 0;
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(4.0);
                                 }
-                            });
-
-                            ui.add_space(4.0);
-
-                            // Calendar day grid (6 rows max)
-                            let first_offset = NaiveDate::from_ymd_opt(*cal_year, *cal_month, 1)
-                                .map(|d| d.weekday().num_days_from_monday() as usize)
-                                .unwrap_or(0);
-                            let total_days = days_in_month(*cal_year, *cal_month) as usize;
-                            let total_cells = first_offset + total_days;
-                            let rows = (total_cells + 6) / 7;
-
-                            for row in 0..rows {
+                            } else if cal_mode == 2 {
+                                // 3x4 Quick Year Grid (12-year pages with < / >)
+                                let yw = 88.0;
+                                let yh = 42.0;
+                                for row in 0..4 {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        for col in 0..3 {
+                                            let yr = year_page_start + (row * 3 + col) as i32;
+                                            let is_cur = yr == *cal_year;
+                                            let is_now = yr == today_y;
+                                            let (rect, resp) = ui.allocate_exact_size(
+                                                Vec2::new(yw, yh),
+                                                Sense::click(),
+                                            );
+                                            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                                            let bg = if is_cur {
+                                                p.accent
+                                            } else if resp.hovered() {
+                                                p.bg_surface_alt
+                                            } else {
+                                                p.bg_canvas
+                                            };
+                                            let stroke_col = if is_now && !is_cur {
+                                                p.accent_text
+                                            } else if is_cur {
+                                                p.border_strong
+                                            } else {
+                                                p.border_subtle
+                                            };
+                                            ui.painter().rect(
+                                                rect,
+                                                CornerRadius::same(10),
+                                                bg,
+                                                Stroke::new(1.0_f32, stroke_col),
+                                                StrokeKind::Inside,
+                                            );
+                                            ui.painter().text(
+                                                rect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                format!("{}", yr),
+                                                FontId::monospace(11.5),
+                                                if is_cur { p.on_accent } else { p.text_primary },
+                                            );
+                                            if resp.clicked() {
+                                                *cal_year = yr;
+                                                cal_mode = 0;
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                            } else {
+                                // Weekday headers (Monday - Sunday)
+                                let cell_w = 38.0;
+                                let cell_h = 28.0;
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 2.5;
-                                    for col in 0..7 {
-                                        let slot = row * 7 + col;
-                                        let (rect, resp) = ui.allocate_exact_size(
-                                            Vec2::new(cell_w, cell_h),
+                                    for (di, wd) in ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+                                        .iter()
+                                        .enumerate()
+                                    {
+                                        let (r_wd, _) = ui.allocate_exact_size(
+                                            Vec2::new(cell_w, 18.0),
                                             Sense::hover(),
                                         );
-                                        if slot >= first_offset && slot < first_offset + total_days {
-                                            let day_num = (slot - first_offset + 1) as u32;
-                                            let is_today = *cal_year == today_y
-                                                && *cal_month == today_m
-                                                && day_num == today_d;
-                                            let is_weekend = col >= 5;
-                                            if is_today {
-                                                let stroke_col = if crate::theme::contrast_ratio(
-                                                    p.accent,
-                                                    p.bg_surface,
-                                                ) < 1.8
-                                                {
-                                                    p.border_strong
-                                                } else {
-                                                    p.accent
-                                                };
-                                                ui.painter().rect(
-                                                    rect.shrink(1.5),
-                                                    CornerRadius::same(10),
-                                                    p.accent,
-                                                    Stroke::new(1.0_f32, stroke_col),
-                                                    StrokeKind::Inside,
-                                                );
-                                                ui.painter().text(
-                                                    rect.center(),
-                                                    egui::Align2::CENTER_CENTER,
-                                                    format!("{}", day_num),
-                                                    FontId::monospace(11.5),
-                                                    p.on_accent,
-                                                );
-                                            } else {
-                                                if resp.hovered() {
-                                                    ui.painter().rect_filled(
+                                        ui.painter().text(
+                                            r_wd.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            *wd,
+                                            FontId::monospace(10.0),
+                                            if di >= 5 { p.accent_text } else { p.text_muted },
+                                        );
+                                    }
+                                });
+
+                                ui.add_space(4.0);
+
+                                // Clickable Calendar day grid (6 rows max)
+                                let first_offset = NaiveDate::from_ymd_opt(*cal_year, *cal_month, 1)
+                                    .map(|d| d.weekday().num_days_from_monday() as usize)
+                                    .unwrap_or(0);
+                                let total_days = days_in_month(*cal_year, *cal_month) as usize;
+                                let total_cells = first_offset + total_days;
+                                let rows = (total_cells + 6) / 7;
+
+                                for row in 0..rows {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.5;
+                                        for col in 0..7 {
+                                            let slot = row * 7 + col;
+                                            let has_day = slot >= first_offset
+                                                && slot < first_offset + total_days;
+                                            let (rect, resp) = ui.allocate_exact_size(
+                                                Vec2::new(cell_w, cell_h),
+                                                if has_day { Sense::click() } else { Sense::hover() },
+                                            );
+                                            if has_day {
+                                                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                                                let day_num = (slot - first_offset + 1) as u32;
+                                                let is_today = *cal_year == today_y
+                                                    && *cal_month == today_m
+                                                    && day_num == today_d;
+                                                let is_selected = sel_ymd == (*cal_year, *cal_month, day_num);
+                                                let is_weekend = col >= 5;
+                                                if resp.clicked() {
+                                                    sel_ymd = (*cal_year, *cal_month, day_num);
+                                                }
+                                                if is_today {
+                                                    let stroke_col = if crate::theme::contrast_ratio(
+                                                        p.accent,
+                                                        p.bg_surface,
+                                                    ) < 1.8
+                                                    {
+                                                        p.border_strong
+                                                    } else {
+                                                        p.accent
+                                                    };
+                                                    ui.painter().rect(
+                                                        rect.shrink(1.5),
+                                                        CornerRadius::same(10),
+                                                        p.accent,
+                                                        Stroke::new(1.2_f32, stroke_col),
+                                                        StrokeKind::Inside,
+                                                    );
+                                                    ui.painter().text(
+                                                        rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        format!("{}", day_num),
+                                                        FontId::monospace(11.5),
+                                                        p.on_accent,
+                                                    );
+                                                } else if is_selected {
+                                                    ui.painter().rect(
                                                         rect.shrink(1.5),
                                                         CornerRadius::same(10),
                                                         p.bg_surface_alt,
+                                                        Stroke::new(1.3_f32, p.accent_text),
+                                                        StrokeKind::Inside,
+                                                    );
+                                                    ui.painter().text(
+                                                        rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        format!("{}", day_num),
+                                                        FontId::monospace(11.5),
+                                                        p.accent_text,
+                                                    );
+                                                } else {
+                                                    if resp.hovered() {
+                                                        ui.painter().rect_filled(
+                                                            rect.shrink(1.5),
+                                                            CornerRadius::same(10),
+                                                            p.bg_surface_alt,
+                                                        );
+                                                    }
+                                                    ui.painter().text(
+                                                        rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        format!("{}", day_num),
+                                                        FontId::monospace(11.0),
+                                                        if is_weekend {
+                                                            p.text_secondary
+                                                        } else {
+                                                            p.text_primary
+                                                        },
                                                     );
                                                 }
-                                                ui.painter().text(
-                                                    rect.center(),
-                                                    egui::Align2::CENTER_CENTER,
-                                                    format!("{}", day_num),
-                                                    FontId::monospace(11.0),
-                                                    if is_weekend {
-                                                        p.text_secondary
-                                                    } else {
-                                                        p.text_primary
-                                                    },
-                                                );
                                             }
                                         }
-                                    }
-                                });
+                                    });
+                                }
                             }
 
                             ui.add_space(6.0);
+                            // Selected date summary + day delta vs today
+                            let footer_txt = if let (Some(sel_d), Some(tod_d)) = (
+                                NaiveDate::from_ymd_opt(sel_ymd.0, sel_ymd.1, sel_ymd.2),
+                                NaiveDate::from_ymd_opt(today_y, today_m, today_d),
+                            ) {
+                                let delta = (sel_d - tod_d).num_days();
+                                let delta_lbl = if delta == 0 {
+                                    "TODAY".to_string()
+                                } else if delta > 0 {
+                                    format!("+{}D", delta)
+                                } else {
+                                    format!("{}D", delta)
+                                };
+                                format!(
+                                    "{} · {} · WK {:02}",
+                                    sel_d.format("%a %d %b %Y").to_string().to_uppercase(),
+                                    delta_lbl,
+                                    sel_d.iso_week().week()
+                                )
+                            } else {
+                                format!("WEEK {:02} · DAY {}", now.iso_week().week(), now.ordinal())
+                            };
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "WEEK {:02}  ·  DAY {} OF {}",
-                                    now.iso_week().week(),
-                                    now.ordinal(),
-                                    if (today_y % 4 == 0 && today_y % 100 != 0)
-                                        || (today_y % 400 == 0)
-                                    {
-                                        366
-                                    } else {
-                                        365
-                                    }
-                                ))
-                                .monospace()
-                                .size(9.5)
-                                .color(p.text_muted),
+                                egui::RichText::new(footer_txt)
+                                    .monospace()
+                                    .size(9.5)
+                                    .color(p.text_muted),
                             );
+                        });
+
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(cal_mode_id, cal_mode);
+                            d.insert_temp(cal_sel_id, sel_ymd);
+                            d.insert_temp(cal_yr_page_id, year_page_start);
                         });
                     });
                 });

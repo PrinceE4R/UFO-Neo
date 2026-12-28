@@ -117,7 +117,7 @@ impl Default for ImageViewOptions {
             hdr_dragging: false,
             hdr_refine_timer: 0.0,
             sphere_dirty: true,
-            nav_preset: NavPreset3D::OpenSCAD,
+            nav_preset: NavPreset3D::Blender,
             folder_images: Vec::new(),
             folder_idx: 0,
             folder_search_open: false,
@@ -969,8 +969,8 @@ fn render_2d_viewport(
         );
     }
 
-    // Figma-style Pixel Grid overlay when zoomed in hard (each source pixel / SVG unit >= 8 screen pts)
-    if opts.zoom >= 8.0 {
+    // Figma-style Pixel Grid overlay when zoomed in hard (hidden when Grid toggle is OFF)
+    if opts.checkerboard && opts.zoom >= 8.0 {
         let vis = img_rect.intersect(canvas_rect);
         if vis.width() > 2.0 && vis.height() > 2.0 {
             let step = opts.zoom;
@@ -1104,10 +1104,10 @@ fn render_3d_viewport(
         NavDragAction::None => {}
     }
 
-    // Fly Navigation in 3D / HDRI 360° view: WASD + Space/Ctrl + Right-Click look
+    // Fly Navigation in 3D / HDRI 360° view: strictly scoped to GodotFly preset so it never fights other presets
     let fly_allowed = !wants_kb
         && (resp.hovered() || rmb)
-        && (opts.nav_preset == NavPreset3D::GodotFly || rmb);
+        && opts.nav_preset == NavPreset3D::GodotFly;
     if fly_allowed {
         let boost = if shift { 2.2 } else { 1.0 };
         let yaw_step = ((if d_down { 1.0_f32 } else { 0.0 }) - (if a_down { 1.0_f32 } else { 0.0 }))
@@ -1132,13 +1132,13 @@ fn render_3d_viewport(
         }
     }
 
-    // Scroll / Touchpad two-finger & pinch to adjust 3D FOV or orbit smoothly
-    if resp.hovered() {
+    // Scroll / Touchpad two-finger & pinch to adjust 3D FOV or orbit smoothly (never fight active drag)
+    if resp.hovered() && drag_action == NavDragAction::None {
         let (zoom_d, smooth_scroll) = ui.ctx().input(|i| (i.zoom_delta(), i.smooth_scroll_delta));
         if (zoom_d - 1.0).abs() > 0.001 {
             opts.fov_spring.target = (opts.fov_spring.target / zoom_d).clamp(25.0, 120.0);
             opts.sphere_dirty = true;
-        } else if smooth_scroll.x.abs() > 0.1 {
+        } else if opts.nav_preset == NavPreset3D::Touchpad && smooth_scroll.x.abs() > 0.1 {
             let next_yaw = opts.yaw_spring.value - smooth_scroll.x * 0.0055;
             let next_pitch = (opts.pitch_spring.value + smooth_scroll.y * 0.0055).clamp(-1.48, 1.48);
             opts.yaw_spring.snap(next_yaw);
@@ -1240,34 +1240,41 @@ fn render_3d_viewport(
         return;
     }
 
-    // Sleek minimal HUD badge in top-left of 3D viewport
+    // Sleek minimal HUD badge in top-left of 3D viewport (auto-sized & readable in both Light & Dark modes)
     let yaw_deg = opts.yaw.to_degrees().rem_euclid(360.0);
     let pitch_deg = opts.pitch.to_degrees();
     let hud_text = format!(
         "3D {}  //  YAW {:.0}°  PITCH {:+.0}°  FOV {:.0}°  ·  {}",
         opts.shape_3d.label(), yaw_deg, pitch_deg, opts.fov_deg, opts.nav_preset.short_hint()
     );
+    let max_pill_w = (canvas_rect.width() - 28.0).max(120.0);
+    let hud_galley = painter.layout_no_wrap(hud_text, FontId::monospace(10.0), p.text_primary);
+    let pill_w = (hud_galley.size().x + 26.0).min(max_pill_w);
     let hud_rect = Rect::from_min_size(
         Pos2::new(canvas_rect.left() + 14.0, canvas_rect.top() + 14.0),
-        Vec2::new(470.0_f32.min(canvas_rect.width() - 28.0), 26.0),
+        Vec2::new(pill_w, 26.0),
     );
-    painter.rect_filled(
-        hud_rect,
-        CornerRadius::same(13),
-        Color32::from_rgba_unmultiplied(0x09, 0x09, 0x09, 200),
+    let pill_bg = Color32::from_rgba_unmultiplied(
+        p.bg_surface.r(),
+        p.bg_surface.g(),
+        p.bg_surface.b(),
+        232,
     );
+    painter.rect_filled(hud_rect, CornerRadius::same(13), pill_bg);
     painter.rect_stroke(
         hud_rect,
         CornerRadius::same(13),
-        Stroke::new(1.0_f32, p.accent),
+        Stroke::new(1.0_f32, p.border_strong),
         StrokeKind::Inside,
     );
-    painter.text(
-        Pos2::new(hud_rect.left() + 12.0, hud_rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        hud_text,
-        FontId::monospace(10.5),
-        p.accent,
+    let clipped = painter.with_clip_rect(hud_rect.shrink2(Vec2::new(10.0, 2.0)));
+    clipped.galley(
+        Pos2::new(
+            hud_rect.left() + 13.0,
+            hud_rect.center().y - hud_galley.size().y * 0.5,
+        ),
+        hud_galley,
+        p.text_primary,
     );
 }
 
