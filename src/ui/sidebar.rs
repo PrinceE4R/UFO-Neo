@@ -167,6 +167,7 @@ pub fn render_sidebar(
                                 img,
                                 opts,
                                 image_thumb,
+                                &mut actions,
                                 p,
                             );
                         } else if let (Some(doc), Some(popts)) = (active_pdf, pdf_opts) {
@@ -475,6 +476,7 @@ fn render_image_metadata_and_controls(
     img: &mut LoadedImage,
     opts: &mut ImageViewOptions,
     image_thumb: Option<&TextureHandle>,
+    actions: &mut SidebarActions,
     p: &Palette,
 ) {
     // Chamfered Image Thumbnail Preview card
@@ -941,7 +943,82 @@ fn render_image_metadata_and_controls(
     );
     ui.add_space(12.0);
 
-
+    if opts.folder_images.len() > 1 {
+        draw_heavy_rule(ui, p.sidebar_rule);
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("FOLDER MEDIA ({})", opts.folder_images.len()))
+                    .size(10.0)
+                    .color(p.sidebar_muted)
+                    .strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let s_btn = ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(egui_phosphor::regular::MAGNIFYING_GLASS)
+                                .size(11.0)
+                                .color(if opts.folder_search_open { p.sidebar_bg } else { p.sidebar_fg }),
+                        )
+                        .fill(if opts.folder_search_open { p.sidebar_fg } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::new(1.0_f32, p.sidebar_fg))
+                        .corner_radius(CornerRadius::same(6)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                track_tooltip(&s_btn, "SEARCH FOLDER IMAGE FILES");
+                if s_btn.clicked() {
+                    opts.folder_search_open = !opts.folder_search_open;
+                    if !opts.folder_search_open {
+                        opts.folder_search_query.clear();
+                    }
+                }
+            });
+        });
+        if opts.folder_search_open {
+            ui.add_space(6.0);
+            crate::theme::pill_search_bar(
+                ui,
+                &mut opts.folder_search_query,
+                "Search folder images...",
+                ui.available_width(),
+                true,
+                p,
+            );
+        }
+        ui.add_space(6.0);
+        let fq = opts.folder_search_query.trim().to_ascii_lowercase();
+        for (i, img_path) in opts.folder_images.iter().enumerate() {
+            let is_cur = i == opts.folder_idx;
+            let raw_name = img_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("IMAGE");
+            if !fq.is_empty() && !raw_name.to_ascii_lowercase().contains(&fq) {
+                continue;
+            }
+            let name = raw_name.to_uppercase();
+            let prefix = if is_cur { "▶ " } else { "   " };
+            let resp = ui
+                .add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("{}{}", prefix, truncate_end(&name, 24)))
+                            .monospace()
+                            .size(10.5)
+                            .color(p.sidebar_fg)
+                            .strong(),
+                    )
+                    .selectable(false)
+                    .sense(Sense::click()),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            track_tooltip(&resp, raw_name);
+            if resp.clicked() && !is_cur {
+                actions.open_recent = Some(img_path.clone());
+            }
+        }
+        ui.add_space(12.0);
+    }
 }
 
 
@@ -2155,7 +2232,7 @@ fn render_audio_metadata_and_controls(
     );
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
-        for style in [VizStyle::Bars, VizStyle::Wave, VizStyle::Dual] {
+        for style in VizStyle::ALL {
             let active = player.viz_style == style;
             let btn = ui
                 .add(

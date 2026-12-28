@@ -222,28 +222,41 @@
        HERO (HOME) — HUGE NEGATIVE SPACE & BIG CENTERED LOGO
        ===================================================================== */
     #home {
-      padding-top: clamp(160px, 18vw, 230px);
+      padding-top: clamp(96px, 9vw, 128px);
       padding-bottom: clamp(96px, 12vw, 160px);
       text-align: center;
     }
+    #home .wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
 
     .hero-logo-wrap {
-      display: inline-flex;
+      display: flex;
       align-items: center;
       justify-content: center;
-      width: clamp(148px, 18vw, 224px);
-      height: clamp(112px, 14vw, 164px);
-      margin: 0 auto 44px;
-      border-radius: 36px;
-      background: var(--bg-surface);
-      border: 1px solid var(--border-strong);
-      box-shadow: 0 0 90px var(--accent-soft), var(--shadow-card);
+      width: clamp(320px, 56vw, 720px);
+      max-width: 90vw;
+      margin: 12px auto 56px;
+      padding: clamp(20px, 3vw, 36px) 0;
       position: relative;
+      isolation: isolate;
+    }
+    .hero-logo-wrap::before {
+      content: "";
+      position: absolute;
+      inset: -18% -10%;
+      background: radial-gradient(ellipse at center, var(--accent-soft) 0%, transparent 66%);
+      filter: blur(44px);
+      z-index: -1;
+      pointer-events: none;
     }
     .hero-logo-wrap svg {
-      width: 64%;
+      width: 100%;
       height: auto;
       display: block;
+      filter: drop-shadow(0 28px 70px rgba(0, 0, 0, 0.55));
     }
     .hero-logo-wrap svg path {
       fill: var(--accent);
@@ -252,24 +265,30 @@
     .hero-kicker {
       display: inline-flex;
       align-items: center;
-      gap: 10px;
-      padding: 6px 16px;
+      gap: 12px;
+      padding: 4px 16px 4px 4px;
       border-radius: 999px;
       border: 1px solid var(--border-strong);
       background: var(--bg-surface);
       font-family: "Roboto Mono", monospace;
-      font-size: 11.5px;
-      letter-spacing: 0.14em;
+      font-size: 11px;
+      line-height: 1;
+      letter-spacing: 0.12em;
       text-transform: uppercase;
       color: var(--text-secondary);
-      margin-bottom: 28px;
+      margin-bottom: 44px;
     }
     .hero-kicker .badge {
-      padding: 2px 9px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 5px 11px;
       border-radius: 999px;
       background: var(--accent);
       color: var(--on-accent);
       font-weight: 700;
+      letter-spacing: 0.06em;
+      line-height: 1;
     }
 
     .hero-title {
@@ -922,15 +941,15 @@
        ===================================================================== -->
   <section id="home">
     <div class="wrap">
+      <div class="hero-kicker">
+        <span class="badge" id="heroVersionBadge">v27.1</span>
+        <span>NATIVE RUST + WGPU UNIVERSAL VIEWER</span>
+      </div>
+
       <div class="hero-logo-wrap" aria-hidden="true">
         <svg viewBox="0 0 56.676 32.597" fill="none" xmlns="http://www.w3.org/2000/svg">
           <path d="M23.569 0.798C26.827 -0.564 31.844 -0.155 35.996 1.812C39.252 3.353 41.359 5.717 41.856 7.64C35.604 4.705 28.321 2.76 21.443 2.191C21.935 1.684 22.654 1.181 23.569 0.798ZM31.85 4.374C35.358 5.314 38.784 6.559 41.938 8.059C43.149 8.635 44.319 9.249 45.439 9.897C53.512 14.569 57.712 20.332 56.458 25.014C55.203 29.697 48.684 32.587 39.357 32.597C38.963 32.598 38.567 32.593 38.169 32.583C39.032 32.075 39.596 31.424 39.802 30.655C40.36 28.572 38.21 25.933 34.16 23.732C32.136 22.632 29.791 21.724 27.376 21.077L27.374 21.077L27.373 21.076C24.958 20.429 22.473 20.043 20.17 19.983C15.563 19.865 12.381 21.075 11.822 23.158C11.616 23.927 11.78 24.773 12.273 25.644C11.923 25.454 11.578 25.26 11.237 25.063C3.164 20.39 -1.036 14.627 0.219 9.945C1.474 5.263 7.992 2.372 17.32 2.362C18.58 2.361 19.865 2.412 21.166 2.513C24.68 2.787 28.307 3.424 31.85 4.374ZM17.206 22.141C20.447 21.596 25.714 22.416 30.251 24.172C34.789 25.928 37.566 28.22 37.129 29.85C36.692 31.48 33.141 32.077 28.334 31.328C23.526 30.58 18.555 28.656 16.021 26.564C13.486 24.472 13.965 22.686 17.206 22.141Z" fill-rule="evenodd"/>
         </svg>
-      </div>
-
-      <div class="hero-kicker">
-        <span class="badge" id="heroVersionBadge">v27.1</span>
-        <span>NATIVE RUST + WGPU UNIVERSAL VIEWER</span>
       </div>
 
       <h1 class="hero-title display">UNIVERSAL FILE OPENER</h1>
@@ -948,7 +967,7 @@
       <div class="telemetry-strip">
         <div class="telemetry-cell">
           <div class="k">[01] BUILD FOOTPRINT</div>
-          <div class="v">&lt; 4 GB Build Size</div>
+          <div class="v">&lt; 2 GB Build Size</div>
         </div>
         <div class="telemetry-cell">
           <div class="k">[02] ENGINE</div>
@@ -1010,10 +1029,16 @@
               <img src="assets/screenshots/step-split-view.png" alt="STEP 3D CAD split view" data-caption="STEP CAD Viewer — Dual Surface-Based &amp; Model-Based B-Rep Rendering" />
               <figcaption><span>step-split-view.png</span><span>[CAD / STEP]</span></figcaption>
             </figure>
-            <figure class="shot-card">
-              <img src="assets/screenshots/gaussian-splat.png" alt="3D Gaussian Splat viewer" data-caption="3D Gaussian Splat Viewer with Theme-Adaptive Canvas" />
-              <figcaption><span>gaussian-splat.png</span><span>[3D / SPLAT]</span></figcaption>
-            </figure>
+            <div class="media-grid-2">
+              <figure class="shot-card">
+                <img src="assets/screenshots/gaussian-splat.png" alt="3D Gaussian Splat viewer" data-caption="3D Gaussian Splat Viewer with Theme-Adaptive Canvas" />
+                <figcaption><span>gaussian-splat.png</span><span>[3D / SPLAT]</span></figcaption>
+              </figure>
+              <figure class="shot-card">
+                <img src="assets/screenshots/xray-wheel.png" alt="3D X-Ray shading mode on GLB wheel" data-caption="GLB 3D Wheel in X-Ray Shading Mode with Orthographic ViewCube &amp; Auto-Discovered Textures" />
+                <figcaption><span>xray-wheel.png</span><span>[3D / X-RAY]</span></figcaption>
+              </figure>
+            </div>
           </div>
         </div>
 
@@ -1084,10 +1109,14 @@
                 <figcaption><span>image-viewer.png</span><span>[IMAGE]</span></figcaption>
               </figure>
               <figure class="shot-card">
-                <img src="assets/screenshots/communist-c.png" alt="Vector viewer red theme" data-caption="Crisp Vector Rendering with Crimson Theme" />
-                <figcaption><span>communist-c.png</span><span>[VECTOR]</span></figcaption>
+                <img src="assets/screenshots/alien-knowledge.png" alt="WebP image viewer with monochrome theme and pixel inspector" data-caption="WebP Image Viewer with Monochrome Theme, Live Pixel Inspector &amp; 3D Sphere Toggle" />
+                <figcaption><span>alien-knowledge.png</span><span>[IMAGE / WEBP]</span></figcaption>
               </figure>
             </div>
+            <figure class="shot-card">
+              <img src="assets/screenshots/communist-c.png" alt="Vector viewer red theme" data-caption="Crisp Vector Rendering with Crimson Theme" />
+              <figcaption><span>communist-c.png</span><span>[VECTOR]</span></figcaption>
+            </figure>
           </div>
         </div>
 
@@ -1117,10 +1146,16 @@
                 <figcaption><span>font-glyph-typography.png</span><span>[TYPOGRAPHY]</span></figcaption>
               </figure>
             </div>
-            <figure class="shot-card">
-              <img src="assets/screenshots/themed-powerpoint.png" alt="Themed PowerPoint slide viewer" data-caption="PowerPoint (.pptx) Presentation Adapted to Active Theme" />
-              <figcaption><span>themed-powerpoint.png</span><span>[OFFICE / PPTX]</span></figcaption>
-            </figure>
+            <div class="media-grid-2">
+              <figure class="shot-card">
+                <img src="assets/screenshots/themed-powerpoint.png" alt="Themed PowerPoint slide viewer" data-caption="PowerPoint (.pptx) Presentation Adapted to Active Theme" />
+                <figcaption><span>themed-powerpoint.png</span><span>[OFFICE / PPTX]</span></figcaption>
+              </figure>
+              <figure class="shot-card">
+                <img src="assets/screenshots/drop-item.png" alt="Drag and drop overlay over duotone PDF" data-caption="Full-Window Drag &amp; Drop Overlay Over Duotone-Themed Native PDF" />
+                <figcaption><span>drop-item.png</span><span>[PDF / DRAG &amp; DROP]</span></figcaption>
+              </figure>
+            </div>
           </div>
         </div>
 
@@ -1163,8 +1198,8 @@
       <div class="notes-grid">
         <div class="note-card">
           <span class="tag">[ SCOPE // FOOTPRINT ]</span>
-          <h4>Under 4 GB Build Size</h4>
-          <p>Compiled natively in Rust without heavyweight browser runtimes. Even the full development build stays under 4 GB, and release packages stay lean.</p>
+          <h4>About 2 GB Build Size</h4>
+          <p>Compiled natively in Rust without heavyweight browser runtimes. Even the full development build stays about 2 GB, and release packages stay lean.</p>
         </div>
         <div class="note-card">
           <span class="tag">[ SCOPE // READ-ONLY ]</span>
@@ -1191,7 +1226,7 @@
           <span class="line"></span>
           <span class="tag">COMPATIBILITY MATRIX</span>
         </div>
-        <h2 class="section-title syne">Honest compatibility.<br />No marketing fluff.</h2>
+        <h2 class="section-title syne">Honest compatibility.<br />Opens any format.</h2>
         <p class="section-lead">
           Every format is graded by real-world testing. The table starts collapsed for quick scanning — expand it or filter by extension and status anytime.
         </p>
@@ -1228,7 +1263,7 @@
         </div>
         <h2 class="section-title syne">Get the latest build.</h2>
         <p class="section-lead">
-          Automatically fetched from GitHub Releases. Platforms without an active release asset are marked <strong>Coming Soon</strong>.
+          Fetched from GitHub Releases. <strong>Coming Soon</strong> on other platforms.
         </p>
       </div>
 
@@ -1277,9 +1312,9 @@
     // 2. Compatibility Key (edit emojis or descriptions here anytime)
     const STATUS_KEY = {
       ok:       { symbol: "✅", label: "Opens almost all",  desc: "(this doesn't guarantee 100%)" },
-      most:     { symbol: "❔", label: "Opens majority",    desc: "(might fail to open certain files)" },
-      low:      { symbol: "❌", label: "Opens minority",    desc: "(fails most of the time, can have UI bugs, requires hopes and prayers)" },
-      untested: { symbol: "➖", label: "Not Tested",        desc: "(may lack features or not work)" }
+      most:     { symbol: "⚠️", label: "Opens majority",    desc: "(might fail to open certain files)" },
+      low:      { symbol: "❌", label: "Opens minority",    desc: "(fails most of the time, can have critical UI bugs, requires hopes and prayers)" },
+      untested: { symbol: "❔", label: "Not Tested",        desc: "(may lack features or not work)" }
     };
 
     // 3. How many formats to show while collapsed (30 = 10 rows x 3 columns)
@@ -1305,13 +1340,13 @@
       [".svg", "ok"],
       [".bmp", "untested"],
       [".ico", "untested"],
-      [".psd", "untested"],
+      [".psd", "most"],
 
       // --- Audio ---
       [".mp3", "ok"],
       [".wav", "ok"],
       [".flac", "untested"],
-      [".ogg", "untested"],
+      [".ogg", "ok"],
       [".opus", "untested"],
       [".m4a", "ok"],
       [".aac", "untested"],
@@ -1435,7 +1470,7 @@
       [".tga", "untested"],
       [".exr", "untested"],
       [".hdr", "untested"],
-      [".avif", "untested"],
+      [".avif", "most"],
       [".heic", "untested"],
       [".jxl", "untested"],
       [".dds", "untested"],
@@ -1680,6 +1715,24 @@
       return { rank: 9, label: "Download", hint: "" };
     }
 
+    function fmtTimeAgo(isoDate) {
+      if (!isoDate) return "";
+      const ts = new Date(isoDate).getTime();
+      if (Number.isNaN(ts)) return "";
+      const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+      if (diffSec < 60) return "just now";
+      const diffMin = Math.floor(diffSec / 60);
+      if (diffMin < 60) return `${diffMin} minute${diffMin === 1 ? "" : "s"} ago`;
+      const diffHr = Math.floor(diffMin / 60);
+      if (diffHr < 24) return `${diffHr} hour${diffHr === 1 ? "" : "s"} ago`;
+      const diffDay = Math.floor(diffHr / 24);
+      if (diffDay < 30) return `${diffDay} day${diffDay === 1 ? "" : "s"} ago`;
+      const diffMo = Math.floor(diffDay / 30);
+      if (diffMo < 12) return `${diffMo} month${diffMo === 1 ? "" : "s"} ago`;
+      const diffYr = Math.floor(diffDay / 365);
+      return `${diffYr} year${diffYr === 1 ? "" : "s"} ago`;
+    }
+
     function renderDownloadCards(release) {
       const grid = document.getElementById("downloadGrid");
       const meta = document.getElementById("releaseMeta");
@@ -1687,9 +1740,10 @@
 
       if (release && release.tag_name) {
         const dt = release.published_at ? new Date(release.published_at).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : "";
+        const relAgo = fmtTimeAgo(release.published_at);
         document.getElementById("heroVersionBadge").textContent = release.tag_name;
         meta.innerHTML = `
-          <span>LATEST RELEASE: <strong>${release.tag_name}</strong>${dt ? ` &nbsp;·&nbsp; ${dt}` : ""}${release.prerelease ? " &nbsp;·&nbsp; PRE-RELEASE" : ""}</span>
+          <span>LATEST RELEASE: <strong>${release.tag_name}</strong>${relAgo ? ` &nbsp;·&nbsp; RELEASED ${relAgo.toUpperCase()}` : ""}${dt ? ` (${dt})` : ""}${release.prerelease ? " &nbsp;·&nbsp; PRE-RELEASE" : ""}</span>
           <a href="${release.html_url || `${REPO_URL}/releases`}" target="_blank" rel="noopener" style="color: var(--accent); text-decoration: none;">RELEASE NOTES &amp; ALL ASSETS ↗</a>
         `;
       } else {
@@ -1711,7 +1765,8 @@
           const buttonsHtml = matched.map(({ asset, info }, idx) => {
             const cls = idx === 0 ? "dl-btn" : "dl-btn secondary";
             const sizeText = asset.size ? `${fmtSize(asset.size)} ↓` : "↓";
-            const metaLine = [info.hint, asset.name].filter(Boolean).join(" · ");
+            const assetAgo = fmtTimeAgo(asset.updated_at || asset.created_at || (release && release.published_at));
+            const metaLine = [info.hint, asset.name, assetAgo ? `Released ${assetAgo}` : ""].filter(Boolean).join(" · ");
             return `
               <div class="dl-item">
                 <a class="${cls}" href="${asset.browser_download_url}">
@@ -1722,10 +1777,15 @@
               </div>
             `;
           }).join("");
+          const newestTs = matched.reduce((best, m) => {
+            const t = m.asset.updated_at || m.asset.created_at || (release && release.published_at) || "";
+            return (!best || new Date(t) > new Date(best)) ? t : best;
+          }, "");
+          const platAgo = fmtTimeAgo(newestTs);
           card.innerHTML = `
             <div class="dl-top">
               <div class="dl-os">${plat.name}</div>
-              <span class="dl-arch">${plat.arch}</span>
+              <span class="dl-arch">${plat.arch}${platAgo ? ` · ${platAgo}` : ""}</span>
             </div>
             <div class="dl-actions">${buttonsHtml}</div>
           `;

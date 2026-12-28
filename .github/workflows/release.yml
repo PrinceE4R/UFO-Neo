@@ -252,18 +252,12 @@ jobs:
           $msiVersion = "$major.$minor.$patch"
           Write-Host "MSI version: $msiVersion"
 
-          $candidates = @()
-          if ($env:WIX) {
-            $candidates += (Join-Path $env:WIX "bin")
-            $candidates += $env:WIX
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix --version 5.0.2
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install WiX v5 CLI" }
           }
-          $candidates += "C:\Program Files (x86)\WiX Toolset v3.14\bin"
-          $candidates += "C:\Program Files (x86)\WiX Toolset v3.11\bin"
-          $wixBin = $candidates | Where-Object { $_ -and (Test-Path (Join-Path $_ "candle.exe")) } | Select-Object -First 1
-          if (-not $wixBin) {
-            throw "WiX Toolset v3 bin directory not found on runner."
-          }
-          Write-Host "Using WiX Toolset at $wixBin"
+          wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "Failed to add WiX v5 extensions" }
 
           $iconFile = Get-ChildItem "target/${{ matrix.target }}/release/build" -Recurse -Filter "ufo-neo.ico" -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1
@@ -273,29 +267,15 @@ jobs:
 
           $exePath = (Resolve-Path "release-stage/${{ matrix.bin_name }}").Path
           $depsDir = (Resolve-Path "msi-deps").Path
-          $depsWxs = Join-Path $env:RUNNER_TEMP "msi-deps.wxs"
-          $mainObj = Join-Path $env:RUNNER_TEMP "ufo-neo.wixobj"
-          $depsObj = Join-Path $env:RUNNER_TEMP "msi-deps.wixobj"
 
-          & (Join-Path $wixBin "heat.exe") dir $depsDir `
-            -cg BundleFilesGroup -dr INSTALLFOLDER -gg -sfrag -sreg -srd -scom `
-            -var var.DepsDir -out $depsWxs
-          if ($LASTEXITCODE -ne 0) { throw "heat.exe failed with exit code $LASTEXITCODE" }
-
-          & (Join-Path $wixBin "candle.exe") -arch x64 `
-            "-dProductVersion=$msiVersion" `
-            "-dExePath=$exePath" `
-            "-dIconPath=$($iconFile.FullName)" `
-            -out $mainObj "installer/ufo-neo.wxs"
-          if ($LASTEXITCODE -ne 0) { throw "candle.exe (main) failed with exit code $LASTEXITCODE" }
-
-          & (Join-Path $wixBin "candle.exe") -arch x64 `
-            "-dDepsDir=$depsDir" `
-            -out $depsObj $depsWxs
-          if ($LASTEXITCODE -ne 0) { throw "candle.exe (deps) failed with exit code $LASTEXITCODE" }
-
-          & (Join-Path $wixBin "light.exe") -ext WixUIExtension -ext WixUtilExtension -out $msiAsset $mainObj $depsObj
-          if ($LASTEXITCODE -ne 0) { throw "light.exe failed with exit code $LASTEXITCODE" }
+          wix build "installer/ufo-neo.wxs" -arch x64 `
+            -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext `
+            -d "ProductVersion=$msiVersion" `
+            -d "ExePath=$exePath" `
+            -d "IconPath=$($iconFile.FullName)" `
+            -d "DepsDir=$depsDir" `
+            -out $msiAsset
+          if ($LASTEXITCODE -ne 0) { throw "wix build failed with exit code $LASTEXITCODE" }
 
           echo "WIN_MSI_ASSET=$msiAsset" >> $env:GITHUB_ENV
 

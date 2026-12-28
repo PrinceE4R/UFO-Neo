@@ -95,25 +95,43 @@ impl LoopMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VizStyle {
+    Dual,
     Bars,
     Wave,
-    Dual,
+    Mirror,
+    Led,
+    Dots,
 }
 
 impl VizStyle {
+    pub const ALL: [Self; 6] = [
+        Self::Dual,
+        Self::Bars,
+        Self::Wave,
+        Self::Mirror,
+        Self::Led,
+        Self::Dots,
+    ];
+
     pub fn next(self) -> Self {
         match self {
-            Self::Bars => Self::Wave,
-            Self::Wave => Self::Dual,
             Self::Dual => Self::Bars,
+            Self::Bars => Self::Wave,
+            Self::Wave => Self::Mirror,
+            Self::Mirror => Self::Led,
+            Self::Led => Self::Dots,
+            Self::Dots => Self::Dual,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Bars => "SPECTRUM",
-            Self::Wave => "WAVEFORM",
             Self::Dual => "DUAL VIZ",
+            Self::Bars => "SPECTRUM",
+            Self::Wave => "RIBBON",
+            Self::Mirror => "MIRROR",
+            Self::Led => "LED MATRIX",
+            Self::Dots => "DOT PULSE",
         }
     }
 }
@@ -684,74 +702,297 @@ pub fn render_audio_viewer(
         );
     }
 
-    // 2. Live Spectrum & Oscilloscope Visualizer Canvas
+    // 2. Live Spectrum & Oscilloscope Visualizer Canvas (click to cycle waveform style!)
     let viz_top = title_y + 62.0;
-    let viz_h = (avail.bottom() - viz_top - 92.0).clamp(72.0, 210.0);
+    let viz_h = (avail.bottom() - viz_top - 92.0).clamp(80.0, 224.0);
     let viz_rect = Rect::from_min_size(
         Pos2::new(center_x - max_stage_w * 0.5, viz_top),
         Vec2::new(max_stage_w, viz_h),
     );
+    let viz_resp = ui
+        .interact(
+            viz_rect,
+            egui::Id::new(("ufo_audio_viz_canvas", &player.path)),
+            Sense::click(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand);
+    track_tooltip(
+        &viz_resp,
+        &format!("VISUALIZER: {}  ·  CLICK TO SWITCH STYLE", player.viz_style.label()),
+    );
+    if viz_resp.clicked() {
+        player.viz_style = player.viz_style.next();
+    }
+
     paint_chamfered_frame(
         &painter,
         viz_rect,
         14.0,
         p.bg_surface,
-        Stroke::new(1.0_f32, p.border_subtle),
+        Stroke::new(
+            if viz_resp.hovered() { 1.4_f32 } else { 1.0_f32 },
+            if viz_resp.hovered() { p.accent_text } else { p.border_subtle },
+        ),
     );
 
     let inner_viz = viz_rect.shrink2(Vec2::new(16.0, 14.0));
-    let show_bars = matches!(player.viz_style, VizStyle::Bars | VizStyle::Dual);
-    let show_wave = matches!(player.viz_style, VizStyle::Wave | VizStyle::Dual);
+    let viz_col = p.accent_text;
+    let viz_soft = Color32::from_rgba_unmultiplied(viz_col.r(), viz_col.g(), viz_col.b(), 65);
+    let viz_mid = Color32::from_rgba_unmultiplied(viz_col.r(), viz_col.g(), viz_col.b(), 155);
+    let grid_col = Color32::from_rgba_unmultiplied(
+        p.border_subtle.r(),
+        p.border_subtle.g(),
+        p.border_subtle.b(),
+        110,
+    );
 
-    if show_bars {
-        let n = player.viz_bars.len();
-        let slot_w = inner_viz.width() / n as f32;
-        let bar_w = (slot_w * 0.66).max(2.0);
-        for i in 0..n {
-            let h = (player.viz_bars[i] * inner_viz.height()).max(2.0);
-            let x = inner_viz.left() + i as f32 * slot_w + (slot_w - bar_w) * 0.5;
-            let bar_rect = Rect::from_min_max(
-                Pos2::new(x, inner_viz.bottom() - h),
-                Pos2::new(x + bar_w, inner_viz.bottom()),
-            );
-            painter.rect_filled(bar_rect, CornerRadius::same(2), p.accent);
+    // Subtle studio reference gridlines
+    for frac_y in [0.25f32, 0.5, 0.75] {
+        let gy = inner_viz.top() + inner_viz.height() * frac_y;
+        painter.line_segment(
+            [Pos2::new(inner_viz.left(), gy), Pos2::new(inner_viz.right(), gy)],
+            Stroke::new(0.6_f32, grid_col),
+        );
+    }
 
-            let peak_y = inner_viz.bottom() - (player.viz_peaks[i] * inner_viz.height()).max(3.0);
-            painter.rect_filled(
-                Rect::from_min_size(Pos2::new(x, peak_y - 2.0), Vec2::new(bar_w, 2.0)),
-                CornerRadius::ZERO,
-                p.text_primary,
+    let n = player.viz_bars.len().max(1);
+    let smoothed_bar = |i: usize| -> f32 {
+        let prev = player.viz_bars[i.saturating_sub(1)];
+        let cur = player.viz_bars[i];
+        let next = player.viz_bars[(i + 1).min(n - 1)];
+        (prev * 0.18 + cur * 0.64 + next * 0.18).clamp(0.02, 1.0)
+    };
+
+    match player.viz_style {
+        VizStyle::Bars | VizStyle::Dual => {
+            let slot_w = inner_viz.width() / n as f32;
+            let bar_w = (slot_w * 0.64).max(2.0);
+            for i in 0..n {
+                let v = smoothed_bar(i);
+                let h = (v * inner_viz.height()).max(2.0);
+                let x = inner_viz.left() + i as f32 * slot_w + (slot_w - bar_w) * 0.5;
+                // Soft outer halo behind active bar
+                let glow_rect = Rect::from_min_max(
+                    Pos2::new(x - 1.0, inner_viz.bottom() - h),
+                    Pos2::new(x + bar_w + 1.0, inner_viz.bottom()),
+                );
+                painter.rect_filled(glow_rect, CornerRadius::same(3), viz_soft);
+
+                // Two-tone bar body: softer base + crisp top highlight cap
+                let bar_rect = Rect::from_min_max(
+                    Pos2::new(x, inner_viz.bottom() - h),
+                    Pos2::new(x + bar_w, inner_viz.bottom()),
+                );
+                let body_col = if matches!(player.viz_style, VizStyle::Dual) {
+                    viz_mid
+                } else {
+                    viz_col
+                };
+                painter.rect_filled(bar_rect, CornerRadius::same(2), body_col);
+
+                let cap_h = (h * 0.22).clamp(2.0, 10.0);
+                let cap_rect = Rect::from_min_size(
+                    Pos2::new(x, inner_viz.bottom() - h),
+                    Vec2::new(bar_w, cap_h),
+                );
+                painter.rect_filled(cap_rect, CornerRadius::same(2), viz_col);
+
+                let peak_y = inner_viz.bottom() - (player.viz_peaks[i] * inner_viz.height()).max(3.0);
+                painter.rect_filled(
+                    Rect::from_min_size(Pos2::new(x, peak_y - 2.0), Vec2::new(bar_w, 2.0)),
+                    CornerRadius::same(1),
+                    p.text_primary,
+                );
+            }
+            if matches!(player.viz_style, VizStyle::Dual) && player.viz_wave.len() >= 2 {
+                let cy = inner_viz.center().y;
+                let amp = inner_viz.height() * 0.42;
+                let pts: Vec<Pos2> = player
+                    .viz_wave
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &s)| {
+                        let t = i as f32 / (player.viz_wave.len() - 1) as f32;
+                        Pos2::new(
+                            inner_viz.left() + t * inner_viz.width(),
+                            (cy - s * amp).clamp(inner_viz.top(), inner_viz.bottom()),
+                        )
+                    })
+                    .collect();
+                let glow_col = Color32::from_rgba_unmultiplied(
+                    p.text_primary.r(),
+                    p.text_primary.g(),
+                    p.text_primary.b(),
+                    55,
+                );
+                let core_col = Color32::from_rgba_unmultiplied(
+                    p.text_primary.r(),
+                    p.text_primary.g(),
+                    p.text_primary.b(),
+                    220,
+                );
+                painter.add(egui::Shape::line(pts.clone(), Stroke::new(4.2_f32, glow_col)));
+                painter.add(egui::Shape::line(pts, Stroke::new(1.8_f32, core_col)));
+            }
+        }
+        VizStyle::Wave => {
+            if player.viz_wave.len() >= 2 {
+                let cy = inner_viz.center().y;
+                let amp = inner_viz.height() * 0.45;
+                let wlen = player.viz_wave.len();
+                let pts: Vec<Pos2> = (0..wlen)
+                    .map(|i| {
+                        let s0 = player.viz_wave[i.saturating_sub(1)];
+                        let s1 = player.viz_wave[i];
+                        let s2 = player.viz_wave[(i + 1).min(wlen - 1)];
+                        let smooth = s0 * 0.2 + s1 * 0.6 + s2 * 0.2;
+                        let t = i as f32 / (wlen - 1) as f32;
+                        Pos2::new(
+                            inner_viz.left() + t * inner_viz.width(),
+                            (cy - smooth * amp).clamp(inner_viz.top(), inner_viz.bottom()),
+                        )
+                    })
+                    .collect();
+                // Translucent vertical ribbon fill from curve to center baseline
+                for seg in pts.windows(2) {
+                    let a = seg[0];
+                    let b = seg[1];
+                    let poly = vec![
+                        a,
+                        b,
+                        Pos2::new(b.x, cy),
+                        Pos2::new(a.x, cy),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(poly, viz_soft, Stroke::NONE));
+                }
+                // Secondary inverted echo wave
+                let echo_pts: Vec<Pos2> = pts
+                    .iter()
+                    .map(|pt| Pos2::new(pt.x, cy + (cy - pt.y) * 0.42))
+                    .collect();
+                painter.add(egui::Shape::line(echo_pts, Stroke::new(1.2_f32, viz_mid)));
+                // Bright primary ribbon stroke + glow
+                painter.add(egui::Shape::line(pts.clone(), Stroke::new(4.5_f32, viz_soft)));
+                painter.add(egui::Shape::line(pts, Stroke::new(2.2_f32, viz_col)));
+            }
+        }
+        VizStyle::Mirror => {
+            let cy = inner_viz.center().y;
+            let half_h = inner_viz.height() * 0.47;
+            let slot_w = inner_viz.width() / n as f32;
+            let bar_w = (slot_w * 0.62).max(2.0);
+            painter.line_segment(
+                [Pos2::new(inner_viz.left(), cy), Pos2::new(inner_viz.right(), cy)],
+                Stroke::new(1.0_f32, p.border_strong),
             );
+            for i in 0..n {
+                let v = smoothed_bar(i);
+                let h = (v * half_h).max(2.0);
+                let x = inner_viz.left() + i as f32 * slot_w + (slot_w - bar_w) * 0.5;
+                // Upper pulse
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(x, cy - h), Pos2::new(x + bar_w, cy - 1.0)),
+                    CornerRadius::same(2),
+                    viz_col,
+                );
+                // Lower mirrored reflection
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(x, cy + 1.0), Pos2::new(x + bar_w, cy + h * 0.85)),
+                    CornerRadius::same(2),
+                    viz_mid,
+                );
+                // Mirrored peak ticks
+                let pk = (player.viz_peaks[i] * half_h).max(3.0);
+                painter.rect_filled(
+                    Rect::from_min_size(Pos2::new(x, cy - pk - 2.0), Vec2::new(bar_w, 2.0)),
+                    CornerRadius::same(1),
+                    p.text_primary,
+                );
+                painter.rect_filled(
+                    Rect::from_min_size(Pos2::new(x, cy + pk * 0.85), Vec2::new(bar_w, 1.5)),
+                    CornerRadius::same(1),
+                    viz_soft,
+                );
+            }
+        }
+        VizStyle::Led => {
+            let slot_w = inner_viz.width() / n as f32;
+            let bar_w = (slot_w * 0.68).max(3.0);
+            let rows = ((inner_viz.height() / 7.0) as usize).clamp(8, 22);
+            let cell_step = inner_viz.height() / rows as f32;
+            let cell_h = (cell_step * 0.64).max(2.0);
+            let dim_led = Color32::from_rgba_unmultiplied(
+                p.border_subtle.r(),
+                p.border_subtle.g(),
+                p.border_subtle.b(),
+                75,
+            );
+            for i in 0..n {
+                let v = smoothed_bar(i);
+                let lit = ((v * rows as f32).round() as usize).min(rows);
+                let peak_row = ((player.viz_peaks[i] * rows as f32).floor() as usize).min(rows.saturating_sub(1));
+                let x = inner_viz.left() + i as f32 * slot_w + (slot_w - bar_w) * 0.5;
+                for r in 0..rows {
+                    let y = inner_viz.bottom() - (r as f32 + 1.0) * cell_step + (cell_step - cell_h) * 0.5;
+                    let col = if r == peak_row && lit > 0 {
+                        p.text_primary
+                    } else if r < lit {
+                        let ratio = r as f32 / rows as f32;
+                        if ratio > 0.82 {
+                            p.text_primary
+                        } else if ratio > 0.5 {
+                            viz_col
+                        } else {
+                            viz_mid
+                        }
+                    } else {
+                        dim_led
+                    };
+                    painter.rect_filled(
+                        Rect::from_min_size(Pos2::new(x, y), Vec2::new(bar_w, cell_h)),
+                        CornerRadius::same(1),
+                        col,
+                    );
+                }
+            }
+        }
+        VizStyle::Dots => {
+            let cy = inner_viz.center().y;
+            let half_h = inner_viz.height() * 0.45;
+            let slot_w = inner_viz.width() / n as f32;
+            let mut top_pts = Vec::with_capacity(n);
+            for i in 0..n {
+                let v = smoothed_bar(i);
+                let cx_i = inner_viz.left() + (i as f32 + 0.5) * slot_w;
+                let h = (v * half_h).max(2.0);
+                top_pts.push(Pos2::new(cx_i, cy - h));
+                // Slender vertical stem
+                painter.line_segment(
+                    [Pos2::new(cx_i, cy - h), Pos2::new(cx_i, cy + h * 0.65)],
+                    Stroke::new(1.2_f32, viz_soft),
+                );
+                // Glowing pill/orb at upper & lower tips
+                let r_dot = (slot_w * 0.28).clamp(2.2, 4.6);
+                painter.circle_filled(Pos2::new(cx_i, cy - h), r_dot, viz_col);
+                painter.circle_filled(Pos2::new(cx_i, cy + h * 0.65), r_dot * 0.72, viz_mid);
+                // Floating peak ring
+                let pk_y = cy - (player.viz_peaks[i] * half_h).max(4.0);
+                painter.circle_stroke(Pos2::new(cx_i, pk_y), r_dot * 0.8, Stroke::new(1.0_f32, p.text_primary));
+            }
+            if top_pts.len() >= 2 {
+                painter.add(egui::Shape::line(top_pts, Stroke::new(1.2_f32, viz_mid)));
+            }
         }
     }
 
-    if show_wave && player.viz_wave.len() >= 2 {
-        let cy = inner_viz.center().y;
-        let amp = inner_viz.height() * 0.42;
-        let pts: Vec<Pos2> = player
-            .viz_wave
-            .iter()
-            .enumerate()
-            .map(|(i, &s)| {
-                let t = i as f32 / (player.viz_wave.len() - 1) as f32;
-                Pos2::new(
-                    inner_viz.left() + t * inner_viz.width(),
-                    (cy - s * amp).clamp(inner_viz.top(), inner_viz.bottom()),
-                )
-            })
-            .collect();
-        let wave_col = if show_bars {
-            Color32::from_rgba_unmultiplied(
-                p.text_primary.r(),
-                p.text_primary.g(),
-                p.text_primary.b(),
-                180,
-            )
-        } else {
-            p.accent
-        };
-        painter.add(egui::Shape::line(pts, Stroke::new(1.8_f32, wave_col)));
-    }
+    // Subtle style indicator tag in top-right corner of visualizer
+    painter.text(
+        Pos2::new(viz_rect.right() - 12.0, viz_rect.top() + 8.0),
+        egui::Align2::RIGHT_TOP,
+        format!("VIZ // {}", player.viz_style.label()),
+        FontId::monospace(9.0),
+        p.text_muted,
+    );
 
     // 3. Interactive Timeline Scrubber right below visualizer
     let scrub_y = viz_rect.bottom() + 26.0;

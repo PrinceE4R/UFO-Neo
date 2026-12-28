@@ -11,7 +11,8 @@ use crate::theme::{
 use crate::ui::landing::render_landing;
 use crate::ui::sidebar::{render_chamfered_toggle_tab, render_sidebar};
 use crate::ui::topbar::{
-    render_audio_bottom_bar, render_bottom_bar, render_color_picker_window,
+    render_audio_bottom_bar, render_bottom_bar, render_clock_calendar_window,
+    render_color_picker_window,
     render_image_bottom_bar, render_model3d_bottom_bar, render_pdf_bottom_bar, render_spreadsheet_bottom_bar, render_topbar,
     render_video_bottom_bar, TabDescriptor,
 };
@@ -80,6 +81,10 @@ pub struct UfoApp {
     theme_cfg: ThemeConfig,
     color_slot: ColorSlot,
     color_picker_open: bool,
+    clock_calendar_open: bool,
+    cal_year: i32,
+    cal_month: u32,
+    clock_24h: bool,
     hex_input: String,
     system_fonts: Vec<crate::theme::SystemFontEntry>,
     system_fonts_scanned: bool,
@@ -132,6 +137,10 @@ impl UfoApp {
             theme_cfg,
             color_slot: ColorSlot::Major,
             color_picker_open: false,
+            clock_calendar_open: false,
+            cal_year: chrono::Datelike::year(&chrono::Local::now()),
+            cal_month: chrono::Datelike::month(&chrono::Local::now()),
+            clock_24h: false,
             system_fonts: Vec::new(),
             system_fonts_scanned: false,
             active_font_role: crate::theme::FontRole::Display,
@@ -402,8 +411,19 @@ impl UfoApp {
             text_content,
             lines,
             options,
+            image_options: {
+                let mut opts = ImageViewOptions::default();
+                if image_data.is_some() {
+                    let list = crate::viewers::media_probe::discover_sibling_playlist(
+                        path,
+                        crate::detector::is_image_extension,
+                    );
+                    opts.folder_idx = list.iter().position(|p| p == path).unwrap_or(0);
+                    opts.folder_images = list;
+                }
+                opts
+            },
             image_data,
-            image_options: ImageViewOptions::default(),
             image_tex_2d: None,
             image_tex_3d: None,
             pdf_data,
@@ -897,10 +917,14 @@ impl UfoApp {
             }
         }
         if escape {
-            let had_popup = self.search_open || self.paste_mode || self.color_picker_open;
+            let had_popup = self.search_open
+                || self.paste_mode
+                || self.color_picker_open
+                || self.clock_calendar_open;
             self.search_open = false;
             self.paste_mode = false;
             self.color_picker_open = false;
+            self.clock_calendar_open = false;
             let is_fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
             if !had_popup && is_fs {
                 self.trigger_fullscreen_toggle(ctx);
@@ -1610,6 +1634,7 @@ impl eframe::App for UfoApp {
                         has_other,
                         &self.theme_cfg,
                         self.color_picker_open,
+                        self.clock_calendar_open,
                         self.sidebar_open,
                         &p,
                     );
@@ -1662,6 +1687,14 @@ impl eframe::App for UfoApp {
                     if top_actions.toggle_color_picker {
                         self.color_picker_open = !self.color_picker_open;
                         self.hex_input = color_to_hex(self.theme_cfg.active_slot(self.color_slot));
+                    }
+                    if top_actions.toggle_clock_calendar {
+                        self.clock_calendar_open = !self.clock_calendar_open;
+                        if self.clock_calendar_open {
+                            let now = chrono::Local::now();
+                            self.cal_year = chrono::Datelike::year(&now);
+                            self.cal_month = chrono::Datelike::month(&now);
+                        }
                     }
                     if top_actions.toggle_fullscreen {
                         self.trigger_fullscreen_toggle(ctx);
@@ -1813,6 +1846,14 @@ impl eframe::App for UfoApp {
                 p = Palette::from_config(&self.theme_cfg);
                 ctx.request_repaint();
             }
+            render_clock_calendar_window(
+                ctx,
+                &mut self.clock_calendar_open,
+                &mut self.cal_year,
+                &mut self.cal_month,
+                &mut self.clock_24h,
+                &p,
+            );
         }
 
         // 5. Central canvas: Landing screen or Active File Viewer (100% edge-to-edge in F11 fullscreen)

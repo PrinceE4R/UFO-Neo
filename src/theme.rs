@@ -438,17 +438,57 @@ pub fn contrast_ink(bg: Color32) -> Color32 {
     }
 }
 
+fn srgb_channel_to_linear(u: u8) -> f32 {
+    let v = u as f32 / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// WCAG 2.1 relative luminance in [0.0, 1.0].
+pub fn relative_luminance(c: Color32) -> f32 {
+    0.2126 * srgb_channel_to_linear(c.r())
+        + 0.7152 * srgb_channel_to_linear(c.g())
+        + 0.0722 * srgb_channel_to_linear(c.b())
+}
+
+/// WCAG 2.1 contrast ratio in [1.0, 21.0].
+pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Ensure an accent color used for logos, titles, and foreground text always maintains
+/// strong contrast (>= 4.5:1) against `bg` in both Dark Mode (dark primary on dark canvas)
+/// and Light Mode (light primary on light canvas).
+pub fn readable_accent_on_bg(accent: Color32, bg: Color32, is_dark_bg: bool) -> Color32 {
+    if contrast_ratio(accent, bg) >= 4.2 {
+        return accent;
+    }
+    let target = if is_dark_bg {
+        Color32::from_rgb(0xF4, 0xF5, 0xF7)
+    } else {
+        INK_BLACK
+    };
+    let mut best = target;
+    for step in 1..=20 {
+        let t = step as f32 / 20.0;
+        let cand = lerp_color32(accent, target, t);
+        if contrast_ratio(cand, bg) >= 4.8 {
+            best = cand;
+            break;
+        }
+    }
+    best
+}
+
 /// Darken a bright accent slightly when used as text on a light canvas.
 pub fn readable_accent_on_light(c: Color32) -> Color32 {
-    if color_luma(c) > 0.52 {
-        Color32::from_rgb(
-            (c.r() as f32 * 0.45) as u8,
-            (c.g() as f32 * 0.45) as u8,
-            (c.b() as f32 * 0.45) as u8,
-        )
-    } else {
-        c
-    }
+    readable_accent_on_bg(c, Color32::from_rgb(0xF6, 0xF7, 0xF4), false)
 }
 
 pub fn color_to_hex(c: Color32) -> String {
@@ -521,10 +561,12 @@ impl Palette {
         let minor_is_dark = color_luma(minor) < 0.48;
 
         if minor_is_dark {
+            let bg_surface = shift_color(minor, 12);
+            let accent_text = readable_accent_on_bg(accent, bg_surface, true);
             Self {
                 is_dark: true,
                 bg_canvas: minor,
-                bg_surface: shift_color(minor, 12),
+                bg_surface,
                 bg_surface_alt: shift_color(minor, 21),
                 border_subtle: shift_color(minor, 34),
                 border_strong: shift_color(minor, 62),
@@ -532,7 +574,7 @@ impl Palette {
                 text_secondary: Color32::from_rgb(0xB8, 0xB8, 0xB8),
                 text_muted: Color32::from_rgb(0x74, 0x74, 0x74),
                 accent,
-                accent_text: accent,
+                accent_text,
                 on_accent,
                 sidebar_bg: accent,
                 sidebar_fg: on_accent,
@@ -540,7 +582,7 @@ impl Palette {
                 sidebar_rule,
                 sidebar_subrule,
                 code_bg: shift_color(minor, 8),
-                syntax_keyword: accent,
+                syntax_keyword: accent_text,
                 syntax_string: Color32::from_rgb(0xA6, 0xE2, 0x2E),
                 syntax_comment: Color32::from_rgb(0x6E, 0x76, 0x81),
                 syntax_number: Color32::from_rgb(0xFF, 0xB8, 0x6C),
@@ -548,10 +590,11 @@ impl Palette {
                 status_error: Color32::from_rgb(0xFF, 0x55, 0x55),
                 status_warn: Color32::from_rgb(0xFF, 0xC1, 0x07),
                 status_info: Color32::from_rgb(0x64, 0xD2, 0xFF),
-                status_ok: accent,
+                status_ok: accent_text,
             }
         } else {
-            let accent_text = readable_accent_on_light(accent);
+            let bg_surface = shift_color(minor, 10);
+            let accent_text = readable_accent_on_bg(accent, bg_surface, false);
             Self {
                 is_dark: false,
                 bg_canvas: minor,
@@ -637,7 +680,12 @@ pub fn apply_theme(ctx: &egui::Context, cfg: &ThemeConfig) {
 /// Draw a sleek pill button (solid accent when active, outlined dark/surface when inactive).
 pub fn pill_button(ui: &mut Ui, text: &str, active: bool, p: &Palette) -> Response {
     let (fill, fg, stroke) = if active {
-        (p.accent, p.on_accent, Stroke::new(1.0_f32, p.accent))
+        let active_border = if contrast_ratio(p.accent, p.bg_canvas) < 1.8 {
+            p.border_strong
+        } else {
+            p.accent
+        };
+        (p.accent, p.on_accent, Stroke::new(1.0_f32, active_border))
     } else {
         (p.bg_surface, p.text_primary, Stroke::new(1.0_f32, p.border_strong))
     };

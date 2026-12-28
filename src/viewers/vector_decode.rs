@@ -31,6 +31,27 @@ pub fn decode_vector_file(
     }
 }
 
+fn cached_system_fontdb() -> std::sync::Arc<usvg::fontdb::Database> {
+    static FONT_DB: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> =
+        std::sync::OnceLock::new();
+    std::sync::Arc::clone(FONT_DB.get_or_init(|| {
+        let mut db = usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        std::sync::Arc::new(db)
+    }))
+}
+
+fn svg_may_use_fonts(bytes: &[u8]) -> bool {
+    let is_svgz = bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B;
+    if is_svgz {
+        return true;
+    }
+    let lower = bytes.to_ascii_lowercase();
+    lower.windows(5).any(|w| w == b"<text")
+        || lower.windows(6).any(|w| w == b"<tspan")
+        || lower.windows(11).any(|w| w == b"font-family")
+}
+
 // =========================================================================
 // 1. SVG / SVGZ (via resvg 0.47 + usvg + tiny-skia)
 // =========================================================================
@@ -39,7 +60,9 @@ fn decode_svg(path: &Path, bytes: &[u8]) -> Result<LoadedImage, String> {
     if let Some(parent) = path.parent() {
         opt.resources_dir = Some(parent.to_path_buf());
     }
-    opt.fontdb_mut().load_system_fonts();
+    if svg_may_use_fonts(bytes) {
+        opt.fontdb = cached_system_fontdb();
+    }
 
     let tree = usvg::Tree::from_data(bytes, &opt)
         .map_err(|e| format!("SVG/SVGZ parse error: {}", e))?;
@@ -47,10 +70,10 @@ fn decode_svg(path: &Path, bytes: &[u8]) -> Result<LoadedImage, String> {
     let base_w = sz.width().max(1.0);
     let base_h = sz.height().max(1.0);
 
-    // Rasterize crisply for Hi-DPI displays (up to 1600px on longest side)
-    let scale = (1600.0 / base_w.max(base_h)).clamp(1.0, 8.0);
-    let w = ((base_w * scale).ceil() as u32).clamp(1, 3200);
-    let h = ((base_h * scale).ceil() as u32).clamp(1, 3200);
+    // Fast initial rasterization (up to 1200px); live async viewport renderer handles full Hi-DPI zoom sharpness.
+    let scale = (1200.0 / base_w.max(base_h)).clamp(1.0, 6.0);
+    let w = ((base_w * scale).ceil() as u32).clamp(1, 2400);
+    let h = ((base_h * scale).ceil() as u32).clamp(1, 2400);
 
     let mut pixmap =
         tiny_skia::Pixmap::new(w, h).ok_or_else(|| "Failed to allocate SVG pixmap".to_string())?;

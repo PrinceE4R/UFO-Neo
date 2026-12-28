@@ -1530,6 +1530,15 @@ pub fn is_media_extension(path: &Path) -> bool {
     detect_audio_extension(&ext).is_some() || detect_video_extension(&ext).is_some()
 }
 
+pub fn is_image_extension(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    detect_image_extension(&ext).is_some()
+}
+
 fn audio(kind: AudioKind, format_name: &str) -> FileFormat {
     FileFormat::Audio {
         kind,

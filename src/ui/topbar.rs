@@ -39,6 +39,7 @@ pub struct TopBarActions {
     pub go_home: bool,
     pub toggle_theme: bool,
     pub toggle_color_picker: bool,
+    pub toggle_clock_calendar: bool,
     pub toggle_fullscreen: bool,
 }
 
@@ -61,6 +62,7 @@ pub fn render_topbar(
     has_other_instances: bool,
     theme_cfg: &ThemeConfig,
     color_picker_open: bool,
+    clock_calendar_open: bool,
     sidebar_open: bool,
     p: &Palette,
 ) -> TopBarActions {
@@ -77,6 +79,7 @@ pub fn render_topbar(
         go_home: false,
         toggle_theme: false,
         toggle_color_picker: false,
+        toggle_clock_calendar: false,
         toggle_fullscreen: false,
     };
 
@@ -101,7 +104,7 @@ pub fn render_topbar(
                             if let Some(tex) = logo {
                                 let img = egui::Image::new(tex)
                                     .fit_to_exact_size(Vec2::new(24.0, 15.0))
-                                    .tint(p.accent);
+                                    .tint(p.accent_text);
                                 ui.add(img);
                             }
                             ui.add(
@@ -166,7 +169,10 @@ pub fn render_topbar(
                         ui.add_space(6.0);
                     }
 
-                    // Fullscreen (F11) icon button
+                    // Visual left-to-right order (emitted right-to-left):
+                    // (calendar & clock) (theme) (scroll left) (scroll right) (full screen)
+
+                    // 5. Fullscreen (F11) icon button (rightmost)
                     let fs_icon = if is_fullscreen {
                         egui_phosphor::regular::CORNERS_IN
                     } else {
@@ -178,21 +184,7 @@ pub fn render_topbar(
                         actions.toggle_fullscreen = true;
                     }
 
-                    // Unified THEME pill (Dark/Light + Major/Minor Colors + System Fonts)
-                    let col_resp = unified_theme_pill(
-                        ui,
-                        theme_cfg.mode,
-                        theme_cfg.active_major(),
-                        theme_cfg.active_minor(),
-                        color_picker_open,
-                        p,
-                    );
-                    track_tooltip(&col_resp, "THEME, COLORS & FONTS");
-                    if col_resp.clicked() {
-                        actions.toggle_color_picker = true;
-                    }
-
-                    // Tab overflow scroll arrows (< and >) appear right beside THEME ONLY when tabs exceed available width
+                    // 4 & 3. Tab overflow scroll arrows (< and >) between Theme and Fullscreen
                     let scroll_id_ref = egui::Id::new("ufo_tab_strip_scroll");
                     let tabs_overflow = !tabs.is_empty()
                         && ui
@@ -236,6 +228,27 @@ pub fn render_topbar(
                             });
                             ui.ctx().request_repaint();
                         }
+                    }
+
+                    // 2. Unified THEME pill (Dark/Light + Major/Minor Colors + System Fonts)
+                    let col_resp = unified_theme_pill(
+                        ui,
+                        theme_cfg.mode,
+                        theme_cfg.active_major(),
+                        theme_cfg.active_minor(),
+                        color_picker_open,
+                        p,
+                    );
+                    track_tooltip(&col_resp, "THEME, COLORS & FONTS");
+                    if col_resp.clicked() {
+                        actions.toggle_color_picker = true;
+                    }
+
+                    // 1. Calendar & Clock pill (leftmost of utility group)
+                    let clk_resp = clock_calendar_pill(ui, clock_calendar_open, p);
+                    track_tooltip(&clk_resp, "CALENDAR & CLOCK");
+                    if clk_resp.clicked() {
+                        actions.toggle_clock_calendar = true;
                     }
 
                     // Remaining middle header space acts as a native frameless window drag handle
@@ -883,7 +896,7 @@ pub fn render_color_picker_window(
                 egui::Align2::LEFT_CENTER,
                 format!("{}  THEME & FONTS", egui_phosphor::regular::PALETTE),
                 FontId::proportional(12.0),
-                p.accent,
+                p.accent_text,
             );
             let close_rect = Rect::from_center_size(
                 Pos2::new(hdr_rect.right() - 18.0, hdr_rect.center().y),
@@ -2209,4 +2222,555 @@ pub fn render_video_bottom_bar(
                 });
             });
         });
+}
+
+
+fn clock_calendar_pill(ui: &mut Ui, active: bool, p: &Palette) -> Response {
+    use chrono::Local;
+    let now = Local::now();
+    let time_str = now.format("%H:%M").to_string();
+    let label = format!("{} {}", egui_phosphor::regular::CALENDAR_BLANK, time_str);
+    pill_button(ui, &label, active, p)
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+fn month_name_upper(month: u32) -> &'static str {
+    match month {
+        1 => "JANUARY",
+        2 => "FEBRUARY",
+        3 => "MARCH",
+        4 => "APRIL",
+        5 => "MAY",
+        6 => "JUNE",
+        7 => "JULY",
+        8 => "AUGUST",
+        9 => "SEPTEMBER",
+        10 => "OCTOBER",
+        11 => "NOVEMBER",
+        12 => "DECEMBER",
+        _ => "MONTH",
+    }
+}
+
+/// Draw a rotated rounded-capsule clock hand (filled or outlined) anchored at `center`.
+#[allow(clippy::too_many_arguments)]
+fn paint_capsule_hand(
+    painter: &egui::Painter,
+    center: Pos2,
+    angle_rad: f32,
+    start_r: f32,
+    end_r: f32,
+    half_w: f32,
+    fill: Color32,
+    stroke: Stroke,
+) {
+    let dir = Vec2::new(angle_rad.cos(), angle_rad.sin());
+    let perp = Vec2::new(-dir.y, dir.x);
+    let p_start = center + dir * start_r;
+    let p_end = center + dir * end_r;
+
+    let arc_steps = 8usize;
+    let mut pts = Vec::with_capacity((arc_steps + 1) * 2);
+    // Semicircle around tip (p_end)
+    for i in 0..=arc_steps {
+        let t = i as f32 / arc_steps as f32;
+        let a = -std::f32::consts::FRAC_PI_2 + t * std::f32::consts::PI;
+        let v = dir * (a.cos() * half_w) + perp * (a.sin() * half_w);
+        pts.push(p_end + v);
+    }
+    // Semicircle around base (p_start)
+    for i in 0..=arc_steps {
+        let t = i as f32 / arc_steps as f32;
+        let a = std::f32::consts::FRAC_PI_2 + t * std::f32::consts::PI;
+        let v = dir * (a.cos() * half_w) + perp * (a.sin() * half_w);
+        pts.push(p_start + v);
+    }
+    painter.add(egui::Shape::convex_polygon(pts, fill, stroke));
+}
+
+/// Movable floating Calendar & Clock dialog matching UFO-Neo's Themes & Fonts window design.
+pub fn render_clock_calendar_window(
+    ctx: &egui::Context,
+    open: &mut bool,
+    cal_year: &mut i32,
+    cal_month: &mut u32,
+    clock_24h: &mut bool,
+    p: &Palette,
+) {
+    use chrono::{Datelike, Local, NaiveDate, Timelike};
+    if !*open {
+        return;
+    }
+    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+
+    let now = Local::now();
+    let today_y = now.year();
+    let today_m = now.month();
+    let today_d = now.day();
+
+    let mut close_clicked = false;
+    let win_frame = egui::Frame::NONE
+        .fill(p.bg_surface)
+        .stroke(Stroke::new(1.2_f32, p.border_strong))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(0));
+
+    let default_x = (ctx.screen_rect().right() - 880.0).max(20.0);
+    egui::Window::new("ufo_clock_calendar_window")
+        .title_bar(false)
+        .order(egui::Order::Foreground)
+        .frame(win_frame)
+        .collapsible(false)
+        .resizable(false)
+        .movable(true)
+        .default_pos(Pos2::new(default_x, 56.0))
+        .show(ctx, |ui| {
+            let total_win_w = 556.0;
+            ui.set_min_width(total_win_w);
+            ui.set_max_width(total_win_w);
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            // Custom full-bleed draggable header bar
+            let (hdr_rect, hdr_resp) =
+                ui.allocate_exact_size(Vec2::new(total_win_w, 36.0), Sense::hover());
+            if hdr_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+            }
+            ui.painter().rect_filled(
+                hdr_rect,
+                CornerRadius {
+                    nw: 13,
+                    ne: 13,
+                    sw: 0,
+                    se: 0,
+                },
+                p.bg_surface_alt,
+            );
+            ui.painter().line_segment(
+                [
+                    Pos2::new(hdr_rect.left(), hdr_rect.bottom()),
+                    Pos2::new(hdr_rect.right(), hdr_rect.bottom()),
+                ],
+                Stroke::new(1.0_f32, p.border_subtle),
+            );
+            ui.painter().text(
+                Pos2::new(hdr_rect.left() + 14.0, hdr_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                format!("{}  CALENDAR & CLOCK", egui_phosphor::regular::CLOCK),
+                FontId::proportional(12.0),
+                p.accent_text,
+            );
+
+            // 12H / 24H toggle chip in header
+            let fmt_rect = Rect::from_center_size(
+                Pos2::new(hdr_rect.right() - 60.0, hdr_rect.center().y),
+                Vec2::new(42.0, 20.0),
+            );
+            let fmt_r = ui
+                .interact(fmt_rect, ui.id().with("ufo_clock_fmt_btn"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            ui.painter().rect(
+                fmt_rect,
+                CornerRadius::same(10),
+                if fmt_r.hovered() { p.bg_surface } else { Color32::TRANSPARENT },
+                Stroke::new(1.0_f32, p.border_strong),
+                StrokeKind::Inside,
+            );
+            ui.painter().text(
+                fmt_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                if *clock_24h { "24H" } else { "12H" },
+                FontId::monospace(10.0),
+                p.text_primary,
+            );
+            if fmt_r.clicked() {
+                *clock_24h = !*clock_24h;
+            }
+
+            // Close button
+            let close_rect = Rect::from_center_size(
+                Pos2::new(hdr_rect.right() - 18.0, hdr_rect.center().y),
+                Vec2::splat(24.0),
+            );
+            let close_r = ui
+                .interact(close_rect, ui.id().with("ufo_clock_close"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if close_r.hovered() {
+                ui.painter().circle_filled(close_rect.center(), 10.0, p.bg_surface);
+            }
+            ui.painter().text(
+                close_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                egui_phosphor::regular::X,
+                FontId::proportional(13.0),
+                p.text_primary,
+            );
+            if close_r.clicked() {
+                close_clicked = true;
+            }
+
+            ui.spacing_mut().item_spacing.y = 4.0;
+            egui::Frame::NONE
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        // =========================================================
+                        // LEFT COLUMN: REFINED NEO-SWISS CIRCULAR WATCH FACE
+                        // =========================================================
+                        ui.vertical(|ui| {
+                            ui.set_width(226.0);
+                            let dial_box = 204.0;
+                            let (dial_rect, _) = ui.allocate_exact_size(
+                                Vec2::new(226.0, dial_box),
+                                Sense::hover(),
+                            );
+                            let painter = ui.painter();
+                            let c = dial_rect.center();
+                            let r = 94.0f32;
+
+                            // Outer bezel + deep dial face
+                            painter.circle_filled(c, r, p.bg_canvas);
+                            painter.circle_stroke(c, r, Stroke::new(1.5_f32, p.border_strong));
+                            painter.circle_stroke(
+                                c,
+                                r - 4.0,
+                                Stroke::new(0.8_f32, p.border_subtle),
+                            );
+
+                            // 60 precision ticks
+                            for i in 0..60 {
+                                let ang = (i as f32 / 60.0) * std::f32::consts::TAU
+                                    - std::f32::consts::FRAC_PI_2;
+                                let is_cardinal = i % 15 == 0;
+                                let is_hour = i % 5 == 0;
+                                let outer = r - 7.0;
+                                let inner = if is_cardinal {
+                                    r - 17.0
+                                } else if is_hour {
+                                    r - 13.5
+                                } else {
+                                    r - 10.0
+                                };
+                                let (w, col) = if is_cardinal {
+                                    (2.2_f32, p.text_primary)
+                                } else if is_hour {
+                                    (1.3_f32, p.text_secondary)
+                                } else {
+                                    (0.7_f32, p.border_subtle)
+                                };
+                                let p1 = Pos2::new(c.x + ang.cos() * inner, c.y + ang.sin() * inner);
+                                let p2 = Pos2::new(c.x + ang.cos() * outer, c.y + ang.sin() * outer);
+                                painter.line_segment([p1, p2], Stroke::new(w, col));
+                            }
+
+                            // Minimalist digital time readout inside upper dial
+                            let digital_main = if *clock_24h {
+                                now.format("%H:%M").to_string()
+                            } else {
+                                now.format("%-I:%M %p").to_string()
+                            };
+                            let digital_sec = now.format(":%S").to_string();
+                            painter.text(
+                                Pos2::new(c.x, c.y - r * 0.42),
+                                egui::Align2::CENTER_CENTER,
+                                digital_main,
+                                FontId::monospace(14.5),
+                                p.text_primary,
+                            );
+                            painter.text(
+                                Pos2::new(c.x, c.y - r * 0.24),
+                                egui::Align2::CENTER_CENTER,
+                                digital_sec,
+                                FontId::monospace(10.0),
+                                p.text_muted,
+                            );
+
+                            // Smooth continuous hand angles
+                            let secs_f = now.second() as f32
+                                + (now.nanosecond() as f32 / 1_000_000_000.0);
+                            let mins_f = now.minute() as f32 + secs_f / 60.0;
+                            let hrs_f = (now.hour() % 12) as f32 + mins_f / 60.0;
+
+                            let hr_ang = (hrs_f / 12.0) * std::f32::consts::TAU
+                                - std::f32::consts::FRAC_PI_2;
+                            let min_ang = (mins_f / 60.0) * std::f32::consts::TAU
+                                - std::f32::consts::FRAC_PI_2;
+                            let sec_ang = (secs_f / 60.0) * std::f32::consts::TAU
+                                - std::f32::consts::FRAC_PI_2;
+
+                            // Hour hand: sleek hollow outlined capsule (elevated from reference)
+                            paint_capsule_hand(
+                                painter,
+                                c,
+                                hr_ang,
+                                -10.0,
+                                r * 0.50,
+                                5.6,
+                                Color32::from_rgba_unmultiplied(
+                                    p.bg_canvas.r(),
+                                    p.bg_canvas.g(),
+                                    p.bg_canvas.b(),
+                                    210,
+                                ),
+                                Stroke::new(1.5_f32, p.text_primary),
+                            );
+
+                            // Minute hand: bold solid theme-accented capsule
+                            paint_capsule_hand(
+                                painter,
+                                c,
+                                min_ang,
+                                -12.0,
+                                r * 0.72,
+                                3.4,
+                                p.accent_text,
+                                Stroke::NONE,
+                            );
+
+                            // Second hand: precision sweeping needle with counterweight tail
+                            let sec_tail = Pos2::new(
+                                c.x - sec_ang.cos() * 16.0,
+                                c.y - sec_ang.sin() * 16.0,
+                            );
+                            let sec_tip = Pos2::new(
+                                c.x + sec_ang.cos() * (r * 0.80),
+                                c.y + sec_ang.sin() * (r * 0.80),
+                            );
+                            painter.line_segment(
+                                [sec_tail, sec_tip],
+                                Stroke::new(1.1_f32, p.text_secondary),
+                            );
+
+                            // Center pivot jewel
+                            painter.circle_filled(c, 5.2, p.text_primary);
+                            painter.circle_filled(c, 2.4, p.bg_canvas);
+
+                            ui.add_space(6.0);
+                            // Date & weekday readout centered below dial
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new(
+                                        now.format("%A").to_string().to_uppercase(),
+                                    )
+                                    .font(display_font(12.0))
+                                    .color(p.accent_text),
+                                );
+                                ui.label(
+                                    egui::RichText::new(
+                                        now.format("%d %B %Y").to_string().to_uppercase(),
+                                    )
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(p.text_secondary),
+                                );
+                            });
+                        });
+
+                        // Crisp vertical divider
+                        let (div_r, _) =
+                            ui.allocate_exact_size(Vec2::new(1.0, 248.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(div_r, CornerRadius::ZERO, p.border_subtle);
+                        ui.add_space(10.0);
+
+                        // =========================================================
+                        // RIGHT COLUMN: INTERACTIVE MONTHLY CALENDAR
+                        // =========================================================
+                        ui.vertical(|ui| {
+                            ui.set_width(278.0);
+
+                            // Month navigation header
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} {}",
+                                        month_name_upper(*cal_month),
+                                        *cal_year
+                                    ))
+                                    .font(display_font(12.5))
+                                    .color(p.text_primary),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        if pill_button(
+                                            ui,
+                                            egui_phosphor::regular::CARET_RIGHT,
+                                            false,
+                                            p,
+                                        )
+                                        .clicked()
+                                        {
+                                            if *cal_month >= 12 {
+                                                *cal_month = 1;
+                                                *cal_year += 1;
+                                            } else {
+                                                *cal_month += 1;
+                                            }
+                                        }
+                                        let is_cur_month =
+                                            *cal_year == today_y && *cal_month == today_m;
+                                        if pill_button(ui, "TODAY", is_cur_month, p).clicked() {
+                                            *cal_year = today_y;
+                                            *cal_month = today_m;
+                                        }
+                                        if pill_button(
+                                            ui,
+                                            egui_phosphor::regular::CARET_LEFT,
+                                            false,
+                                            p,
+                                        )
+                                        .clicked()
+                                        {
+                                            if *cal_month <= 1 {
+                                                *cal_month = 12;
+                                                *cal_year -= 1;
+                                            } else {
+                                                *cal_month -= 1;
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+
+                            ui.add_space(10.0);
+
+                            // Weekday headers (Monday - Sunday)
+                            let cell_w = 37.0;
+                            let cell_h = 28.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.5;
+                                for (di, wd) in ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+                                    .iter()
+                                    .enumerate()
+                                {
+                                    let (r_wd, _) = ui.allocate_exact_size(
+                                        Vec2::new(cell_w, 18.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().text(
+                                        r_wd.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        *wd,
+                                        FontId::monospace(10.0),
+                                        if di >= 5 { p.accent_text } else { p.text_muted },
+                                    );
+                                }
+                            });
+
+                            ui.add_space(4.0);
+
+                            // Calendar day grid (6 rows max)
+                            let first_offset = NaiveDate::from_ymd_opt(*cal_year, *cal_month, 1)
+                                .map(|d| d.weekday().num_days_from_monday() as usize)
+                                .unwrap_or(0);
+                            let total_days = days_in_month(*cal_year, *cal_month) as usize;
+                            let total_cells = first_offset + total_days;
+                            let rows = (total_cells + 6) / 7;
+
+                            for row in 0..rows {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.5;
+                                    for col in 0..7 {
+                                        let slot = row * 7 + col;
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            Vec2::new(cell_w, cell_h),
+                                            Sense::hover(),
+                                        );
+                                        if slot >= first_offset && slot < first_offset + total_days {
+                                            let day_num = (slot - first_offset + 1) as u32;
+                                            let is_today = *cal_year == today_y
+                                                && *cal_month == today_m
+                                                && day_num == today_d;
+                                            let is_weekend = col >= 5;
+                                            if is_today {
+                                                let stroke_col = if crate::theme::contrast_ratio(
+                                                    p.accent,
+                                                    p.bg_surface,
+                                                ) < 1.8
+                                                {
+                                                    p.border_strong
+                                                } else {
+                                                    p.accent
+                                                };
+                                                ui.painter().rect(
+                                                    rect.shrink(1.5),
+                                                    CornerRadius::same(10),
+                                                    p.accent,
+                                                    Stroke::new(1.0_f32, stroke_col),
+                                                    StrokeKind::Inside,
+                                                );
+                                                ui.painter().text(
+                                                    rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    format!("{}", day_num),
+                                                    FontId::monospace(11.5),
+                                                    p.on_accent,
+                                                );
+                                            } else {
+                                                if resp.hovered() {
+                                                    ui.painter().rect_filled(
+                                                        rect.shrink(1.5),
+                                                        CornerRadius::same(10),
+                                                        p.bg_surface_alt,
+                                                    );
+                                                }
+                                                ui.painter().text(
+                                                    rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    format!("{}", day_num),
+                                                    FontId::monospace(11.0),
+                                                    if is_weekend {
+                                                        p.text_secondary
+                                                    } else {
+                                                        p.text_primary
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "WEEK {:02}  ·  DAY {} OF {}",
+                                    now.iso_week().week(),
+                                    now.ordinal(),
+                                    if (today_y % 4 == 0 && today_y % 100 != 0)
+                                        || (today_y % 400 == 0)
+                                    {
+                                        366
+                                    } else {
+                                        365
+                                    }
+                                ))
+                                .monospace()
+                                .size(9.5)
+                                .color(p.text_muted),
+                            );
+                        });
+                    });
+                });
+        });
+
+    if close_clicked {
+        *open = false;
+    }
 }

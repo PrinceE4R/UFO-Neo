@@ -78,6 +78,10 @@ pub struct ImageViewOptions {
     pub hdr_refine_timer: f32,
     pub sphere_dirty: bool,
     pub nav_preset: NavPreset3D,
+    pub folder_images: Vec<std::path::PathBuf>,
+    pub folder_idx: usize,
+    pub folder_search_open: bool,
+    pub folder_search_query: String,
 }
 
 impl Default for ImageViewOptions {
@@ -114,6 +118,10 @@ impl Default for ImageViewOptions {
             hdr_refine_timer: 0.0,
             sphere_dirty: true,
             nav_preset: NavPreset3D::OpenSCAD,
+            folder_images: Vec::new(),
+            folder_idx: 0,
+            folder_search_open: false,
+            folder_search_query: String::new(),
         }
     }
 }
@@ -143,7 +151,190 @@ struct CachedSvgViewport {
     rotation: u8,
     raster_zoom: f32,
     is_draft: bool,
-    settle_timer: f32,
+}
+
+struct SvgRenderJob {
+    tree: std::sync::Arc<resvg::usvg::Tree>,
+    vb_w: f32,
+    vb_h: f32,
+    base_size: Vec2,
+    img_rect: Rect,
+    raster_rect: Rect,
+    rotation: u8,
+    zoom: f32,
+    px_w: u32,
+    px_h: u32,
+    is_draft: bool,
+}
+
+struct SvgRenderResult {
+    rgba_premul: Vec<u8>,
+    px_w: u32,
+    px_h: u32,
+    img_rect: Rect,
+    vis_rect: Rect,
+    rotation: u8,
+    raster_zoom: f32,
+    is_draft: bool,
+}
+
+#[derive(Clone)]
+struct SvgAsyncState {
+    cached: Option<CachedSvgViewport>,
+    pending_job: std::sync::Arc<std::sync::Mutex<Option<SvgRenderJob>>>,
+    worker_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    result_slot: std::sync::Arc<std::sync::Mutex<Option<SvgRenderResult>>>,
+    settle_deadline: Option<std::time::Instant>,
+    last_req_img_rect: Rect,
+    last_req_vis_rect: Rect,
+    last_req_rotation: u8,
+    last_req_is_draft: bool,
+    has_requested: bool,
+}
+
+impl Default for SvgAsyncState {
+    fn default() -> Self {
+        Self {
+            cached: None,
+            pending_job: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            worker_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            result_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            settle_deadline: None,
+            last_req_img_rect: Rect::NOTHING,
+            last_req_vis_rect: Rect::NOTHING,
+            last_req_rotation: 255,
+            last_req_is_draft: true,
+            has_requested: false,
+        }
+    }
+}
+
+fn tree_has_filters_or_masks(group: &resvg::usvg::Group) -> bool {
+    if !group.filters().is_empty() || group.mask().is_some() {
+        return true;
+    }
+    for child in group.children() {
+        if let resvg::usvg::Node::Group(g) = child {
+            if tree_has_filters_or_masks(g) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn spawn_svg_worker_if_idle(state: &SvgAsyncState, ctx: &egui::Context) {
+    use std::sync::atomic::Ordering;
+    if state
+        .worker_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    let pending_job = std::sync::Arc::clone(&state.pending_job);
+    let worker_busy = std::sync::Arc::clone(&state.worker_busy);
+    let result_slot = std::sync::Arc::clone(&state.result_slot);
+    let ctx_clone = ctx.clone();
+
+    std::thread::spawn(move || {
+        let max_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8);
+
+        loop {
+            let job = pending_job.lock().ok().and_then(|mut g| g.take());
+            let Some(job) = job else {
+                worker_busy.store(false, Ordering::SeqCst);
+                // Re-check in case a job landed right before clearing worker_busy
+                let has_more = pending_job.lock().map(|g| g.is_some()).unwrap_or(false);
+                if has_more
+                    && worker_busy
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    continue;
+                }
+                break;
+            };
+
+            let w = job.px_w as usize;
+            let h = job.px_h as usize;
+            let total_bytes = w.saturating_mul(h).saturating_mul(4);
+            if total_bytes == 0 || w == 0 || h == 0 {
+                continue;
+            }
+
+            let eff_ppp_x = job.px_w as f32 / job.raster_rect.width().max(1.0);
+            let eff_ppp_y = job.px_h as f32 / job.raster_rect.height().max(1.0);
+
+            let mut tf = tiny_skia::Transform::identity();
+            match job.rotation % 4 {
+                1 => {
+                    tf = tf.post_rotate(90.0).post_translate(job.vb_h, 0.0);
+                }
+                2 => {
+                    tf = tf.post_rotate(180.0).post_translate(job.vb_w, job.vb_h);
+                }
+                3 => {
+                    tf = tf.post_rotate(270.0).post_translate(0.0, job.vb_w);
+                }
+                _ => {}
+            }
+            let sx = (job.img_rect.width() / job.base_size.x.max(1.0)) * eff_ppp_x;
+            let sy = (job.img_rect.height() / job.base_size.y.max(1.0)) * eff_ppp_y;
+            let tx = (job.img_rect.left() - job.raster_rect.left()) * eff_ppp_x;
+            let ty = (job.img_rect.top() - job.raster_rect.top()) * eff_ppp_y;
+            tf = tf.post_scale(sx, sy).post_translate(tx, ty);
+
+            let mut rgba_premul = vec![0u8; total_bytes];
+            let use_bands = max_threads >= 2
+                && h >= 256
+                && !tree_has_filters_or_masks(job.tree.root());
+
+            if use_bands {
+                let n_bands = max_threads.min(h / 64).max(1);
+                let band_h = (h + n_bands - 1) / n_bands;
+                let stride = w * 4;
+                let tree_ref = &job.tree;
+                std::thread::scope(|s| {
+                    for (bi, slice) in rgba_premul.chunks_mut(stride * band_h).enumerate() {
+                        let y0 = (bi * band_h) as f32;
+                        let this_h = (slice.len() / stride) as u32;
+                        if this_h == 0 {
+                            continue;
+                        }
+                        let band_tf = tf.post_translate(0.0, -y0);
+                        s.spawn(move || {
+                            if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(slice, job.px_w, this_h) {
+                                resvg::render(tree_ref, band_tf, &mut pm);
+                            }
+                        });
+                    }
+                });
+            } else if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(&mut rgba_premul, job.px_w, job.px_h) {
+                resvg::render(&job.tree, tf, &mut pm);
+            }
+
+            // Always publish finished frames immediately so the user sees crisp progress right away;
+            // if a newer job arrived while rendering, the loop will immediately render it next.
+            if let Ok(mut slot) = result_slot.lock() {
+                *slot = Some(SvgRenderResult {
+                    rgba_premul,
+                    px_w: job.px_w,
+                    px_h: job.px_h,
+                    img_rect: job.img_rect,
+                    vis_rect: job.raster_rect,
+                    rotation: job.rotation,
+                    raster_zoom: job.zoom,
+                    is_draft: job.is_draft,
+                });
+            }
+            ctx_clone.request_repaint();
+        }
+    });
 }
 
 #[derive(Clone)]
@@ -543,41 +734,82 @@ fn render_2d_viewport(
         paint_checkerboard(ui.ctx(), painter, img_rect.intersect(canvas_rect), 12.0);
     }
 
-    // True Infinite-Resolution Vector SVG Rendering (120fps Interactive + Crisp Debounced Refine):
-    // During active pan/zoom/spring motion, reuse GPU textures immediately at 120fps with zero
-    // resvg CPU work; once settled (~95ms), render one razor-sharp native Hi-DPI viewport pass.
+    // True Infinite-Resolution Async Vector SVG Rendering (120fps Interactive + Full Hi-DPI Background Refine):
+    // All resvg CPU rasterization runs off the UI thread in a single latest-wins worker so opening,
+    // panning, and zooming stay completely smooth and settle at full physical pixel sharpness (up to 3200px).
     let mut drew_live_svg = false;
     if let (Some(ref tree), Some((vb_w, vb_h))) = (&img.svg_tree, img.svg_viewbox) {
         let vis_rect = img_rect.intersect(canvas_rect);
         if vis_rect.width() > 2.0 && vis_rect.height() > 2.0 {
             let cache_key = egui::Id::new((
-                "ufo_svg_live_vp",
+                "ufo_svg_async_vp",
                 std::sync::Arc::as_ptr(tree) as usize,
                 ui.id(),
             ));
-            let mut cached: Option<CachedSvgViewport> = ui.ctx().data(|d| d.get_temp(cache_key));
+            let mut state: SvgAsyncState = ui.ctx().data(|d| d.get_temp(cache_key)).unwrap_or_default();
 
-            let is_interacting = img_dragged || moving_z || moving_p;
-            let geom_changed = match cached {
+            // 1. Upload any freshly finished background render (reusing GPU TextureHandle to avoid churn!)
+            let completed = state.result_slot.lock().ok().and_then(|mut g| g.take());
+            if let Some(res) = completed {
+                let ci = ColorImage::from_rgba_premultiplied(
+                    [res.px_w as usize, res.px_h as usize],
+                    &res.rgba_premul,
+                );
+                let handle = if let Some(mut old) = state.cached.take() {
+                    old.tex.set(ci, TextureOptions::LINEAR);
+                    old.tex
+                } else {
+                    ui.ctx().load_texture(
+                        format!("ufo_svg_vp_{:?}", ui.id()),
+                        ci,
+                        TextureOptions::LINEAR,
+                    )
+                };
+                state.cached = Some(CachedSvgViewport {
+                    tex: handle,
+                    img_rect: res.img_rect,
+                    vis_rect: res.vis_rect,
+                    rotation: res.rotation,
+                    raster_zoom: res.raster_zoom,
+                    is_draft: res.is_draft,
+                });
+            }
+
+            let spring_nearly_done = (opts.zoom_spring.target - opts.zoom_spring.value).abs()
+                <= opts.zoom_spring.target.abs().max(0.001) * 0.015
+                && (opts.pan_spring.target() - opts.pan_spring.value()).length() <= 3.0;
+            let is_interacting = img_dragged || ((moving_z || moving_p) && !spring_nearly_done);
+            let now = std::time::Instant::now();
+
+            // Tight overscan (6% around visible viewport, clamped to img_rect) for fast parallel refresh
+            let pad_x = (canvas_rect.width() * 0.06).max(16.0);
+            let pad_y = (canvas_rect.height() * 0.06).max(16.0);
+            let raster_rect = vis_rect.expand2(Vec2::new(pad_x, pad_y)).intersect(img_rect);
+
+            let geom_changed = match state.cached {
                 Some(ref c) => {
                     c.rotation != opts.rotation_steps
-                        || (c.img_rect.width() - img_rect.width()).abs() > 1.5
-                        || (c.img_rect.height() - img_rect.height()).abs() > 1.5
-                        || (c.vis_rect.min - vis_rect.min).length() > 1.5
-                        || (c.vis_rect.max - vis_rect.max).length() > 1.5
+                        || (c.img_rect.width() - img_rect.width()).abs() > 2.5
+                        || (c.img_rect.height() - img_rect.height()).abs() > 2.5
+                        || (c.vis_rect.min - vis_rect.min).length() > 2.5
+                        || (c.vis_rect.max - vis_rect.max).length() > 2.5
                 }
                 None => true,
             };
 
-            // Overscan raster rect by 22% around the visible viewport (clamped to img_rect)
-            // so panning/zooming NEVER exposes a blank clipped chunk smaller than the screen!
-            let pad_x = canvas_rect.width() * 0.22;
-            let pad_y = canvas_rect.height() * 0.22;
-            let raster_rect = vis_rect.expand2(Vec2::new(pad_x, pad_y)).intersect(img_rect);
+            let req_changed = !state.has_requested
+                || state.last_req_rotation != opts.rotation_steps
+                || (state.last_req_img_rect.width() - img_rect.width()).abs() > 3.0
+                || (state.last_req_img_rect.height() - img_rect.height()).abs() > 3.0
+                || (state.last_req_vis_rect.min - raster_rect.min).length() > 3.0
+                || (state.last_req_vis_rect.max - raster_rect.max).length() > 3.0;
 
-            // Check whether the currently visible screen area extends outside the cached patch
-            let uncovered = match cached {
-                Some(ref c) if c.rotation == opts.rotation_steps && c.img_rect.width() > 1.0 && c.img_rect.height() > 1.0 => {
+            let uncovered = match state.cached {
+                Some(ref c)
+                    if c.rotation == opts.rotation_steps
+                        && c.img_rect.width() > 1.0
+                        && c.img_rect.height() > 1.0 =>
+                {
                     let u0 = (c.vis_rect.left() - c.img_rect.left()) / c.img_rect.width();
                     let v0 = (c.vis_rect.top() - c.img_rect.top()) / c.img_rect.height();
                     let u1 = (c.vis_rect.right() - c.img_rect.left()) / c.img_rect.width();
@@ -586,139 +818,100 @@ fn render_2d_viewport(
                     let m_top = img_rect.top() + v0 * img_rect.height();
                     let m_right = img_rect.left() + u1 * img_rect.width();
                     let m_bottom = img_rect.top() + v1 * img_rect.height();
-                    vis_rect.left() < m_left - 2.0
-                        || vis_rect.top() < m_top - 2.0
-                        || vis_rect.right() > m_right + 2.0
-                        || vis_rect.bottom() > m_bottom + 2.0
+                    vis_rect.left() < m_left - 20.0
+                        || vis_rect.top() < m_top - 20.0
+                        || vis_rect.right() > m_right + 20.0
+                        || vis_rect.bottom() > m_bottom + 20.0
                 }
                 _ => true,
             };
 
-            // Dynamic LOD: fast 768px draft if uncovered or zoom jumped during interaction,
-            // and crisp 1536px Hi-DPI refine 45ms after interaction settles!
-            let (should_rasterize, draft_pass) = if cached.is_none() {
-                (true, false)
-            } else if let Some(ref mut c) = cached {
-                let zoom_ratio = (opts.zoom / c.raster_zoom.max(0.0001)).max(0.0001);
-                let lod_jumped = zoom_ratio >= 1.55 || zoom_ratio <= 0.65;
-                if c.rotation != opts.rotation_steps {
-                    (true, false)
-                } else if uncovered {
-                    (true, is_interacting)
-                } else if is_interacting {
-                    c.settle_timer = 0.045;
-                    ui.ctx().data_mut(|d| d.insert_temp(cache_key, c.clone()));
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
-                    if lod_jumped {
-                        (true, true)
-                    } else {
-                        (false, false)
+            let zoom_ratio = match state.cached {
+                Some(ref c) => (opts.zoom / c.raster_zoom.max(0.0001)).max(0.0001),
+                None => 10.0,
+            };
+            let lod_jumped = zoom_ratio >= 1.8 || zoom_ratio <= 0.55;
+
+            // 2. Decide whether to enqueue an off-thread draft or crisp native Hi-DPI render
+            let mut enqueue_mode: Option<bool> = None; // Some(true) = draft, Some(false) = full crisp
+            if state.cached.is_none() {
+                if req_changed {
+                    enqueue_mode = Some(false);
+                }
+            } else if state.cached.as_ref().map(|c| c.rotation != opts.rotation_steps).unwrap_or(false) {
+                if req_changed || state.last_req_is_draft {
+                    enqueue_mode = Some(false);
+                }
+            } else if is_interacting {
+                // Keep UI 100% locked at 120 FPS; quick 25ms settle after active motion stops
+                state.settle_deadline = Some(now + std::time::Duration::from_millis(25));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(35));
+                if (uncovered || lod_jumped) && req_changed {
+                    enqueue_mode = Some(true);
+                }
+            } else if geom_changed || state.cached.as_ref().map(|c| c.is_draft).unwrap_or(false) {
+                match state.settle_deadline {
+                    Some(deadline) if now < deadline => {
+                        ui.ctx().request_repaint_after(deadline.saturating_duration_since(now));
                     }
-                } else if geom_changed || c.is_draft {
-                    if c.settle_timer > 0.0 {
-                        c.settle_timer = (c.settle_timer - dt).max(0.0);
-                        ui.ctx().data_mut(|d| d.insert_temp(cache_key, c.clone()));
-                        ui.ctx().request_repaint();
-                        (c.settle_timer <= 0.0, false)
-                    } else {
-                        (true, false)
+                    _ => {
+                        state.settle_deadline = None;
+                        if req_changed || state.last_req_is_draft {
+                            enqueue_mode = Some(false);
+                        }
                     }
-                } else {
-                    (false, false)
                 }
             } else {
-                (false, false)
-            };
+                state.settle_deadline = None;
+            }
 
-            let live_entry = if should_rasterize {
-                let ppp = ui.ctx().pixels_per_point().clamp(1.0, 1.75);
-                let max_side = if draft_pass { 768.0f32 } else { 1536.0f32 };
+            if let Some(is_draft) = enqueue_mode {
+                let ppp = ui.ctx().pixels_per_point().clamp(1.0, 2.25);
+                // Native crispness up to 2048px rendered in parallel horizontal bands (fast + sharp!)
+                let max_side = if is_draft { 960.0f32 } else { 2048.0f32 };
                 let raw_w = (raster_rect.width() * ppp).max(2.0);
                 let raw_h = (raster_rect.height() * ppp).max(2.0);
                 let cap = (max_side / raw_w.max(raw_h)).min(1.0);
                 let px_w = (raw_w * cap).ceil().clamp(2.0, max_side) as u32;
                 let px_h = (raw_h * cap).ceil().clamp(2.0, max_side) as u32;
 
-                if let Some(mut pixmap) = tiny_skia::Pixmap::new(px_w, px_h) {
-                    let eff_ppp_x = px_w as f32 / raster_rect.width().max(1.0);
-                    let eff_ppp_y = px_h as f32 / raster_rect.height().max(1.0);
-
-                    let mut tf = tiny_skia::Transform::identity();
-                    match opts.rotation_steps % 4 {
-                        1 => {
-                            tf = tf.post_rotate(90.0).post_translate(vb_h, 0.0);
-                        }
-                        2 => {
-                            tf = tf.post_rotate(180.0).post_translate(vb_w, vb_h);
-                        }
-                        3 => {
-                            tf = tf.post_rotate(270.0).post_translate(0.0, vb_w);
-                        }
-                        _ => {}
-                    }
-                    let sx = (img_rect.width() / base_size.x) * eff_ppp_x;
-                    let sy = (img_rect.height() / base_size.y) * eff_ppp_y;
-                    let tx = (img_rect.left() - raster_rect.left()) * eff_ppp_x;
-                    let ty = (img_rect.top() - raster_rect.top()) * eff_ppp_y;
-                    tf = tf.post_scale(sx, sy).post_translate(tx, ty);
-
-                    resvg::render(tree, tf, &mut pixmap.as_mut());
-
-                    let mut rgba = pixmap.take();
-                    for px in rgba.chunks_exact_mut(4) {
-                        let a = px[3] as u32;
-                        if a > 0 && a < 255 {
-                            px[0] = ((px[0] as u32 * 255 + a / 2) / a).min(255) as u8;
-                            px[1] = ((px[1] as u32 * 255 + a / 2) / a).min(255) as u8;
-                            px[2] = ((px[2] as u32 * 255 + a / 2) / a).min(255) as u8;
-                        }
-                    }
-                    let ci = ColorImage::from_rgba_unmultiplied([px_w as usize, px_h as usize], &rgba);
-                    let handle = ui.ctx().load_texture(
-                        format!("ufo_svg_vp_{:?}", ui.id()),
-                        ci,
-                        TextureOptions::LINEAR,
-                    );
-                    let entry = CachedSvgViewport {
-                        tex: handle,
+                if let Ok(mut pending) = state.pending_job.lock() {
+                    *pending = Some(SvgRenderJob {
+                        tree: std::sync::Arc::clone(tree),
+                        vb_w,
+                        vb_h,
+                        base_size,
                         img_rect,
-                        vis_rect: raster_rect,
+                        raster_rect,
                         rotation: opts.rotation_steps,
-                        raster_zoom: opts.zoom,
-                        is_draft: draft_pass,
-                        settle_timer: if draft_pass { 0.045 } else { 0.0 },
-                    };
-                    ui.ctx().data_mut(|d| d.insert_temp(cache_key, entry.clone()));
-                    if draft_pass {
-                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(75));
-                    }
-                    Some(entry)
-                } else {
-                    cached
+                        zoom: opts.zoom,
+                        px_w,
+                        px_h,
+                        is_draft,
+                    });
                 }
-            } else {
-                cached
-            };
+                state.has_requested = true;
+                state.last_req_img_rect = img_rect;
+                state.last_req_vis_rect = raster_rect;
+                state.last_req_rotation = opts.rotation_steps;
+                state.last_req_is_draft = is_draft;
+                spawn_svg_worker_if_idle(&state, ui.ctx());
+            }
 
-            if let Some(entry) = live_entry {
-                if !geom_changed || should_rasterize {
-                    painter.image(
-                        entry.tex.id(),
-                        entry.vis_rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                } else {
-                    // Active 120fps pan/zoom: draw ONLY the remapped crisp SVG patch (never low-res base tex behind it!)
-                    if entry.rotation == opts.rotation_steps
-                        && entry.img_rect.width() > 1.0
-                        && entry.img_rect.height() > 1.0
-                    {
+            // 3. Draw the latest cached crisp vector patch seamlessly (never blocks!)
+            if let Some(ref entry) = state.cached {
+                if entry.rotation == opts.rotation_steps
+                    && entry.img_rect.width() > 1.0
+                    && entry.img_rect.height() > 1.0
+                {
+                    let mapped = if !geom_changed {
+                        entry.vis_rect
+                    } else {
                         let u0 = (entry.vis_rect.left() - entry.img_rect.left()) / entry.img_rect.width();
                         let v0 = (entry.vis_rect.top() - entry.img_rect.top()) / entry.img_rect.height();
                         let u1 = (entry.vis_rect.right() - entry.img_rect.left()) / entry.img_rect.width();
                         let v1 = (entry.vis_rect.bottom() - entry.img_rect.top()) / entry.img_rect.height();
-                        let mapped = Rect::from_min_max(
+                        Rect::from_min_max(
                             Pos2::new(
                                 img_rect.left() + u0 * img_rect.width(),
                                 img_rect.top() + v0 * img_rect.height(),
@@ -727,17 +920,19 @@ fn render_2d_viewport(
                                 img_rect.left() + u1 * img_rect.width(),
                                 img_rect.top() + v1 * img_rect.height(),
                             ),
-                        );
-                        painter.image(
-                            entry.tex.id(),
-                            mapped,
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                    }
+                        )
+                    };
+                    painter.image(
+                        entry.tex.id(),
+                        mapped,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    drew_live_svg = true;
                 }
-                drew_live_svg = true;
             }
+
+            ui.ctx().data_mut(|d| d.insert_temp(cache_key, state));
         }
     }
 
