@@ -4,6 +4,10 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/Logo.ico");
     println!("cargo:rerun-if-changed=native/occt_bridge.cpp");
     println!("cargo:rerun-if-changed=native/ufo_thumb_provider.cpp");
+    println!("cargo:rerun-if-changed=thumb-core/Cargo.toml");
+    println!("cargo:rerun-if-changed=thumb-core/src/lib.rs");
+    println!("cargo:rerun-if-changed=thumb-core/src/mesh.rs");
+    println!("cargo:rerun-if-changed=thumb-core/src/cad.rs");
     println!("cargo:rerun-if-env-changed=OCCT_INCLUDE_DIR");
     println!("cargo:rerun-if-env-changed=OCCT_LIB_DIR");
     println!("cargo:rerun-if-env-changed=UFO_DISABLE_OCCT");
@@ -207,6 +211,50 @@ fn try_build_windows_thumbnail_dll() {
         return;
     };
 
+    // Build standalone, zero-process-spawning Rust staticlib (thumb-core) with static CRT (/MT).
+    let thumb_manifest = Path::new("thumb-core/Cargo.toml");
+    let thumb_target_dir = profile_dir.join("thumb-core-target");
+    let cargo_bin = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut thumb_cmd = std::process::Command::new(&cargo_bin);
+    thumb_cmd
+        .args([
+            "build",
+            "--release",
+            "--manifest-path",
+        ])
+        .arg(thumb_manifest)
+        .args(["--target", &target, "--target-dir"])
+        .arg(&thumb_target_dir)
+        .env("CARGO_ENCODED_RUSTFLAGS", "-C\x1ftarget-feature=+crt-static");
+
+    match thumb_cmd.output() {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            println!(
+                "cargo:warning=Failed to build ufo-thumb-core staticlib (exit {:?}): {} {}",
+                out.status.code(),
+                stdout.trim(),
+                stderr.trim()
+            );
+            return;
+        }
+        Err(e) => {
+            println!("cargo:warning=Failed to invoke cargo for ufo-thumb-core: {}", e);
+            return;
+        }
+    }
+
+    let core_lib = thumb_target_dir
+        .join(&target)
+        .join("release")
+        .join("ufo_thumb_core.lib");
+    if !core_lib.is_file() {
+        println!("cargo:warning=Missing expected staticlib: {}", core_lib.display());
+        return;
+    }
+
     let out_dll = profile_dir.join("ufo_neo_thumb.dll");
     let out_obj = out_dir.join("ufo_thumb_provider.obj");
     let out_lib = out_dir.join("ufo_neo_thumb.lib");
@@ -221,9 +269,11 @@ fn try_build_windows_thumbnail_dll() {
         .arg(format!("/Fo{}", out_obj.display()))
         .arg(format!("/Fe{}", out_dll.display()))
         .arg(src)
+        .arg(&core_lib)
         .arg("/link")
         .arg("/EXPORT:DllGetClassObject,PRIVATE")
         .arg("/EXPORT:DllCanUnloadNow,PRIVATE")
+        .arg("synchronization.lib")
         .arg(format!("/IMPLIB:{}", out_lib.display()))
         .arg(format!("/OUT:{}", out_dll.display()));
 
@@ -233,8 +283,8 @@ fn try_build_windows_thumbnail_dll() {
             println!("cargo:warning=Built Windows Explorer thumbnail provider: {}", out_dll.display());
         }
         Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout).replace('\n', " | ");
+            let stderr = String::from_utf8_lossy(&out.stderr).replace('\n', " | ");
             println!(
                 "cargo:warning=Failed to build ufo_neo_thumb.dll (exit {:?}): {} {}",
                 out.status.code(),

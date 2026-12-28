@@ -9,16 +9,23 @@
 //! PDF page 1, video frame via FFmpeg when available, code/hex/data lines, font specimen),
 //! and bold acid-lime `#C8FD04` extension pill badges.
 
-use crate::detector::{detect_format, FileFormat, Model3DKind};
+use crate::detector::{detect_format, DataKind, FileFormat, Model3DKind, OfficeKind};
 use crate::viewers::image_decode::decode_image_file;
 use crate::viewers::model3d_decode::{
     decode_model3d_file, mat4_mul, mat4_mul_point, trs_to_mat4, LoadedModel3D, PrimitiveMode3D,
     MAT4_ID,
 };
+use crate::viewers::office_convert::try_read_cached_office_pdf;
 use crate::viewers::pdf_viewer::LoadedPdf;
+use std::collections::{HashMap, HashSet};
+use std::io::{Cursor, Read};
 use std::path::Path;
 
-const MAX_READ_BYTES: u64 = 128 * 1024 * 1024; // 128 MB safety cap for fast Explorer thumbnailing
+const MAX_READ_BYTES: u64 = 32 * 1024 * 1024; // 32 MB safety cap for fast, low-RAM Explorer thumbnailing
+const MAX_PDF_THUMB_BYTES: usize = 20 * 1024 * 1024;
+const MAX_SVG_THUMB_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RASTER_DIM: u32 = 12_000;
+const MAX_RASTER_PIXELS: u64 = 36_000_000; // 36 MP safety cap against decompression bombs
 
 const BG_DARK: [u8; 4] = [0x11, 0x13, 0x17, 0xFF];
 const BG_DEEP: [u8; 4] = [0x0A, 0x0B, 0x0E, 0xFF];
@@ -190,13 +197,51 @@ pub fn render_file_thumbnail_card(input: &Path, dim: u32) -> Result<Vec<u8>, Str
     let df = dim as f32;
     let stroke_w = (df * 0.024).clamp(2.0, 5.5);
 
+    // Pre-decode images safely so the card silhouette adapts tightly to the image's aspect ratio.
+    let pre_decoded_image = match format {
+        FileFormat::Image { kind, .. } => {
+            let safe_to_decode = if file_len > MAX_READ_BYTES {
+                false
+            } else if kind.is_vector() {
+                bytes.len() <= MAX_SVG_THUMB_BYTES
+            } else if let Ok((iw, ih)) = image::image_dimensions(input) {
+                iw > 0
+                    && ih > 0
+                    && iw <= MAX_RASTER_DIM
+                    && ih <= MAX_RASTER_DIM
+                    && (iw as u64) * (ih as u64) <= MAX_RASTER_PIXELS
+            } else {
+                true
+            };
+            if safe_to_decode {
+                decode_image_file(input, &bytes, kind)
+                    .ok()
+                    .filter(|img| img.width > 0 && img.height > 0 && img.current_rgba(0).is_some())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let adaptive_card = pre_decoded_image
+        .as_ref()
+        .map(|img| compute_adaptive_image_card(img.width, img.height));
+
+    let eval_sdf = |nx: f32, ny: f32| -> f32 {
+        if let Some(card) = adaptive_card {
+            sd_rounded_box(nx - 0.5, ny - card.cy, card.bx, card.by, card.r)
+        } else {
+            eval_shape_sdf(style, nx, ny)
+        }
+    };
+
     // 1. Precompute interior mask & draw dark backdrop
     let mut inner_mask = vec![0u8; w * h];
     for y in 0..h {
         let ny = (y as f32 + 0.5) / df;
         for x in 0..w {
             let nx = (x as f32 + 0.5) / df;
-            let d = eval_shape_sdf(style, nx, ny) * df;
+            let d = eval_sdf(nx, ny) * df;
             let fill_a = clamp01(0.5 - d);
             if fill_a > 0.0 {
                 let inner_a = clamp01(0.5 - (d + stroke_w * 0.7));
@@ -215,7 +260,19 @@ pub fn render_file_thumbnail_card(input: &Path, dim: u32) -> Result<Vec<u8>, Str
     }
 
     // 2. Compute content viewport box for this silhouette
-    let (vx0, vy0, vx1, vy1) = content_bounds(style, w, h);
+    let (vx0, vy0, vx1, vy1) = if let Some(card) = adaptive_card {
+        let inset = stroke_w * 0.65 / df;
+        let wf = w as f32;
+        let hf = h as f32;
+        (
+            ((0.5 - card.bx + inset).clamp(0.0, 1.0) * wf) as usize,
+            ((card.cy - card.by + inset).clamp(0.0, 1.0) * hf) as usize,
+            ((0.5 + card.bx - inset).clamp(0.0, 1.0) * wf) as usize,
+            ((card.cy + card.by - inset).clamp(0.0, 1.0) * hf) as usize,
+        )
+    } else {
+        content_bounds(style, w, h)
+    };
     let vw = vx1.saturating_sub(vx0).max(16);
     let vh = vy1.saturating_sub(vy0).max(16);
 
@@ -241,11 +298,10 @@ pub fn render_file_thumbnail_card(input: &Path, dim: u32) -> Result<Vec<u8>, Str
     // 3. Render live content preview clipped to interior mask
     let mut rendered_live = false;
     match format {
-        FileFormat::Image { kind, .. } => {
-            if let Ok(img) = decode_image_file(input, &bytes, kind) {
+        FileFormat::Image { .. } => {
+            if let Some(ref img) = pre_decoded_image {
                 if let Some(src) = img.current_rgba(0) {
-                    // Use "fit" mode for all image thumbnails & synced previews so nothing is cropped
-                    let cover = false;
+                    // Use "fit" mode inside the aspect-adapted card so nothing is cropped
                     blit_masked(
                         &mut fb,
                         &inner_mask,
@@ -258,7 +314,7 @@ pub fn render_file_thumbnail_card(input: &Path, dim: u32) -> Result<Vec<u8>, Str
                         src,
                         img.width as usize,
                         img.height as usize,
-                        cover,
+                        false,
                     );
                     rendered_live = true;
                 }
@@ -274,24 +330,26 @@ pub fn render_file_thumbnail_card(input: &Path, dim: u32) -> Result<Vec<u8>, Str
             }
         }
         FileFormat::Pdf => {
-            if let Ok(mut doc) = LoadedPdf::from_bytes(bytes.clone()) {
-                doc.rasterize_page(0, 0.75);
-                if doc.cached_width > 0 && doc.cached_height > 0 && !doc.raw_page_rgba.is_empty() {
-                    blit_masked(
-                        &mut fb,
-                        &inner_mask,
-                        w,
-                        h,
-                        vx0,
-                        vy0,
-                        vw,
-                        vh,
-                        &doc.raw_page_rgba,
-                        doc.cached_width as usize,
-                        doc.cached_height as usize,
-                        false,
-                    );
-                    rendered_live = true;
+            if !bytes.is_empty() && bytes.len() <= MAX_PDF_THUMB_BYTES {
+                if let Ok(mut doc) = LoadedPdf::from_bytes(bytes.clone()) {
+                    doc.rasterize_page(0, 0.75);
+                    if doc.cached_width > 0 && doc.cached_height > 0 && !doc.raw_page_rgba.is_empty() {
+                        blit_masked(
+                            &mut fb,
+                            &inner_mask,
+                            w,
+                            h,
+                            vx0,
+                            vy0,
+                            vw,
+                            vh,
+                            &doc.raw_page_rgba,
+                            doc.cached_width as usize,
+                            doc.cached_height as usize,
+                            false,
+                        );
+                        rendered_live = true;
+                    }
                 }
             }
         }
@@ -314,9 +372,68 @@ pub fn render_file_thumbnail_card(input: &Path, dim: u32) -> Result<Vec<u8>, Str
                 rendered_live = true;
             }
         }
+        FileFormat::Office { kind, .. } => {
+            if matches!(
+                kind,
+                OfficeKind::WordDoc
+                    | OfficeKind::OdtDoc
+                    | OfficeKind::PowerPoint
+                    | OfficeKind::OdpPresentation
+                    | OfficeKind::Keynote
+            ) {
+                rendered_live = try_render_office_thumbnail(
+                    input,
+                    &bytes,
+                    kind,
+                    &mut fb,
+                    &inner_mask,
+                    w,
+                    h,
+                    vx0,
+                    vy0,
+                    vw,
+                    vh,
+                );
+            }
+        }
+        FileFormat::Data {
+            kind: DataKind::Spreadsheet,
+            ..
+        } => {
+            rendered_live = try_render_spreadsheet_thumbnail(
+                input,
+                &bytes,
+                &ext_lower,
+                &mut fb,
+                &inner_mask,
+                w,
+                h,
+                vx0,
+                vy0,
+                vw,
+                vh,
+            );
+        }
         FileFormat::Text { .. } => {
-            if let Ok(text) = std::str::from_utf8(&bytes[..bytes.len().min(4096)]) {
-                draw_code_lines_masked(&mut fb, &inner_mask, w, h, vx0, vy0, vw, vh, text);
+            let slice = &bytes[..bytes.len().min(4096)];
+            let text = if slice.starts_with(&[0xFF, 0xFE]) {
+                let units: Vec<u16> = slice[2..]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                String::from_utf16_lossy(&units)
+            } else if slice.starts_with(&[0xFE, 0xFF]) {
+                let units: Vec<u16> = slice[2..]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect();
+                String::from_utf16_lossy(&units)
+            } else {
+                String::from_utf8_lossy(slice.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(slice))
+                    .into_owned()
+            };
+            if !text.trim().is_empty() {
+                draw_code_lines_masked(&mut fb, &inner_mask, w, h, vx0, vy0, vw, vh, &text);
                 rendered_live = true;
             }
         }
@@ -343,7 +460,7 @@ pub fn render_file_thumbnail_card(input: &Path, dim: u32) -> Result<Vec<u8>, Str
         let ny = (y as f32 + 0.5) / df;
         for x in 0..w {
             let nx = (x as f32 + 0.5) / df;
-            let d = eval_shape_sdf(style, nx, ny) * df;
+            let d = eval_sdf(nx, ny) * df;
             let dist_to_edge = (d + stroke_w * 0.5).abs();
             let edge_a = clamp01(stroke_w * 0.5 + 0.6 - dist_to_edge);
             if edge_a > 0.0 {
@@ -369,9 +486,39 @@ pub fn render_file_thumbnail_card(input: &Path, dim: u32) -> Result<Vec<u8>, Str
     }
 
     // 6. Signature Acid-Lime `#C8FD04` Extension Pill Badge (overlaps silhouette edge cleanly)
-    draw_extension_badge(&mut fb, w, h, style, &ext_badge);
+    draw_extension_badge(&mut fb, w, h, style, &ext_badge, adaptive_card);
 
     Ok(fb)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AdaptiveCardRect {
+    cy: f32,
+    bx: f32,
+    by: f32,
+    r: f32,
+}
+
+/// Resize the rounded-card silhouette proportionally to an image's aspect ratio,
+/// clamped so extreme strips/columns still stay legible with room for the outline & pill.
+fn compute_adaptive_image_card(img_w: u32, img_h: u32) -> AdaptiveCardRect {
+    let ratio = (img_w as f32 / img_h.max(1) as f32).clamp(0.05, 20.0);
+    let max_bx = 0.45_f32;
+    let max_by = 0.42_f32;
+    let min_bx = 0.19_f32;
+    let min_by = 0.11_f32;
+
+    let (mut bx, mut by) = if ratio >= max_bx / max_by {
+        (max_bx, max_bx / ratio)
+    } else {
+        (max_by * ratio, max_by)
+    };
+    bx = bx.clamp(min_bx, max_bx);
+    by = by.clamp(min_by, max_by);
+
+    let cy = if by > 0.36 { 0.465 } else { 0.49 };
+    let r = (bx.min(by) * 0.22).clamp(0.032, 0.068);
+    AdaptiveCardRect { cy, bx, by, r }
 }
 
 fn read_head_bytes(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
@@ -529,7 +676,7 @@ fn content_bounds(style: ThumbStyle, w: usize, h: usize) -> (usize, usize, usize
     let (x0, y0, x1, y1) = match style {
         ThumbStyle::DocPortrait => (0.18, 0.09, 0.82, 0.89),
         ThumbStyle::PhotoLandscape | ThumbStyle::VideoLandscape => (0.07, 0.16, 0.93, 0.81),
-        ThumbStyle::OfficeLandscape => (0.08, 0.24, 0.92, 0.81),
+        ThumbStyle::OfficeLandscape => (0.08, 0.285, 0.92, 0.81),
         ThumbStyle::VectorSquare
         | ThumbStyle::CodeSquare
         | ThumbStyle::FontSquare
@@ -642,23 +789,25 @@ fn draw_category_interior(
             }
         }
         ThumbStyle::DataOctagon => {
-            // Miniature structured table grid (ID | KEY | VAL)
-            let cols = 3usize;
-            let rows = 5usize;
-            let cw = vw / cols;
-            let rh = (vh * 3 / 4) / rows.max(1);
-            let ty0 = vy + 6;
-            // Header row highlight
-            fill_rect_masked(fb, mask, w, h, vx + 4, ty0, vw.saturating_sub(8), rh, [0x1C, 0x20, 0x2A, 255]);
-            for r in 0..=rows {
-                draw_hline_masked(fb, mask, w, h, vx + 4, vx + vw - 4, ty0 + r * rh, LINE_DIM);
+            if !rendered_live {
+                // Miniature structured table grid (ID | KEY | VAL)
+                let cols = 3usize;
+                let rows = 5usize;
+                let cw = vw / cols;
+                let rh = (vh * 3 / 4) / rows.max(1);
+                let ty0 = vy + 6;
+                // Header row highlight
+                fill_rect_masked(fb, mask, w, h, vx + 4, ty0, vw.saturating_sub(8), rh, [0x1C, 0x20, 0x2A, 255]);
+                for r in 0..=rows {
+                    draw_hline_masked(fb, mask, w, h, vx + 4, vx + vw - 4, ty0 + r * rh, LINE_DIM);
+                }
+                for c in 1..cols {
+                    draw_vline_masked(fb, mask, w, h, vx + c * cw, ty0, ty0 + rows * rh, LINE_DIM);
+                }
+                draw_text_5x7_masked(fb, mask, w, h, vx + 10, ty0 + 4, "ID", ACCENT_LIME, 1);
+                draw_text_5x7_masked(fb, mask, w, h, vx + cw + 8, ty0 + 4, "NAME", TEXT_LIGHT, 1);
+                draw_text_5x7_masked(fb, mask, w, h, vx + cw * 2 + 8, ty0 + 4, "VAL", TEXT_LIGHT, 1);
             }
-            for c in 1..cols {
-                draw_vline_masked(fb, mask, w, h, vx + c * cw, ty0, ty0 + rows * rh, LINE_DIM);
-            }
-            draw_text_5x7_masked(fb, mask, w, h, vx + 10, ty0 + 4, "ID", ACCENT_LIME, 1);
-            draw_text_5x7_masked(fb, mask, w, h, vx + cw + 8, ty0 + 4, "NAME", TEXT_LIGHT, 1);
-            draw_text_5x7_masked(fb, mask, w, h, vx + cw * 2 + 8, ty0 + 4, "VAL", TEXT_LIGHT, 1);
         }
         ThumbStyle::FontSquare => {
             // Crisp large "Aa" specimen + alphabet line
@@ -684,9 +833,11 @@ fn draw_category_interior(
             );
         }
         ThumbStyle::OfficeLandscape => {
-            // Clean slide / sheet skeleton blocks below top lime header
-            let y0 = (df * 0.34) as usize;
-            draw_placeholder_lines(fb, mask, w, h, vx + 10, y0, vw.saturating_sub(20), 4);
+            if !rendered_live {
+                // Clean slide / sheet skeleton blocks below top lime header
+                let y0 = (df * 0.34) as usize;
+                draw_placeholder_lines(fb, mask, w, h, vx + 10, y0, vw.saturating_sub(20), 4);
+            }
         }
         ThumbStyle::OsWindowsOctagon => {
             // Crisp 2x2 window-pane grid
@@ -791,7 +942,14 @@ fn draw_placeholder_lines(
 // ACID-LIME EXTENSION PILL / RIBBON BADGES
 // =========================================================================
 
-fn draw_extension_badge(fb: &mut [u8], w: usize, h: usize, style: ThumbStyle, ext: &str) {
+fn draw_extension_badge(
+    fb: &mut [u8],
+    w: usize,
+    h: usize,
+    style: ThumbStyle,
+    ext: &str,
+    adaptive_card: Option<AdaptiveCardRect>,
+) {
     let df = w as f32;
     let font_scale = if w >= 220 {
         if ext.len() <= 4 { 3 } else { 2 }
@@ -803,41 +961,58 @@ fn draw_extension_badge(fb: &mut [u8], w: usize, h: usize, style: ThumbStyle, ex
     let text_w = ext.len() * 6 * font_scale - font_scale;
     let text_h = 7 * font_scale;
 
-    let (bx, by, bw, bh, radius) = match style {
-        // Full-width mid lime ribbon (01 Documents/PDF, 21 Mobile)
-        ThumbStyle::DocPortrait => {
-            let bw = df * 0.78;
-            let bh = (text_h as f32 + df * 0.08).clamp(df * 0.15, df * 0.22);
-            (df * 0.5, df * 0.48, bw, bh, bh * 0.26)
-        }
-        ThumbStyle::MobilePhone => {
-            let bw = df * 0.64;
-            let bh = (text_h as f32 + df * 0.07).clamp(df * 0.14, df * 0.20);
-            (df * 0.5, df * 0.49, bw, bh, bh * 0.28)
-        }
-        // Top full-width lime header bar (14 Office/Slides)
-        ThumbStyle::OfficeLandscape => {
-            let bw = df * 0.84;
-            let bh = (text_h as f32 + df * 0.06).clamp(df * 0.14, df * 0.20);
-            (df * 0.5, df * 0.22, bw, bh, bh * 0.45)
-        }
-        // Bottom-center floating acid-lime stadium pill (all other categories)
-        _ => {
-            let pad_x = df * 0.085;
-            let bw = (text_w as f32 + pad_x * 2.0).clamp(df * 0.34, df * 0.74);
-            let bh = (text_h as f32 + df * 0.075).clamp(df * 0.15, df * 0.22);
-            let cy = match style {
-                ThumbStyle::PhotoLandscape
-                | ThumbStyle::VideoLandscape
-                | ThumbStyle::CadOctagon
-                | ThumbStyle::DataOctagon
-                | ThumbStyle::OsWindowsOctagon
-                | ThumbStyle::ElectronicsOct
-                | ThumbStyle::DevConfigOct
-                | ThumbStyle::WebBrowser => df * 0.83,
-                _ => df * 0.86,
-            };
-            (df * 0.5, cy, bw, bh, bh * 0.5)
+    let (bx, by, bw, bh, radius) = if let Some(card) = adaptive_card {
+        let pad_x = df * 0.085;
+        let bw = (text_w as f32 + pad_x * 2.0).clamp(df * 0.34, df * 0.74);
+        let bh = (text_h as f32 + df * 0.075).clamp(df * 0.15, df * 0.22);
+        let bh_norm = bh / df;
+        let card_bot = card.cy + card.by;
+        // On thin landscape banners, shift the pill slightly below the edge so the banner stays legible.
+        let pill_cy_norm = if card.by < 0.26 {
+            let t = ((0.26 - card.by) / 0.15).clamp(0.0, 1.0);
+            card_bot + bh_norm * (0.12 + 0.44 * t)
+        } else {
+            card_bot
+        };
+        let clamped_cy = pill_cy_norm.min(1.0 - bh_norm * 0.5 - 0.015);
+        (df * 0.5, df * clamped_cy, bw, bh, bh * 0.5)
+    } else {
+        match style {
+            // Full-width mid lime ribbon (01 Documents/PDF, 21 Mobile)
+            ThumbStyle::DocPortrait => {
+                let bw = df * 0.78;
+                let bh = (text_h as f32 + df * 0.08).clamp(df * 0.15, df * 0.22);
+                (df * 0.5, df * 0.48, bw, bh, bh * 0.26)
+            }
+            ThumbStyle::MobilePhone => {
+                let bw = df * 0.64;
+                let bh = (text_h as f32 + df * 0.07).clamp(df * 0.14, df * 0.20);
+                (df * 0.5, df * 0.49, bw, bh, bh * 0.28)
+            }
+            // Top full-width lime header bar (14 Office/Slides) — kept clear of live content viewport
+            ThumbStyle::OfficeLandscape => {
+                let bw = df * 0.84;
+                let bh = (text_h as f32 + df * 0.04).clamp(df * 0.115, df * 0.155);
+                (df * 0.5, df * 0.205, bw, bh, bh * 0.45)
+            }
+            // Bottom-center floating acid-lime stadium pill (all other categories)
+            _ => {
+                let pad_x = df * 0.085;
+                let bw = (text_w as f32 + pad_x * 2.0).clamp(df * 0.34, df * 0.74);
+                let bh = (text_h as f32 + df * 0.075).clamp(df * 0.15, df * 0.22);
+                let cy = match style {
+                    ThumbStyle::PhotoLandscape
+                    | ThumbStyle::VideoLandscape
+                    | ThumbStyle::CadOctagon
+                    | ThumbStyle::DataOctagon
+                    | ThumbStyle::OsWindowsOctagon
+                    | ThumbStyle::ElectronicsOct
+                    | ThumbStyle::DevConfigOct
+                    | ThumbStyle::WebBrowser => df * 0.83,
+                    _ => df * 0.86,
+                };
+                (df * 0.5, cy, bw, bh, bh * 0.5)
+            }
         }
     };
 
@@ -1575,7 +1750,2060 @@ fn glyph_5x7(c: char) -> [u8; 7] {
         '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
         ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
         '~' => [0x00, 0x00, 0x0D, 0x16, 0x00, 0x00, 0x00],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x0C, 0x04, 0x08],
+        ';' => [0x00, 0x0C, 0x00, 0x00, 0x0C, 0x04, 0x08],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
+        '\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
+        '"' => [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
+        '$' => [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+        '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
+        '#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
+        '@' => [0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E],
+        '*' => [0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00],
+        '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+        ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+        '\\' => [0x10, 0x08, 0x08, 0x04, 0x02, 0x02, 0x01],
         ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         _ => [0x00, 0x0E, 0x01, 0x06, 0x04, 0x00, 0x04],
+    }
+}
+
+// =========================================================================
+// OFFICE (DOCS / POWERPOINT) & SPREADSHEET LIVE THUMBNAIL RENDERERS
+// =========================================================================
+
+const MAX_EMBEDDED_THUMB_BYTES: u64 = 4 * 1024 * 1024;
+const SHEET_PREVIEW_ROWS: usize = 5;
+const SHEET_PREVIEW_COLS: usize = 3;
+
+#[derive(Clone, Default)]
+struct ThumbCell {
+    text: String,
+    bg: Option<[u8; 3]>,
+    is_num: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_5x7_clipped(
+    fb: &mut [u8],
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    x0: usize,
+    y0: usize,
+    clip_x1: usize,
+    clip_y1: usize,
+    text: &str,
+    col: [u8; 4],
+    scale: usize,
+) {
+    let max_x = clip_x1.min(w);
+    let max_y = clip_y1.min(h);
+    let mut cx = x0;
+    for ch in text.chars() {
+        if cx + 5 * scale > max_x {
+            break;
+        }
+        let glyph = glyph_5x7(ch.to_ascii_uppercase());
+        for (row, &bits) in glyph.iter().enumerate() {
+            let py0 = y0 + row * scale;
+            if py0 >= max_y {
+                break;
+            }
+            for col_i in 0..5 {
+                if (bits & (1 << (4 - col_i))) != 0 {
+                    for sy in 0..scale {
+                        let ty = py0 + sy;
+                        if ty >= max_y {
+                            break;
+                        }
+                        for sx in 0..scale {
+                            let tx = cx + col_i * scale + sx;
+                            if tx < max_x && mask[ty * w + tx] > 128 {
+                                blend_px(fb, w, tx, ty, col);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx += 6 * scale;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_top_width_fit_masked(
+    fb: &mut [u8],
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    vx: usize,
+    vy: usize,
+    vw: usize,
+    vh: usize,
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+) {
+    if sw == 0 || sh == 0 || src.len() < sw * sh * 4 {
+        return;
+    }
+    let scale = vw as f32 / sw as f32;
+    let dw = vw.max(1);
+    let dh = ((sh as f32 * scale).round() as usize).max(1);
+    let ox = vx as isize + (vw as isize - dw as isize) / 2;
+    let oy = vy as isize;
+
+    for py in vy..(vy + vh).min(h) {
+        let ly = py as isize - oy;
+        if ly < 0 || ly >= dh as isize {
+            continue;
+        }
+        let fy = (ly as f32 + 0.5) * (sh as f32 / dh as f32) - 0.5;
+        let y0 = (fy.floor().max(0.0) as usize).min(sh - 1);
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = (fy - y0 as f32).clamp(0.0, 1.0);
+
+        for px in vx..(vx + vw).min(w) {
+            let ma = mask[py * w + px] as u32;
+            if ma == 0 {
+                continue;
+            }
+            let lx = px as isize - ox;
+            if lx < 0 || lx >= dw as isize {
+                continue;
+            }
+            let fx = (lx as f32 + 0.5) * (sw as f32 / dw as f32) - 0.5;
+            let x0 = (fx.floor().max(0.0) as usize).min(sw - 1);
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = (fx - x0 as f32).clamp(0.0, 1.0);
+
+            let i00 = (y0 * sw + x0) * 4;
+            let i10 = (y0 * sw + x1) * 4;
+            let i01 = (y1 * sw + x0) * 4;
+            let i11 = (y1 * sw + x1) * 4;
+
+            let mut out = [0u8; 4];
+            for c in 0..4 {
+                let top = src[i00 + c] as f32 * (1.0 - wx) + src[i10 + c] as f32 * wx;
+                let bot = src[i01 + c] as f32 * (1.0 - wx) + src[i11 + c] as f32 * wx;
+                out[c] = (top * (1.0 - wy) + bot * wy).clamp(0.0, 255.0) as u8;
+            }
+            out[3] = ((out[3] as u32 * ma) / 255) as u8;
+            blend_px(fb, w, px, py, out);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_office_raster(
+    fb: &mut [u8],
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    vx: usize,
+    vy: usize,
+    vw: usize,
+    vh: usize,
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    is_portrait_doc: bool,
+) {
+    let pad = (vw / 44).max(2);
+    let ix = vx + pad;
+    let iy = vy + pad / 2;
+    let iw = vw.saturating_sub(pad * 2).max(16);
+    let ih = vh.saturating_sub(pad).max(16);
+
+    if is_portrait_doc && (sh as f32) > (sw as f32 * 1.12) {
+        // Show upper portion of portrait page 1 at large, legible scale instead of a narrow strip.
+        let sheet_w = ((iw as f32 * 0.92) as usize).max(16);
+        let sheet_x = ix + (iw - sheet_w) / 2;
+        fill_rect_masked(fb, mask, w, h, sheet_x, iy, sheet_w, ih, [0xFF, 0xFF, 0xFF, 255]);
+        blit_top_width_fit_masked(fb, mask, w, h, sheet_x, iy, sheet_w, ih, src, sw, sh);
+        draw_rect_border_masked(fb, mask, w, h, sheet_x, iy, sheet_w, ih, [0xC7, 0xD0, 0xDC, 255]);
+    } else {
+        // Full Slide 1 (or landscape doc page) fitted cleanly inside a subtle paper/slide frame.
+        let scale = (iw as f32 / sw as f32).min(ih as f32 / sh as f32);
+        let dw = ((sw as f32 * scale).round() as usize).max(1).min(iw);
+        let dh = ((sh as f32 * scale).round() as usize).max(1).min(ih);
+        let ox = ix + (iw - dw) / 2;
+        let oy = iy + (ih - dh) / 2;
+        fill_rect_masked(fb, mask, w, h, ox, oy, dw, dh, [0xFF, 0xFF, 0xFF, 255]);
+        blit_masked(fb, mask, w, h, ox, oy, dw, dh, src, sw, sh, false);
+        draw_rect_border_masked(fb, mask, w, h, ox, oy, dw, dh, [0xC7, 0xD0, 0xDC, 255]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rect_border_masked(
+    fb: &mut [u8],
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    x: usize,
+    y: usize,
+    rw: usize,
+    rh: usize,
+    col: [u8; 4],
+) {
+    if rw == 0 || rh == 0 {
+        return;
+    }
+    let x1 = x + rw - 1;
+    let y1 = y + rh - 1;
+    draw_hline_masked(fb, mask, w, h, x, x + rw, y, col);
+    draw_hline_masked(fb, mask, w, h, x, x + rw, y1, col);
+    draw_vline_masked(fb, mask, w, h, x, y, y + rh, col);
+    draw_vline_masked(fb, mask, w, h, x1, y, y + rh, col);
+}
+
+fn try_render_pdf_bytes(
+    pdf_bytes: Vec<u8>,
+    fb: &mut [u8],
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    vx: usize,
+    vy: usize,
+    vw: usize,
+    vh: usize,
+    is_portrait_doc: bool,
+) -> bool {
+    if pdf_bytes.is_empty() || pdf_bytes.len() > MAX_PDF_THUMB_BYTES {
+        return false;
+    }
+    let Ok(mut doc) = LoadedPdf::from_bytes(pdf_bytes) else {
+        return false;
+    };
+    doc.rasterize_page(0, 0.75);
+    if doc.cached_width == 0 || doc.cached_height == 0 || doc.raw_page_rgba.is_empty() {
+        return false;
+    }
+    blit_office_raster(
+        fb,
+        mask,
+        w,
+        h,
+        vx,
+        vy,
+        vw,
+        vh,
+        &doc.raw_page_rgba,
+        doc.cached_width as usize,
+        doc.cached_height as usize,
+        is_portrait_doc,
+    );
+    true
+}
+
+fn try_render_embedded_zip_thumb(
+    bytes: &[u8],
+    candidates: &[&str],
+    fb: &mut [u8],
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    vx: usize,
+    vy: usize,
+    vw: usize,
+    vh: usize,
+    is_portrait_doc: bool,
+) -> bool {
+    let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(bytes)) else {
+        return false;
+    };
+    let mut matched_idx = None;
+    for cand in candidates {
+        for i in 0..zip.len() {
+            if let Ok(entry) = zip.by_index(i) {
+                if entry.name().eq_ignore_ascii_case(cand) {
+                    matched_idx = Some((i, entry.name().to_ascii_lowercase()));
+                    break;
+                }
+            }
+        }
+        if matched_idx.is_some() {
+            break;
+        }
+    }
+    let Some((idx, low_name)) = matched_idx else {
+        return false;
+    };
+    let Ok(entry) = zip.by_index(idx) else {
+        return false;
+    };
+    let mut raw = Vec::new();
+    if entry.take(MAX_EMBEDDED_THUMB_BYTES).read_to_end(&mut raw).is_err() || raw.is_empty() {
+        return false;
+    }
+    if low_name.ends_with(".pdf") {
+        return try_render_pdf_bytes(raw, fb, mask, w, h, vx, vy, vw, vh, is_portrait_doc);
+    }
+    let Ok(dyn_img) = image::load_from_memory(&raw) else {
+        return false;
+    };
+    let rgba = dyn_img.to_rgba8();
+    let (iw, ih) = rgba.dimensions();
+    if iw < 32 || ih < 32 {
+        return false;
+    }
+    blit_office_raster(
+        fb,
+        mask,
+        w,
+        h,
+        vx,
+        vy,
+        vw,
+        vh,
+        rgba.as_raw(),
+        iw as usize,
+        ih as usize,
+        is_portrait_doc,
+    );
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_render_office_thumbnail(
+    input: &Path,
+    bytes: &[u8],
+    kind: OfficeKind,
+    fb: &mut [u8],
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    vx: usize,
+    vy: usize,
+    vw: usize,
+    vh: usize,
+) -> bool {
+    let is_portrait_doc = matches!(kind, OfficeKind::WordDoc | OfficeKind::OdtDoc);
+
+    // Tier 1: Exact page-1 / slide-1 rasterization if UFO-Neo already cached a PDF conversion
+    if let Some(pdf_bytes) = try_read_cached_office_pdf(input) {
+        if try_render_pdf_bytes(pdf_bytes, fb, mask, w, h, vx, vy, vw, vh, is_portrait_doc) {
+            return true;
+        }
+    }
+
+    // Tier 2: Embedded package preview generated by Word / PowerPoint / LibreOffice / Keynote
+    let is_zip = bytes.starts_with(&[0x50, 0x4B, 0x03, 0x04])
+        || bytes.starts_with(&[0x50, 0x4B, 0x05, 0x06]);
+    if is_zip {
+        let thumb_candidates: &[&str] = match kind {
+            OfficeKind::PowerPoint | OfficeKind::WordDoc => &[
+                "docProps/thumbnail.jpeg",
+                "docProps/thumbnail.jpg",
+                "docProps/thumbnail.png",
+                "QuickLook/Thumbnail.jpg",
+                "QuickLook/Preview.pdf",
+                "preview.jpg",
+            ],
+            OfficeKind::OdpPresentation | OfficeKind::OdtDoc => {
+                &["Thumbnails/thumbnail.png", "Thumbnails/thumbnail.jpg"]
+            }
+            OfficeKind::Keynote => &[
+                "preview.jpg",
+                "QuickLook/Thumbnail.jpg",
+                "QuickLook/Preview.pdf",
+            ],
+            _ => &[],
+        };
+        if !thumb_candidates.is_empty()
+            && try_render_embedded_zip_thumb(
+                bytes,
+                thumb_candidates,
+                fb,
+                mask,
+                w,
+                h,
+                vx,
+                vy,
+                vw,
+                vh,
+                is_portrait_doc,
+            )
+        {
+            return true;
+        }
+    }
+
+    // Tier 3: Fast pure-Rust XML page-1 / slide-1 renderer (works on stripped/generated docs)
+    match kind {
+        OfficeKind::PowerPoint => render_pptx_slide1_xml(bytes, fb, mask, w, h, vx, vy, vw, vh),
+        OfficeKind::OdpPresentation => render_odp_slide1_xml(bytes, fb, mask, w, h, vx, vy, vw, vh),
+        OfficeKind::WordDoc => render_docx_page1_xml(bytes, fb, mask, w, h, vx, vy, vw, vh),
+        OfficeKind::OdtDoc => render_odt_page1_xml(bytes, fb, mask, w, h, vx, vy, vw, vh),
+        _ => false,
+    }
+}
+
+fn parse_xml_hex_rgb(hex: &str) -> Option<[u8; 3]> {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() == 6 {
+        let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+        Some([r, g, b])
+    } else if s.len() == 8 {
+        let r = u8::from_str_radix(&s[2..4], 16).ok()?;
+        let g = u8::from_str_radix(&s[4..6], 16).ok()?;
+        let b = u8::from_str_radix(&s[6..8], 16).ok()?;
+        Some([r, g, b])
+    } else {
+        None
+    }
+}
+
+fn rgb_luma(c: [u8; 3]) -> f32 {
+    0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32
+}
+
+fn wrap_words(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    if max_chars == 0 || max_lines == 0 {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        let wlen = word.chars().count();
+        let clen = cur.chars().count();
+        if clen == 0 {
+            if wlen <= max_chars {
+                cur.push_str(word);
+            } else {
+                cur = word.chars().take(max_chars).collect();
+                lines.push(std::mem::take(&mut cur));
+                if lines.len() >= max_lines {
+                    return lines;
+                }
+            }
+        } else if clen + 1 + wlen <= max_chars {
+            cur.push(' ');
+            cur.push_str(word);
+        } else {
+            lines.push(std::mem::take(&mut cur));
+            if lines.len() >= max_lines {
+                return lines;
+            }
+            if wlen <= max_chars {
+                cur.push_str(word);
+            } else {
+                cur = word.chars().take(max_chars).collect();
+            }
+        }
+    }
+    if !cur.is_empty() && lines.len() < max_lines {
+        lines.push(cur);
+    }
+    lines
+}
+
+fn decode_zip_image_rgba(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, path: &str) -> Option<(usize, usize, Vec<u8>)> {
+    let entry = zip.by_name(path).ok()?;
+    let mut raw = Vec::new();
+    entry.take(MAX_EMBEDDED_THUMB_BYTES).read_to_end(&mut raw).ok()?;
+    let dyn_img = image::load_from_memory(&raw).ok()?;
+    let rgba = dyn_img.to_rgba8();
+    let (iw, ih) = rgba.dimensions();
+    if iw == 0 || ih == 0 {
+        return None;
+    }
+    Some((iw as usize, ih as usize, rgba.into_raw()))
+}
+
+fn parse_rels_image_target(
+    zip: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    rels_path: &str,
+    base_dir: &str,
+    embed_ids: &[String],
+) -> Option<String> {
+    let mut xml = String::new();
+    zip.by_name(rels_path)
+        .ok()?
+        .take(256 * 1024)
+        .read_to_string(&mut xml)
+        .ok()?;
+    let mut r = quick_xml::Reader::from_str(&xml);
+    let mut buf = Vec::new();
+    let mut fallback_img = None;
+    loop {
+        match r.read_event_into(&mut buf) {
+            Ok(quick_xml::events::Event::Empty(e)) | Ok(quick_xml::events::Event::Start(e)) => {
+                if e.local_name().as_ref() == b"Relationship" {
+                    let mut id = String::new();
+                    let mut target = String::new();
+                    let mut rel_type = String::new();
+                    for a in e.attributes().flatten() {
+                        match a.key.as_ref() {
+                            b"Id" => id = String::from_utf8_lossy(&a.value).into_owned(),
+                            b"Target" => target = String::from_utf8_lossy(&a.value).into_owned(),
+                            b"Type" => rel_type = String::from_utf8_lossy(&a.value).into_owned(),
+                            _ => {}
+                        }
+                    }
+                    if rel_type.to_ascii_lowercase().ends_with("/image") {
+                        let resolved = resolve_ooxml_rel(base_dir, &target);
+                        if embed_ids.is_empty() || embed_ids.iter().any(|eid| eid == &id) {
+                            return Some(resolved);
+                        }
+                        if fallback_img.is_none() {
+                            fallback_img = Some(resolved);
+                        }
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    fallback_img
+}
+
+fn resolve_ooxml_rel(base_dir: &str, target: &str) -> String {
+    let t = target.replace('\\', "/");
+    if let Some(stripped) = t.strip_prefix('/') {
+        return stripped.to_string();
+    }
+    let mut parts: Vec<&str> = base_dir
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    for seg in t.split('/') {
+        if seg == ".." {
+            parts.pop();
+        } else if !seg.is_empty() && seg != "." {
+            parts.push(seg);
+        }
+    }
+    parts.join("/")
+}
+
+fn render_pptx_slide1_xml(
+    bytes: &[u8],
+    fb: &mut [u8],
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    vx: usize,
+    vy: usize,
+    vw: usize,
+    vh: usize,
+) -> bool {
+    let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(bytes)) else {
+        return false;
+    };
+    // Pick lowest-numbered slide XML (normally slide1.xml)
+    let mut slides: Vec<(usize, String)> = Vec::new();
+    for i in 0..zip.len() {
+        if let Ok(f) = zip.by_index(i) {
+            let n = f.name().to_string();
+            if n.starts_with("ppt/slides/slide") && n.ends_with(".xml") {
+                let num = n
+                    .trim_start_matches("ppt/slides/slide")
+                    .trim_end_matches(".xml")
+                    .parse::<usize>()
+                    .unwrap_or(9999);
+                slides.push((num, n));
+            }
+        }
+    }
+    slides.sort_by_key(|(n, _)| *n);
+    let Some((slide_num, slide_path)) = slides.into_iter().next() else {
+        return false;
+    };
+
+    let mut xml = String::new();
+    if zip
+        .by_name(&slide_path)
+        .ok()
+        .and_then(|f| f.take(1024 * 1024).read_to_string(&mut xml).ok())
+        .is_none()
+    {
+        return false;
+    }
+
+    let mut r = quick_xml::Reader::from_str(&xml);
+    let mut buf = Vec::new();
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut cur_p = String::new();
+    let mut in_p = false;
+    let mut in_t = false;
+    let mut in_bg = false;
+    let mut bg_rgb: Option<[u8; 3]> = None;
+    let mut embed_ids: Vec<String> = Vec::new();
+
+    loop {
+        match r.read_event_into(&mut buf) {
+            Ok(quick_xml::events::Event::Start(e)) => {
+                let n = e.local_name();
+                match n.as_ref() {
+                    b"bg" => in_bg = true,
+                    b"p" => {
+                        in_p = true;
+                        cur_p.clear();
+                    }
+                    b"t" if in_p => in_t = true,
+                    b"blip" if embed_ids.len() < 2 => {
+                        for a in e.attributes().flatten() {
+                            if a.key.local_name().as_ref() == b"embed" {
+                                embed_ids.push(String::from_utf8_lossy(&a.value).into_owned());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(quick_xml::events::Event::Empty(e)) => {
+                let n = e.local_name();
+                if n.as_ref() == b"srgbClr" && in_bg && bg_rgb.is_none() {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == b"val" {
+                            bg_rgb = parse_xml_hex_rgb(&String::from_utf8_lossy(&a.value));
+                        }
+                    }
+                } else if n.as_ref() == b"blip" && embed_ids.len() < 2 {
+                    for a in e.attributes().flatten() {
+                        if a.key.local_name().as_ref() == b"embed" {
+                            embed_ids.push(String::from_utf8_lossy(&a.value).into_owned());
+                        }
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::Text(t)) if in_t => {
+                if let Ok(u) = t.unescape() {
+                    cur_p.push_str(&u);
+                }
+            }
+            Ok(quick_xml::events::Event::End(e)) => {
+                let n = e.local_name();
+                match n.as_ref() {
+                    b"bg" => in_bg = false,
+                    b"t" => in_t = false,
+                    b"p" if in_p => {
+                        in_p = false;
+                        let tr = cur_p.trim().to_string();
+                        if !tr.is_empty() && paragraphs.len() < 10 {
+                            paragraphs.push(tr);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    let rels_path = format!("ppt/slides/_rels/slide{}.xml.rels", slide_num);
+    let img = parse_rels_image_target(&mut zip, &rels_path, "ppt/slides", &embed_ids)
+        .and_then(|p| decode_zip_image_rgba(&mut zip, &p));
+
+    if paragraphs.is_empty() && img.is_none() && bg_rgb.is_none() {
+        return false;
+    }
+    let blocks: Vec<(bool, String)> = paragraphs
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| (i == 0, s))
+        .collect();
+    draw_page_or_slide_preview(
+        fb,
+        mask,
+        w,
+        h,
+        vx,
+        vy,
+        vw,
+        vh,
+        false,
+        bg_rgb.unwrap_or([0xF8, 0xFA, 0xFC]),
+        [0xD2, 0x47, 0x26], // PowerPoint coral-orange accent rule
+        &blocks,
+        img.as_ref().map(|(iw, ih, d)| (*iw, *ih, d.as_slice())),
+    );
+    true
+}
+
+fn render_odp_slide1_xml(
+    bytes: &[u8],
+    fb: &mut [u8],
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    vx: usize,
+    vy: usize,
+    vw: usize,
+    vh: usize,
+) -> bool {
+    let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(bytes)) else {
+        return false;
+    };
+    let mut xml = String::new();
+    if zip
+        .by_name("content.xml")
+        .ok()
+        .and_then(|f| f.take(1024 * 1024).read_to_string(&mut xml).ok())
+        .is_none()
+    {
+        return false;
+    }
+
+    let mut r = quick_xml::Reader::from_str(&xml);
+    let mut buf = Vec::new();
+    let mut in_page = false;
+    let mut in_text = false;
+    let mut cur = String::new();
+    let mut blocks: Vec<(bool, String)> = Vec::new();
+    let mut img_href: Option<String> = None;
+
+    loop {
+        match r.read_event_into(&mut buf) {
+            Ok(quick_xml::events::Event::Start(e)) => {
+                let n = e.local_name();
+                if n.as_ref() == b"page" {
+                    in_page = true;
+                } else if in_page && (n.as_ref() == b"p" || n.as_ref() == b"h") {
+                    in_text = true;
+                    cur.clear();
+                } else if in_page && n.as_ref() == b"image" && img_href.is_none() {
+                    for a in e.attributes().flatten() {
+                        if a.key.local_name().as_ref() == b"href" {
+                            img_href = Some(String::from_utf8_lossy(&a.value).into_owned());
+                        }
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::Empty(e)) => {
+                if in_page && e.local_name().as_ref() == b"image" && img_href.is_none() {
+                    for a in e.attributes().flatten() {
+                        if a.key.local_name().as_ref() == b"href" {
+                            img_href = Some(String::from_utf8_lossy(&a.value).into_owned());
+                        }
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::Text(t)) if in_text => {
+                if let Ok(u) = t.unescape() {
+                    cur.push_str(&u);
+                }
+            }
+            Ok(quick_xml::events::Event::End(e)) => {
+                let n = e.local_name();
+                if in_text && (n.as_ref() == b"p" || n.as_ref() == b"h") {
+                    in_text = false;
+                    let tr = cur.trim().to_string();
+                    if !tr.is_empty() && blocks.len() < 10 {
+                        blocks.push((blocks.is_empty(), tr));
+                    }
+                } else if n.as_ref() == b"page" && in_page {
+                    break;
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    let img = img_href.and_then(|p| decode_zip_image_rgba(&mut zip, &p));
+    if blocks.is_empty() && img.is_none() {
+        return false;
+    }
+    draw_page_or_slide_preview(
+        fb,
+        mask,
+        w,
+        h,
+        vx,
+        vy,
+        vw,
+        vh,
+        false,
+        [0xF8, 0xFA, 0xFC],
+        [0xD2, 0x47, 0x26],
+        &blocks,
+        img.as_ref().map(|(iw, ih, d)| (*iw, *ih, d.as_slice())),
+    );
+    true
+}
+
+fn render_docx_page1_xml(
+    bytes: &[u8],
+    fb: &mut [u8],
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    vx: usize,
+    vy: usize,
+    vw: usize,
+    vh: usize,
+) -> bool {
+    let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(bytes)) else {
+        return false;
+    };
+    let mut xml = String::new();
+    if zip
+        .by_name("word/document.xml")
+        .ok()
+        .and_then(|f| f.take(1024 * 1024).read_to_string(&mut xml).ok())
+        .is_none()
+    {
+        return false;
+    }
+
+    let mut r = quick_xml::Reader::from_str(&xml);
+    let mut buf = Vec::new();
+    let mut blocks: Vec<(bool, String)> = Vec::new();
+    let mut in_p = false;
+    let mut in_t = false;
+    let mut cur_heading = false;
+    let mut cur_p = String::new();
+    let mut embed_ids: Vec<String> = Vec::new();
+    let mut seen_p = 0usize;
+
+    loop {
+        match r.read_event_into(&mut buf) {
+            Ok(quick_xml::events::Event::Start(e)) => {
+                let n = e.local_name();
+                match n.as_ref() {
+                    b"p" => {
+                        in_p = true;
+                        cur_heading = false;
+                        cur_p.clear();
+                    }
+                    b"pStyle" if in_p => {
+                        for a in e.attributes().flatten() {
+                            if a.key.local_name().as_ref() == b"val" {
+                                let v = String::from_utf8_lossy(&a.value).to_ascii_lowercase();
+                                if v.contains("heading") || v.contains("title") {
+                                    cur_heading = true;
+                                }
+                            }
+                        }
+                    }
+                    b"t" if in_p => in_t = true,
+                    b"blip" if embed_ids.len() < 2 => {
+                        for a in e.attributes().flatten() {
+                            if a.key.local_name().as_ref() == b"embed" {
+                                embed_ids.push(String::from_utf8_lossy(&a.value).into_owned());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(quick_xml::events::Event::Empty(e)) => {
+                let n = e.local_name();
+                if n.as_ref() == b"pStyle" && in_p {
+                    for a in e.attributes().flatten() {
+                        if a.key.local_name().as_ref() == b"val" {
+                            let v = String::from_utf8_lossy(&a.value).to_ascii_lowercase();
+                            if v.contains("heading") || v.contains("title") {
+                                cur_heading = true;
+                            }
+                        }
+                    }
+                } else if n.as_ref() == b"blip" && embed_ids.len() < 2 {
+                    for a in e.attributes().flatten() {
+                        if a.key.local_name().as_ref() == b"embed" {
+                            embed_ids.push(String::from_utf8_lossy(&a.value).into_owned());
+                        }
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::Text(t)) if in_t => {
+                if let Ok(u) = t.unescape() {
+                    cur_p.push_str(&u);
+                }
+            }
+            Ok(quick_xml::events::Event::End(e)) => {
+                let n = e.local_name();
+                if n.as_ref() == b"t" {
+                    in_t = false;
+                } else if n.as_ref() == b"p" && in_p {
+                    in_p = false;
+                    seen_p += 1;
+                    let tr = cur_p.trim().to_string();
+                    if !tr.is_empty() {
+                        let is_h = cur_heading
+                            || (blocks.is_empty() && tr.len() < 80 && !tr.ends_with('.'));
+                        blocks.push((is_h, tr));
+                    }
+                    if blocks.len() >= 10 || seen_p >= 24 {
+                        break;
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    let img = if !embed_ids.is_empty() {
+        parse_rels_image_target(&mut zip, "word/_rels/document.xml.rels", "word", &embed_ids)
+            .and_then(|p| decode_zip_image_rgba(&mut zip, &p))
+    } else {
+        None
+    };
+
+    if blocks.is_empty() && img.is_none() {
+        return false;
+    }
+    draw_page_or_slide_preview(
+        fb,
+        mask,
+        w,
+        h,
+        vx,
+        vy,
+        vw,
+        vh,
+        true,
+        [0xFF, 0xFF, 0xFF],
+        [0x2B, 0x57, 0x9A], // Word classic blue accent rule
+        &blocks,
+        img.as_ref().map(|(iw, ih, d)| (*iw, *ih, d.as_slice())),
+    );
+    true
+}
+
+fn render_odt_page1_xml(
+    bytes: &[u8],
+    fb: &mut [u8],
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    vx: usize,
+    vy: usize,
+    vw: usize,
+    vh: usize,
+) -> bool {
+    let is_zip = bytes.starts_with(&[0x50, 0x4B, 0x03, 0x04]);
+    let mut xml = String::new();
+    let img = if is_zip {
+        let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(bytes)) else {
+            return false;
+        };
+        if zip
+            .by_name("content.xml")
+            .ok()
+            .and_then(|f| f.take(1024 * 1024).read_to_string(&mut xml).ok())
+            .is_none()
+        {
+            return false;
+        }
+        extract_first_odt_image_href(&xml).and_then(|p| decode_zip_image_rgba(&mut zip, &p))
+    } else {
+        xml = String::from_utf8_lossy(&bytes[..bytes.len().min(1024 * 1024)]).into_owned();
+        None
+    };
+
+    let mut r = quick_xml::Reader::from_str(&xml);
+    let mut buf = Vec::new();
+    let mut in_text = false;
+    let mut is_h = false;
+    let mut cur = String::new();
+    let mut blocks: Vec<(bool, String)> = Vec::new();
+
+    loop {
+        match r.read_event_into(&mut buf) {
+            Ok(quick_xml::events::Event::Start(e)) => {
+                let n = e.local_name();
+                if n.as_ref() == b"h" {
+                    in_text = true;
+                    is_h = true;
+                    cur.clear();
+                } else if n.as_ref() == b"p" {
+                    in_text = true;
+                    is_h = false;
+                    cur.clear();
+                }
+            }
+            Ok(quick_xml::events::Event::Text(t)) if in_text => {
+                if let Ok(u) = t.unescape() {
+                    cur.push_str(&u);
+                }
+            }
+            Ok(quick_xml::events::Event::End(e)) => {
+                let n = e.local_name();
+                if in_text && (n.as_ref() == b"h" || n.as_ref() == b"p") {
+                    in_text = false;
+                    let tr = cur.trim().to_string();
+                    if !tr.is_empty() {
+                        blocks.push((is_h || (blocks.is_empty() && tr.len() < 80), tr));
+                        if blocks.len() >= 10 {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if blocks.is_empty() && img.is_none() {
+        return false;
+    }
+    draw_page_or_slide_preview(
+        fb,
+        mask,
+        w,
+        h,
+        vx,
+        vy,
+        vw,
+        vh,
+        true,
+        [0xFF, 0xFF, 0xFF],
+        [0x2B, 0x57, 0x9A],
+        &blocks,
+        img.as_ref().map(|(iw, ih, d)| (*iw, *ih, d.as_slice())),
+    );
+    true
+}
+
+fn extract_first_odt_image_href(xml: &str) -> Option<String> {
+    let mut r = quick_xml::Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut seen = 0usize;
+    loop {
+        match r.read_event_into(&mut buf) {
+            Ok(quick_xml::events::Event::Empty(e)) | Ok(quick_xml::events::Event::Start(e)) => {
+                let n = e.local_name();
+                if n.as_ref() == b"p" || n.as_ref() == b"h" {
+                    seen += 1;
+                    if seen > 16 {
+                        return None;
+                    }
+                } else if n.as_ref() == b"image" {
+                    for a in e.attributes().flatten() {
+                        if a.key.local_name().as_ref() == b"href" {
+                            return Some(String::from_utf8_lossy(&a.value).into_owned());
+                        }
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_page_or_slide_preview(
+    fb: &mut [u8],
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    vx: usize,
+    vy: usize,
+    vw: usize,
+    vh: usize,
+    is_doc_page: bool,
+    bg_rgb: [u8; 3],
+    accent_rgb: [u8; 3],
+    blocks: &[(bool, String)],
+    img: Option<(usize, usize, &[u8])>,
+) {
+    let pad = (vw / 42).max(2);
+    let max_w = vw.saturating_sub(pad * 2).max(24);
+    let max_h = vh.saturating_sub(pad).max(24);
+
+    let (px, py, pw, ph) = if is_doc_page {
+        let sheet_w = ((max_w as f32 * 0.92) as usize).max(24);
+        (vx + (vw - sheet_w) / 2, vy + pad / 2, sheet_w, max_h)
+    } else {
+        // Crisp 16:9 slide frame fitted inside viewport
+        let target_ratio = 16.0 / 9.0;
+        let mut sw = max_w;
+        let mut sh = ((sw as f32) / target_ratio).round() as usize;
+        if sh > max_h {
+            sh = max_h;
+            sw = ((sh as f32) * target_ratio).round() as usize;
+        }
+        (vx + (vw - sw) / 2, vy + (vh - sh) / 2, sw.max(24), sh.max(24))
+    };
+
+    fill_rect_masked(
+        fb,
+        mask,
+        w,
+        h,
+        px,
+        py,
+        pw,
+        ph,
+        [bg_rgb[0], bg_rgb[1], bg_rgb[2], 255],
+    );
+    // Accent bar (top bar for docs, left edge ribbon for slides)
+    if is_doc_page {
+        let bar_h = (ph / 28).max(3);
+        fill_rect_masked(
+            fb,
+            mask,
+            w,
+            h,
+            px,
+            py,
+            pw,
+            bar_h,
+            [accent_rgb[0], accent_rgb[1], accent_rgb[2], 255],
+        );
+    } else {
+        let bar_w = (pw / 40).max(4);
+        fill_rect_masked(
+            fb,
+            mask,
+            w,
+            h,
+            px,
+            py,
+            bar_w,
+            ph,
+            [accent_rgb[0], accent_rgb[1], accent_rgb[2], 255],
+        );
+    }
+    draw_rect_border_masked(fb, mask, w, h, px, py, pw, ph, [0xC7, 0xD0, 0xDC, 255]);
+
+    let dark_bg = rgb_luma(bg_rgb) < 128.0;
+    let title_col = if dark_bg {
+        [0xF8, 0xFA, 0xFC, 255]
+    } else {
+        [0x0F, 0x17, 0x2A, 255]
+    };
+    let body_col = if dark_bg {
+        [0xCB, 0xD5, 0xE1, 255]
+    } else {
+        [0x33, 0x41, 0x55, 255]
+    };
+    let muted_line = if dark_bg {
+        [0x47, 0x55, 0x69, 255]
+    } else {
+        [0xE2, 0xE8, 0xF0, 255]
+    };
+
+    let m_x = (pw / 16).max(8);
+    let mut tx = px + m_x;
+    let mut ty = py + if is_doc_page { (ph / 10).max(10) } else { (ph / 9).max(10) };
+    let clip_y1 = py + ph.saturating_sub(4);
+    let mut text_right = px + pw.saturating_sub(m_x);
+
+    // Embedded image placed neatly on the right side for slides or below title for docs
+    if let Some((iw, ih, src)) = img {
+        if !is_doc_page {
+            let box_w = (pw * 38 / 100).max(24);
+            let box_h = ph.saturating_sub(m_x * 2).max(20);
+            let bx = px + pw - m_x / 2 - box_w;
+            let by = py + (ph - box_h) / 2;
+            blit_masked(fb, mask, w, h, bx, by, box_w, box_h, src, iw, ih, false);
+            text_right = bx.saturating_sub(6);
+        }
+    }
+    if !is_doc_page {
+        tx += 2;
+    }
+
+    let avail_w = text_right.saturating_sub(tx).max(18);
+    let body_max_chars = (avail_w / 6).max(4);
+    let title_scale = if w >= 200 && pw >= 150 { 2 } else { 1 };
+    let title_max_chars = (avail_w / (6 * title_scale)).max(4);
+
+    let mut drew_doc_img = false;
+    for (bi, (is_heading, text)) in blocks.iter().enumerate() {
+        if ty + 8 >= clip_y1 {
+            break;
+        }
+        if *is_heading && bi == 0 {
+            let lines = wrap_words(text, title_max_chars, 2);
+            for line in lines {
+                if ty + 7 * title_scale > clip_y1 {
+                    break;
+                }
+                draw_text_5x7_clipped(
+                    fb,
+                    mask,
+                    w,
+                    h,
+                    tx,
+                    ty,
+                    text_right,
+                    clip_y1,
+                    &line,
+                    title_col,
+                    title_scale,
+                );
+                ty += 7 * title_scale + 4;
+            }
+            // Subtle divider under title
+            if ty + 3 < clip_y1 {
+                fill_rect_masked(
+                    fb,
+                    mask,
+                    w,
+                    h,
+                    tx,
+                    ty,
+                    avail_w.min(if is_doc_page { avail_w } else { avail_w * 2 / 3 }),
+                    2,
+                    [accent_rgb[0], accent_rgb[1], accent_rgb[2], 180],
+                );
+                ty += 6;
+            }
+            if is_doc_page && !drew_doc_img {
+                if let Some((iw, ih, src)) = img {
+                    let img_h = (ph * 36 / 100).min(clip_y1.saturating_sub(ty));
+                    if img_h >= 20 {
+                        blit_masked(fb, mask, w, h, tx, ty, avail_w, img_h, src, iw, ih, false);
+                        ty += img_h + 6;
+                        drew_doc_img = true;
+                    }
+                }
+            }
+        } else if *is_heading {
+            ty += 2;
+            let lines = wrap_words(text, body_max_chars, 1);
+            if let Some(line) = lines.first() {
+                draw_text_5x7_clipped(
+                    fb,
+                    mask,
+                    w,
+                    h,
+                    tx,
+                    ty,
+                    text_right,
+                    clip_y1,
+                    line,
+                    [accent_rgb[0], accent_rgb[1], accent_rgb[2], 255],
+                    1,
+                );
+                ty += 10;
+            }
+        } else {
+            let wrap_w = if is_doc_page {
+                body_max_chars
+            } else {
+                body_max_chars.saturating_sub(2).max(4)
+            };
+            let lines = wrap_words(text, wrap_w, if is_doc_page { 3 } else { 2 });
+            for (li, line) in lines.into_iter().enumerate() {
+                if ty + 8 > clip_y1 {
+                    break;
+                }
+                let full = if is_doc_page {
+                    line
+                } else if li == 0 {
+                    format!("- {}", line)
+                } else {
+                    format!("  {}", line)
+                };
+                draw_text_5x7_clipped(
+                    fb,
+                    mask,
+                    w,
+                    h,
+                    tx,
+                    ty,
+                    text_right,
+                    clip_y1,
+                    &full,
+                    body_col,
+                    1,
+                );
+                ty += 10;
+            }
+            ty += 2;
+        }
+    }
+
+    // If a Word doc had no text above the fold but had an image, show it prominently
+    if is_doc_page && !drew_doc_img {
+        if let Some((iw, ih, src)) = img {
+            let img_h = clip_y1.saturating_sub(ty);
+            if img_h >= 16 {
+                blit_masked(fb, mask, w, h, tx, ty, avail_w, img_h, src, iw, ih, false);
+            }
+        }
+    }
+
+    // Subtle bottom rule lines only when page had very little text (never over real lines)
+    if blocks.len() <= 1 && img.is_none() {
+        for _ in 0..3 {
+            if ty + 5 >= clip_y1 {
+                break;
+            }
+            fill_rect_masked(fb, mask, w, h, tx, ty, avail_w * 3 / 4, 2, muted_line);
+            ty += 8;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_render_spreadsheet_thumbnail(
+    input: &Path,
+    bytes: &[u8],
+    ext_lower: &str,
+    fb: &mut [u8],
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    vx: usize,
+    vy: usize,
+    vw: usize,
+    vh: usize,
+) -> bool {
+    let rows = match ext_lower {
+        "xlsx" | "xlsm" | "xltx" | "xltm" => extract_xlsx_top_left(bytes),
+        "ods" | "ots" | "fods" => extract_ods_top_left(bytes),
+        "csv" | "tsv" => extract_delimited_top_left(bytes, ext_lower),
+        _ => None,
+    };
+
+    if let Some(grid) = rows {
+        if grid
+            .iter()
+            .any(|r| r.iter().any(|c| !c.text.trim().is_empty() || c.bg.is_some()))
+        {
+            draw_spreadsheet_corner_masked(fb, mask, w, h, vx, vy, vw, vh, &grid);
+            return true;
+        }
+    }
+
+    // Fallback for binary legacy/proprietary sheets (.xls, .xlsb, .numbers): cached PDF or ZIP preview
+    if let Some(pdf_bytes) = try_read_cached_office_pdf(input) {
+        if try_render_pdf_bytes(pdf_bytes, fb, mask, w, h, vx, vy, vw, vh, false) {
+            return true;
+        }
+    }
+    if bytes.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
+        return try_render_embedded_zip_thumb(
+            bytes,
+            &[
+                "docProps/thumbnail.jpeg",
+                "docProps/thumbnail.jpg",
+                "Thumbnails/thumbnail.png",
+                "QuickLook/Thumbnail.jpg",
+                "preview.jpg",
+            ],
+            fb,
+            mask,
+            w,
+            h,
+            vx,
+            vy,
+            vw,
+            vh,
+            false,
+        );
+    }
+    false
+}
+
+fn looks_numeric_thumb(s: &str) -> bool {
+    let t = s
+        .trim()
+        .trim_start_matches('$')
+        .trim_start_matches('+')
+        .trim_start_matches('-')
+        .trim_end_matches('%')
+        .replace(',', "");
+    !t.is_empty() && t.parse::<f64>().is_ok()
+}
+
+fn parse_xlsx_cell_ref_thumb(r: &str) -> Option<(usize, usize)> {
+    let mut col = 0usize;
+    let mut saw_col = false;
+    let mut row_s = String::new();
+    for b in r.bytes() {
+        if b.is_ascii_alphabetic() {
+            saw_col = true;
+            col = col * 26 + ((b.to_ascii_uppercase() - b'A') as usize + 1);
+        } else if b.is_ascii_digit() {
+            row_s.push(b as char);
+        }
+    }
+    if !saw_col {
+        return None;
+    }
+    let row = row_s.parse::<usize>().ok()?;
+    Some((row.saturating_sub(1), col.saturating_sub(1)))
+}
+
+fn parse_xlsx_fill_table(zip: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Vec<Option<[u8; 3]>> {
+    let Ok(entry) = zip.by_name("xl/styles.xml") else {
+        return Vec::new();
+    };
+    if entry.size() > 512 * 1024 {
+        return Vec::new();
+    }
+    let mut xml = String::new();
+    if entry.take(512 * 1024).read_to_string(&mut xml).is_err() {
+        return Vec::new();
+    }
+    let mut fills: Vec<Option<[u8; 3]>> = Vec::new();
+    let mut xfs: Vec<Option<[u8; 3]>> = Vec::new();
+    let mut r = quick_xml::Reader::from_str(&xml);
+    let mut buf = Vec::new();
+    let mut section = 0u8;
+    let mut in_pat = false;
+    let mut cur_fill: Option<[u8; 3]> = None;
+
+    loop {
+        match r.read_event_into(&mut buf) {
+            Ok(quick_xml::events::Event::Start(e)) => {
+                let n = e.local_name();
+                match n.as_ref() {
+                    b"fills" => section = 1,
+                    b"cellXfs" => section = 2,
+                    b"fill" if section == 1 => cur_fill = None,
+                    b"patternFill" if section == 1 => {
+                        in_pat = true;
+                        for a in e.attributes().flatten() {
+                            if a.key.as_ref() == b"patternType"
+                                && (a.value.as_ref() == b"none" || a.value.as_ref() == b"gray125")
+                            {
+                                in_pat = false;
+                            }
+                        }
+                    }
+                    b"xf" if section == 2 => {
+                        let mut fid = 0usize;
+                        for a in e.attributes().flatten() {
+                            if a.key.as_ref() == b"fillId" {
+                                fid = String::from_utf8_lossy(&a.value).parse().unwrap_or(0);
+                            }
+                        }
+                        xfs.push(fills.get(fid).copied().flatten());
+                    }
+                    _ => {}
+                }
+            }
+            Ok(quick_xml::events::Event::Empty(e)) => {
+                let n = e.local_name();
+                if n.as_ref() == b"fgColor" && section == 1 && in_pat {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == b"rgb" {
+                            cur_fill = parse_xml_hex_rgb(&String::from_utf8_lossy(&a.value));
+                        }
+                    }
+                } else if n.as_ref() == b"xf" && section == 2 {
+                    let mut fid = 0usize;
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == b"fillId" {
+                            fid = String::from_utf8_lossy(&a.value).parse().unwrap_or(0);
+                        }
+                    }
+                    xfs.push(fills.get(fid).copied().flatten());
+                }
+            }
+            Ok(quick_xml::events::Event::End(e)) => {
+                let n = e.local_name();
+                match n.as_ref() {
+                    b"fills" | b"cellXfs" => section = 0,
+                    b"patternFill" if section == 1 => in_pat = false,
+                    b"fill" if section == 1 => fills.push(cur_fill),
+                    _ => {}
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    xfs
+}
+
+fn extract_xlsx_top_left(bytes: &[u8]) -> Option<Vec<Vec<ThumbCell>>> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
+    let fill_xfs = parse_xlsx_fill_table(&mut zip);
+
+    let mut ws_paths: Vec<(usize, String)> = (0..zip.len())
+        .filter_map(|i| zip.by_index(i).ok().map(|f| f.name().to_string()))
+        .filter(|n| n.starts_with("xl/worksheets/sheet") && n.ends_with(".xml"))
+        .map(|n| {
+            let num = n
+                .trim_start_matches("xl/worksheets/sheet")
+                .trim_end_matches(".xml")
+                .parse::<usize>()
+                .unwrap_or(9999);
+            (num, n)
+        })
+        .collect();
+    ws_paths.sort_by_key(|(n, _)| *n);
+    let (_, ws_path) = ws_paths.into_iter().next()?;
+
+    let mut grid = vec![vec![ThumbCell::default(); SHEET_PREVIEW_COLS]; SHEET_PREVIEW_ROWS];
+    let mut needed_ss: Vec<(usize, usize, usize)> = Vec::new();
+    let mut needed_set: HashSet<usize> = HashSet::new();
+
+    {
+        let ws = zip.by_name(&ws_path).ok()?;
+        let mut r = quick_xml::Reader::from_reader(std::io::BufReader::new(ws.take(2 * 1024 * 1024)));
+        let mut buf = Vec::new();
+        let mut cur_row = 0usize;
+        let mut cur_col = 0usize;
+        let mut next_col = 0usize;
+        let mut cell_t = String::new();
+        let mut cell_s: Option<usize> = None;
+        let mut in_v = false;
+        let mut val = String::new();
+        let mut saw_row = false;
+
+        loop {
+            match r.read_event_into(&mut buf) {
+                Ok(quick_xml::events::Event::Start(e)) => {
+                    let n = e.local_name();
+                    if n.as_ref() == b"row" {
+                        next_col = 0;
+                        let mut er = None;
+                        for a in e.attributes().flatten() {
+                            if a.key.as_ref() == b"r" {
+                                er = String::from_utf8_lossy(&a.value).parse::<usize>().ok();
+                            }
+                        }
+                        cur_row = er
+                            .map(|rv| rv.saturating_sub(1))
+                            .unwrap_or(if saw_row { cur_row + 1 } else { 0 });
+                        saw_row = true;
+                        if cur_row >= SHEET_PREVIEW_ROWS {
+                            break;
+                        }
+                    } else if n.as_ref() == b"c" {
+                        cell_t.clear();
+                        cell_s = None;
+                        val.clear();
+                        cur_col = next_col;
+                        for a in e.attributes().flatten() {
+                            match a.key.as_ref() {
+                                b"r" => {
+                                    if let Some((rr, cc)) =
+                                        parse_xlsx_cell_ref_thumb(&String::from_utf8_lossy(&a.value))
+                                    {
+                                        cur_row = rr;
+                                        cur_col = cc;
+                                    }
+                                }
+                                b"t" => cell_t = String::from_utf8_lossy(&a.value).into_owned(),
+                                b"s" => cell_s = String::from_utf8_lossy(&a.value).parse().ok(),
+                                _ => {}
+                            }
+                        }
+                        next_col = cur_col + 1;
+                    } else if (n.as_ref() == b"v" || n.as_ref() == b"t")
+                        && cur_row < SHEET_PREVIEW_ROWS
+                        && cur_col < SHEET_PREVIEW_COLS
+                    {
+                        in_v = true;
+                        val.clear();
+                    }
+                }
+                Ok(quick_xml::events::Event::Empty(e)) => {
+                    if e.local_name().as_ref() == b"c" {
+                        let mut col_i = next_col;
+                        let mut row_i = cur_row;
+                        let mut si: Option<usize> = None;
+                        for a in e.attributes().flatten() {
+                            match a.key.as_ref() {
+                                b"r" => {
+                                    if let Some((rr, cc)) =
+                                        parse_xlsx_cell_ref_thumb(&String::from_utf8_lossy(&a.value))
+                                    {
+                                        row_i = rr;
+                                        col_i = cc;
+                                    }
+                                }
+                                b"s" => si = String::from_utf8_lossy(&a.value).parse().ok(),
+                                _ => {}
+                            }
+                        }
+                        next_col = col_i + 1;
+                        if row_i < SHEET_PREVIEW_ROWS && col_i < SHEET_PREVIEW_COLS {
+                            if let Some(bg) = si.and_then(|i| fill_xfs.get(i).copied().flatten()) {
+                                grid[row_i][col_i].bg = Some(bg);
+                            }
+                        }
+                    }
+                }
+                Ok(quick_xml::events::Event::Text(t)) if in_v => {
+                    if let Ok(u) = t.unescape() {
+                        val.push_str(&u);
+                    }
+                }
+                Ok(quick_xml::events::Event::End(e)) => {
+                    let n = e.local_name();
+                    if n.as_ref() == b"v" || n.as_ref() == b"t" {
+                        in_v = false;
+                    } else if n.as_ref() == b"c"
+                        && cur_row < SHEET_PREVIEW_ROWS
+                        && cur_col < SHEET_PREVIEW_COLS
+                    {
+                        let bg = cell_s.and_then(|i| fill_xfs.get(i).copied().flatten());
+                        if cell_t == "s" {
+                            if let Ok(ss_i) = val.trim().parse::<usize>() {
+                                needed_ss.push((cur_row, cur_col, ss_i));
+                                needed_set.insert(ss_i);
+                            }
+                            grid[cur_row][cur_col].bg = bg;
+                        } else {
+                            let resolved = if cell_t == "b" {
+                                if val.trim() == "1" {
+                                    "TRUE".to_string()
+                                } else {
+                                    "FALSE".to_string()
+                                }
+                            } else {
+                                val.trim().to_string()
+                            };
+                            let is_num = cell_t != "inlineStr"
+                                && cell_t != "str"
+                                && cell_t != "b"
+                                && looks_numeric_thumb(&resolved);
+                            grid[cur_row][cur_col] = ThumbCell {
+                                text: resolved,
+                                bg,
+                                is_num,
+                            };
+                        }
+                    }
+                }
+                Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+    }
+
+    // Stream xl/sharedStrings.xml with early exit once every needed string index is resolved
+    if let Some(&max_needed) = needed_set.iter().max() {
+        if let Ok(ss) = zip.by_name("xl/sharedStrings.xml") {
+            let mut r = quick_xml::Reader::from_reader(std::io::BufReader::new(ss.take(4 * 1024 * 1024)));
+            let mut buf = Vec::new();
+            let mut si_idx = 0usize;
+            let mut in_si = false;
+            let mut in_t = false;
+            let mut cur = String::new();
+            let mut resolved: HashMap<usize, String> = HashMap::new();
+
+            loop {
+                match r.read_event_into(&mut buf) {
+                    Ok(quick_xml::events::Event::Start(e)) => {
+                        let n = e.local_name();
+                        if n.as_ref() == b"si" {
+                            in_si = true;
+                            cur.clear();
+                        } else if in_si && n.as_ref() == b"t" && needed_set.contains(&si_idx) {
+                            in_t = true;
+                        }
+                    }
+                    Ok(quick_xml::events::Event::Text(t)) if in_t => {
+                        if let Ok(u) = t.unescape() {
+                            cur.push_str(&u);
+                        }
+                    }
+                    Ok(quick_xml::events::Event::End(e)) => {
+                        let n = e.local_name();
+                        if n.as_ref() == b"t" {
+                            in_t = false;
+                        } else if n.as_ref() == b"si" {
+                            in_si = false;
+                            if needed_set.contains(&si_idx) {
+                                resolved.insert(si_idx, cur.trim().to_string());
+                            }
+                            si_idx += 1;
+                            if si_idx > max_needed {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+                    _ => {}
+                }
+                buf.clear();
+            }
+
+            for (rr, cc, ss_i) in needed_ss {
+                if let Some(txt) = resolved.get(&ss_i) {
+                    grid[rr][cc].text = txt.clone();
+                    grid[rr][cc].is_num = false;
+                }
+            }
+        }
+    }
+
+    Some(grid)
+}
+
+fn extract_ods_top_left(bytes: &[u8]) -> Option<Vec<Vec<ThumbCell>>> {
+    let xml = if bytes.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
+        let f = zip.by_name("content.xml").ok()?;
+        let mut s = String::new();
+        f.take(2 * 1024 * 1024).read_to_string(&mut s).ok()?;
+        s
+    } else {
+        String::from_utf8_lossy(&bytes[..bytes.len().min(2 * 1024 * 1024)]).into_owned()
+    };
+
+    let mut grid = vec![vec![ThumbCell::default(); SHEET_PREVIEW_COLS]; SHEET_PREVIEW_ROWS];
+    let mut r = quick_xml::Reader::from_str(&xml);
+    let mut buf = Vec::new();
+    let mut in_table = false;
+    let mut cur_row = 0usize;
+    let mut cur_col = 0usize;
+    let mut row_repeat = 1usize;
+    let mut col_repeat = 1usize;
+    let mut in_cell = false;
+    let mut in_p = false;
+    let mut cell_txt = String::new();
+
+    loop {
+        match r.read_event_into(&mut buf) {
+            Ok(quick_xml::events::Event::Start(e)) => {
+                let n = e.local_name();
+                if n.as_ref() == b"table" {
+                    in_table = true;
+                    cur_row = 0;
+                } else if in_table && n.as_ref() == b"table-row" {
+                    cur_col = 0;
+                    row_repeat = 1;
+                    for a in e.attributes().flatten() {
+                        if a.key.local_name().as_ref() == b"number-rows-repeated" {
+                            row_repeat = String::from_utf8_lossy(&a.value)
+                                .parse::<usize>()
+                                .unwrap_or(1)
+                                .min(SHEET_PREVIEW_ROWS);
+                        }
+                    }
+                } else if in_table && n.as_ref() == b"table-cell" {
+                    in_cell = true;
+                    cell_txt.clear();
+                    col_repeat = 1;
+                    for a in e.attributes().flatten() {
+                        if a.key.local_name().as_ref() == b"number-columns-repeated" {
+                            col_repeat = String::from_utf8_lossy(&a.value)
+                                .parse::<usize>()
+                                .unwrap_or(1)
+                                .min(SHEET_PREVIEW_COLS + 1);
+                        }
+                    }
+                } else if in_cell && n.as_ref() == b"p" {
+                    in_p = true;
+                }
+            }
+            Ok(quick_xml::events::Event::Empty(e)) => {
+                if in_table && e.local_name().as_ref() == b"table-cell" {
+                    let mut rep = 1usize;
+                    for a in e.attributes().flatten() {
+                        if a.key.local_name().as_ref() == b"number-columns-repeated" {
+                            rep = String::from_utf8_lossy(&a.value)
+                                .parse::<usize>()
+                                .unwrap_or(1)
+                                .min(SHEET_PREVIEW_COLS + 1);
+                        }
+                    }
+                    cur_col = cur_col.saturating_add(rep);
+                }
+            }
+            Ok(quick_xml::events::Event::Text(t)) if in_p => {
+                if let Ok(u) = t.unescape() {
+                    cell_txt.push_str(&u);
+                }
+            }
+            Ok(quick_xml::events::Event::End(e)) => {
+                let n = e.local_name();
+                if n.as_ref() == b"p" {
+                    in_p = false;
+                } else if n.as_ref() == b"table-cell" && in_cell {
+                    in_cell = false;
+                    let tr = cell_txt.trim();
+                    let is_num = looks_numeric_thumb(tr);
+                    for dr in 0..row_repeat {
+                        let rr = cur_row + dr;
+                        if rr >= SHEET_PREVIEW_ROWS {
+                            break;
+                        }
+                        for dc in 0..col_repeat {
+                            let cc = cur_col + dc;
+                            if cc >= SHEET_PREVIEW_COLS {
+                                break;
+                            }
+                            if !tr.is_empty() {
+                                grid[rr][cc] = ThumbCell {
+                                    text: tr.to_string(),
+                                    bg: None,
+                                    is_num,
+                                };
+                            }
+                        }
+                    }
+                    cur_col = cur_col.saturating_add(col_repeat);
+                } else if n.as_ref() == b"table-row" && in_table {
+                    cur_row = cur_row.saturating_add(row_repeat);
+                    if cur_row >= SHEET_PREVIEW_ROWS {
+                        break;
+                    }
+                } else if n.as_ref() == b"table" && in_table {
+                    break;
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    Some(grid)
+}
+
+fn extract_delimited_top_left(bytes: &[u8], ext: &str) -> Option<Vec<Vec<ThumbCell>>> {
+    let head = &bytes[..bytes.len().min(16_384)];
+    let text = String::from_utf8_lossy(head);
+    let first_line = text.lines().find(|l| !l.trim().is_empty())?;
+    let delim = if ext == "tsv" {
+        '\t'
+    } else if first_line.matches(';').count() > first_line.matches(',').count() {
+        ';'
+    } else {
+        ','
+    };
+
+    let mut grid = vec![vec![ThumbCell::default(); SHEET_PREVIEW_COLS]; SHEET_PREVIEW_ROWS];
+    for (ri, line) in text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .take(SHEET_PREVIEW_ROWS)
+        .enumerate()
+    {
+        let mut cols = Vec::new();
+        let mut cur = String::new();
+        let mut in_q = false;
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '"' {
+                if in_q && chars.peek() == Some(&'"') {
+                    cur.push('"');
+                    chars.next();
+                } else {
+                    in_q = !in_q;
+                }
+            } else if c == delim && !in_q {
+                cols.push(std::mem::take(&mut cur));
+                if cols.len() >= SHEET_PREVIEW_COLS {
+                    break;
+                }
+            } else {
+                cur.push(c);
+            }
+        }
+        if cols.len() < SHEET_PREVIEW_COLS {
+            cols.push(cur);
+        }
+        for (ci, raw) in cols.into_iter().take(SHEET_PREVIEW_COLS).enumerate() {
+            let tr = raw.trim().to_string();
+            let is_num = ri > 0 && looks_numeric_thumb(&tr);
+            grid[ri][ci] = ThumbCell {
+                text: tr,
+                bg: None,
+                is_num,
+            };
+        }
+    }
+    Some(grid)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_spreadsheet_corner_masked(
+    fb: &mut [u8],
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    vx: usize,
+    vy: usize,
+    vw: usize,
+    vh: usize,
+    grid: &[Vec<ThumbCell>],
+) {
+    // Keep the enlarged A1..C5 corner clear of both the top octagon chamfers and bottom pill.
+    let top_pad = (vh / 14).max(8);
+    let side_pad = (vw / 24).max(6);
+    let grid_h = ((vh.saturating_sub(top_pad) as f32) * 0.90).round() as usize;
+    let gy = vy + top_pad;
+    let gw = vw.saturating_sub(side_pad * 2).max(24);
+    let gh = grid_h.max(24);
+
+    let gutter_w = (gw / 9).clamp(13, 22);
+    let hdr_h = (gh / 8).clamp(12, 18);
+    let cols = SHEET_PREVIEW_COLS;
+    let rows = SHEET_PREVIEW_ROWS;
+    let cell_w = (gw.saturating_sub(gutter_w)) / cols;
+    let cell_h = (gh.saturating_sub(hdr_h)) / rows;
+    if cell_w < 8 || cell_h < 8 {
+        return;
+    }
+
+    let total_w = gutter_w + cell_w * cols;
+    let total_h = hdr_h + cell_h * rows;
+    let gx = vx + (vw.saturating_sub(total_w)) / 2;
+
+    // Bright spreadsheet sheet canvas + light header chrome
+    fill_rect_masked(fb, mask, w, h, gx, gy, total_w, total_h, [0xFF, 0xFF, 0xFF, 255]);
+    fill_rect_masked(fb, mask, w, h, gx, gy, total_w, hdr_h, [0xED, 0xF1, 0xF5, 255]);
+    fill_rect_masked(fb, mask, w, h, gx, gy, gutter_w, total_h, [0xED, 0xF1, 0xF5, 255]);
+
+    // Excel emerald corner accent underline along column headers
+    let excel_green = [0x21, 0x73, 0x46, 255];
+    fill_rect_masked(fb, mask, w, h, gx, gy, total_w, 3, excel_green);
+
+    let row1_looks_header = grid
+        .first()
+        .map(|r| r.iter().any(|c| !c.text.is_empty() && !c.is_num))
+        .unwrap_or(false);
+
+    // Fill cell backgrounds & text
+    for ri in 0..rows {
+        let cy0 = gy + hdr_h + ri * cell_h;
+        for ci in 0..cols {
+            let cx0 = gx + gutter_w + ci * cell_w;
+            let cell = grid
+                .get(ri)
+                .and_then(|r| r.get(ci));
+
+            let bg_rgb = cell.and_then(|c| c.bg).or_else(|| {
+                if ri == 0 && row1_looks_header {
+                    Some([0xE6, 0xF4, 0xEA])
+                } else if ri % 2 == 1 {
+                    Some([0xF8, 0xFA, 0xFC])
+                } else {
+                    None
+                }
+            });
+            if let Some(bg) = bg_rgb {
+                fill_rect_masked(
+                    fb,
+                    mask,
+                    w,
+                    h,
+                    cx0 + 1,
+                    cy0 + 1,
+                    cell_w.saturating_sub(1),
+                    cell_h.saturating_sub(1),
+                    [bg[0], bg[1], bg[2], 255],
+                );
+            }
+
+            if let Some(cell) = cell {
+                if !cell.text.is_empty() {
+                    let dark_bg = bg_rgb.map(rgb_luma).unwrap_or(255.0) < 128.0;
+                    let text_col = if dark_bg {
+                        [0xF8, 0xFA, 0xFC, 255]
+                    } else if ri == 0 && row1_looks_header {
+                        [0x0F, 0x17, 0x2A, 255]
+                    } else {
+                        [0x1E, 0x29, 0x3B, 255]
+                    };
+                    let max_chars = (cell_w.saturating_sub(7) / 6).max(1);
+                    let snippet: String = cell.text.chars().take(max_chars).collect();
+                    let text_px_w = snippet.chars().count() * 6;
+                    let ty = cy0 + cell_h.saturating_sub(7) / 2;
+                    let tx = if cell.is_num && text_px_w + 5 < cell_w {
+                        cx0 + cell_w - 4 - text_px_w
+                    } else {
+                        cx0 + 4
+                    };
+                    draw_text_5x7_clipped(
+                        fb,
+                        mask,
+                        w,
+                        h,
+                        tx,
+                        ty,
+                        cx0 + cell_w.saturating_sub(2),
+                        cy0 + cell_h.saturating_sub(1),
+                        &snippet,
+                        text_col,
+                        1,
+                    );
+                }
+            }
+        }
+    }
+
+    // Crisp gridlines
+    let grid_line = [0xCB, 0xD5, 0xE1, 255];
+    for ri in 0..=rows {
+        let ly = gy + hdr_h + ri * cell_h;
+        draw_hline_masked(fb, mask, w, h, gx, gx + total_w, ly, grid_line);
+    }
+    for ci in 0..=cols {
+        let lx = gx + gutter_w + ci * cell_w;
+        draw_vline_masked(fb, mask, w, h, lx, gy, gy + total_h, grid_line);
+    }
+    draw_rect_border_masked(fb, mask, w, h, gx, gy, total_w, total_h, [0x94, 0xA3, 0xB8, 255]);
+
+    // Active A1 cell highlight ring so top-left origin is unmistakable
+    draw_rect_border_masked(fb, mask, w, h, gx + gutter_w, gy + hdr_h, cell_w + 1, cell_h + 1, excel_green);
+    draw_rect_border_masked(
+        fb,
+        mask,
+        w,
+        h,
+        gx + gutter_w + 1,
+        gy + hdr_h + 1,
+        cell_w.saturating_sub(1),
+        cell_h.saturating_sub(1),
+        excel_green,
+    );
+
+    // Column letters (A, B, C) & row numbers (1..5)
+    let hdr_col = [0x33, 0x41, 0x55, 255];
+    for ci in 0..cols {
+        let lbl = char::from(b'A' + ci as u8).to_string();
+        let tx = gx + gutter_w + ci * cell_w + cell_w.saturating_sub(5) / 2;
+        let ty = gy + hdr_h.saturating_sub(7) / 2 + 1;
+        draw_text_5x7_clipped(
+            fb,
+            mask,
+            w,
+            h,
+            tx,
+            ty,
+            gx + gutter_w + (ci + 1) * cell_w,
+            gy + hdr_h,
+            &lbl,
+            hdr_col,
+            1,
+        );
+    }
+    for ri in 0..rows {
+        let lbl = (ri + 1).to_string();
+        let tx = gx + gutter_w.saturating_sub(5) / 2;
+        let ty = gy + hdr_h + ri * cell_h + cell_h.saturating_sub(7) / 2;
+        draw_text_5x7_clipped(
+            fb,
+            mask,
+            w,
+            h,
+            tx,
+            ty,
+            gx + gutter_w,
+            gy + hdr_h + (ri + 1) * cell_h,
+            &lbl,
+            hdr_col,
+            1,
+        );
     }
 }

@@ -157,7 +157,9 @@ impl OfficePdfBridge {
     }
 }
 
-fn cache_pdf_path(src: &Path) -> PathBuf {
+const MAX_CACHED_PDF_THUMB_BYTES: u64 = 64 * 1024 * 1024;
+
+fn compute_cache_pdf_path(src: &Path) -> PathBuf {
     let mut hasher = Sha256::new();
     hasher.update(src.to_string_lossy().as_bytes());
     if let Ok(md) = std::fs::metadata(src) {
@@ -174,9 +176,28 @@ fn cache_pdf_path(src: &Path) -> PathBuf {
         .take(12)
         .map(|b| format!("{:02x}", b))
         .collect();
-    let dir = std::env::temp_dir().join("ufo-neo-office-pdf");
-    let _ = std::fs::create_dir_all(&dir);
-    dir.join(format!("{}.pdf", hex))
+    std::env::temp_dir()
+        .join("ufo-neo-office-pdf")
+        .join(format!("{}.pdf", hex))
+}
+
+fn cache_pdf_path(src: &Path) -> PathBuf {
+    let path = compute_cache_pdf_path(src);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    path
+}
+
+/// Read an already-cached LibreOffice/Office PDF conversion for `src` without spawning any process
+/// or creating directories. Returns `None` if no matching cache entry exists.
+pub fn try_read_cached_office_pdf(src: &Path) -> Option<Vec<u8>> {
+    let path = compute_cache_pdf_path(src);
+    let md = std::fs::metadata(&path).ok()?;
+    if !md.is_file() || md.len() == 0 || md.len() > MAX_CACHED_PDF_THUMB_BYTES {
+        return None;
+    }
+    std::fs::read(&path).ok()
 }
 
 fn find_libreoffice() -> Option<PathBuf> {

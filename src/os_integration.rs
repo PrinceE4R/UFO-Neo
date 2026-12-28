@@ -36,15 +36,145 @@ const OPEN_WITH_EXTS: &[&str] = &[
     ".splat", ".spz", ".ksplat", ".zip", ".7z", ".rar", ".tar", ".gz", ".ttf", ".otf", ".woff2",
 ];
 
-/// Register UFO-Neo in the OS "Open With" menu (Windows HKCU Registry / Linux .desktop).
+/// Check whether optional OS thumbnail hooks are currently enabled for this user.
+/// Always false by default until the user explicitly opts in via the warning dialog.
+pub fn is_os_thumbnails_enabled() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let clsid_key = format!(r"HKCU\Software\Classes\CLSID\{}", THUMB_CLSID);
+        let app_sh = format!(
+            r"HKCU\Software\Classes\Applications\ufo-neo.exe\ShellEx\{}",
+            ITHUMBNAILPROVIDER_IID
+        );
+        return reg_key_exists(&clsid_key) && reg_key_exists(&app_sh);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home)
+                .join(".local/share/thumbnailers/ufo-neo.thumbnailer")
+                .is_file();
+        }
+        return false;
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// Opt-in: register isolated OS thumbnail hooks for files associated with UFO Neo.
+/// Never called automatically by the installer or Open With registration.
+pub fn enable_os_thumbnails() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Cannot resolve exe path: {}", e))?;
+
+    #[cfg(target_os = "windows")]
+    {
+        let Some(parent) = exe.parent() else {
+            return Err("Cannot resolve executable directory".into());
+        };
+        let dll_path = parent.join("ufo_neo_thumb.dll");
+        if !dll_path.is_file() {
+            return Err("ufo_neo_thumb.dll not found next to ufo-neo.exe".into());
+        }
+
+        // Ensure base Open With entries exist so Applications\ufo-neo.exe resolves cleanly.
+        let _ = register_open_with_exe(&exe);
+
+        let dll_str = dll_path.display().to_string();
+        let clsid_key = format!(r"HKCU\Software\Classes\CLSID\{}", THUMB_CLSID);
+        let inproc_key = format!(r"{}\InprocServer32", clsid_key);
+        run_reg(&["add", &clsid_key, "/ve", "/t", "REG_SZ", "/d", "UFO - Neo Thumbnail Provider", "/f"])?;
+        // Ensure process isolation stays enabled (never inject into explorer.exe)
+        let _ = run_reg(&["delete", &clsid_key, "/v", "DisableProcessIsolation", "/f"]);
+        run_reg(&["add", &inproc_key, "/ve", "/t", "REG_SZ", "/d", &dll_str, "/f"])?;
+        run_reg(&["add", &inproc_key, "/v", "ThreadingModel", "/t", "REG_SZ", "/d", "Apartment", "/f"])?;
+
+        let app_sh = format!(r"HKCU\Software\Classes\Applications\ufo-neo.exe\ShellEx\{}", ITHUMBNAILPROVIDER_IID);
+        let prog_sh = format!(r"HKCU\Software\Classes\UFONeo.File\ShellEx\{}", ITHUMBNAILPROVIDER_IID);
+        run_reg(&["add", &app_sh, "/ve", "/t", "REG_SZ", "/d", THUMB_CLSID, "/f"])?;
+        run_reg(&["add", &prog_sh, "/ve", "/t", "REG_SZ", "/d", THUMB_CLSID, "/f"])?;
+
+        for ext in THUMBNAIL_EXTS {
+            delete_hkcu_ext_thumb_if_owned(ext);
+        }
+        refresh_windows_shell_icons();
+        return Ok("EXPLORER THUMBNAILS ENABLED (ISOLATED DLLHOST)".into());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
+        let thumb_dir = PathBuf::from(&home).join(".local/share/thumbnailers");
+        let _ = std::fs::create_dir_all(&thumb_dir);
+        let thumb_content = format!(
+            "[Thumbnailer Entry]\n\
+             TryExec={exe}\n\
+             Exec=\"{exe}\" --thumbnail %i %o %s\n\
+             MimeType=model/gltf-binary;model/gltf+json;model/obj;model/stl;model/step;application/step;model/iges;model/vrml;model/x3d+xml;image/png;image/jpeg;image/webp;image/gif;image/svg+xml;image/avif;image/jxl;image/tiff;image/x-exr;image/vnd.radiance;image/vnd.adobe.photoshop;application/pdf;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/vnd.openxmlformats-officedocument.presentationml.presentation;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;application/vnd.oasis.opendocument.text;application/vnd.oasis.opendocument.presentation;application/vnd.oasis.opendocument.spreadsheet;text/csv;text/tab-separated-values;font/ttf;font/otf;application/zip;application/x-7z-compressed;text/plain;text/markdown;\n",
+            exe = exe.display()
+        );
+        std::fs::write(thumb_dir.join("ufo-neo.thumbnailer"), thumb_content)
+            .map_err(|e| format!("Failed to write .thumbnailer file: {}", e))?;
+        let fail_cache = PathBuf::from(&home).join(".cache/thumbnails/fail");
+        if fail_cache.is_dir() {
+            let _ = std::fs::remove_dir_all(&fail_cache);
+        }
+        return Ok("LINUX THUMBNAILER ENABLED".into());
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        Err("OS thumbnail hooks are only available on Windows and Linux".into())
+    }
+}
+
+/// Remove optional OS thumbnail hooks without touching Open With associations.
+pub fn disable_os_thumbnails() -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let clsid_key = format!(r"HKCU\Software\Classes\CLSID\{}", THUMB_CLSID);
+        let app_sh = format!(r"HKCU\Software\Classes\Applications\ufo-neo.exe\ShellEx\{}", ITHUMBNAILPROVIDER_IID);
+        let prog_sh = format!(r"HKCU\Software\Classes\UFONeo.File\ShellEx\{}", ITHUMBNAILPROVIDER_IID);
+        let _ = run_reg(&["delete", &app_sh, "/f"]);
+        let _ = run_reg(&["delete", &prog_sh, "/f"]);
+        let _ = run_reg(&["delete", &clsid_key, "/f"]);
+        for ext in THUMBNAIL_EXTS {
+            delete_hkcu_ext_thumb_if_owned(ext);
+        }
+        refresh_windows_shell_icons();
+        return Ok("OS THUMBNAILS OFF // CLEAR THUMBNAIL CACHE IF OLD PREVIEWS REMAIN".into());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
+        let thumb_entry = PathBuf::from(&home).join(".local/share/thumbnailers/ufo-neo.thumbnailer");
+        if thumb_entry.exists() {
+            let _ = std::fs::remove_file(&thumb_entry);
+        }
+        return Ok("LINUX THUMBNAILER OFF // CLEAR ~/.cache/thumbnails IF OLD PREVIEWS REMAIN".into());
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        Ok("OS THUMBNAILS OFF".into())
+    }
+}
+
+/// Register UFO-Neo in the OS "Open With" menu ONLY (zero OS thumbnail hooks).
 /// Requires NO administrator/root privileges.
 pub fn register_open_with() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| format!("Cannot resolve exe path: {}", e))?;
     register_open_with_exe(&exe)
 }
 
-/// Remove UFO-Neo from the OS "Open With" menu.
+/// Remove UFO-Neo from the OS "Open With" menu (and disable any optional OS thumbnail hooks).
 pub fn unregister_open_with() -> Result<String, String> {
+    let _ = disable_os_thumbnails();
+
     #[cfg(target_os = "windows")]
     {
         run_reg(&["delete", r"HKCU\Software\Classes\Applications\ufo-neo.exe", "/f"])?;
@@ -56,11 +186,6 @@ pub fn unregister_open_with() -> Result<String, String> {
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\ufo-neo.exe",
             "/f",
         ]);
-        let clsid_key = format!(r"HKCU\Software\Classes\CLSID\{}", THUMB_CLSID);
-        let _ = run_reg(&["delete", &clsid_key, "/f"]);
-        for ext in THUMBNAIL_EXTS {
-            delete_hkcu_ext_thumb_if_owned(ext);
-        }
         refresh_windows_shell_icons();
         Ok("REMOVED FROM WINDOWS OPEN WITH".into())
     }
@@ -76,10 +201,6 @@ pub fn unregister_open_with() -> Result<String, String> {
         if icon.exists() {
             let _ = std::fs::remove_file(&icon);
         }
-        let thumb_entry = PathBuf::from(&home).join(".local/share/thumbnailers/ufo-neo.thumbnailer");
-        if thumb_entry.exists() {
-            let _ = std::fs::remove_file(&thumb_entry);
-        }
         let _ = std::process::Command::new("update-desktop-database")
             .arg(PathBuf::from(&home).join(".local/share/applications"))
             .status();
@@ -90,6 +211,18 @@ pub fn unregister_open_with() -> Result<String, String> {
     {
         Ok("UNREGISTERED (USE FINDER OPEN WITH ON MACOS)".into())
     }
+}
+
+#[cfg(target_os = "windows")]
+fn reg_key_exists(key: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("reg.exe")
+        .args(["query", key])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 #[cfg(target_os = "windows")]
@@ -133,8 +266,6 @@ fn delete_hkcu_ext_thumb_if_owned(ext: &str) {
 
 #[cfg(target_os = "windows")]
 fn refresh_windows_shell_icons() {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
     const SHCNF_IDLIST: u32 = 0x0000;
 
@@ -151,11 +282,6 @@ fn refresh_windows_shell_icons() {
     unsafe {
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, std::ptr::null(), std::ptr::null());
     }
-
-    let _ = std::process::Command::new("ie4uinit.exe")
-        .arg("-show")
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
 }
 
 #[allow(unused_variables)]
@@ -329,39 +455,9 @@ fn register_open_with_exe(exe: &std::path::Path) -> Result<String, String> {
             ]);
         }
 
-        // 5. Register UFO - Neo Explorer IThumbnailProvider COM DLL (ufo_neo_thumb.dll)
-        let mut thumb_registered = false;
-        if let Some(parent) = exe.parent() {
-            let dll_path = parent.join("ufo_neo_thumb.dll");
-            if dll_path.is_file() {
-                let dll_str = dll_path.display().to_string();
-                let clsid_key = format!(r"HKCU\Software\Classes\CLSID\{}", THUMB_CLSID);
-                let inproc_key = format!(r"{}\InprocServer32", clsid_key);
-                let _ = run_reg(&["add", &clsid_key, "/ve", "/t", "REG_SZ", "/d", "UFO - Neo Thumbnail Provider", "/f"]);
-                let _ = run_reg(&["add", &clsid_key, "/v", "DisableProcessIsolation", "/t", "REG_DWORD", "/d", "1", "/f"]);
-                let _ = run_reg(&["add", &inproc_key, "/ve", "/t", "REG_SZ", "/d", &dll_str, "/f"]);
-                let _ = run_reg(&["add", &inproc_key, "/v", "ThreadingModel", "/t", "REG_SZ", "/d", "Both", "/f"]);
-
-                let app_sh = format!(r"HKCU\Software\Classes\Applications\ufo-neo.exe\ShellEx\{}", ITHUMBNAILPROVIDER_IID);
-                let prog_sh = format!(r"HKCU\Software\Classes\UFONeo.File\ShellEx\{}", ITHUMBNAILPROVIDER_IID);
-                let _ = run_reg(&["add", &app_sh, "/ve", "/t", "REG_SZ", "/d", THUMB_CLSID, "/f"]);
-                let _ = run_reg(&["add", &prog_sh, "/ve", "/t", "REG_SZ", "/d", THUMB_CLSID, "/f"]);
-
-                // Remove any legacy global per-extension ShellEx overrides created by older versions
-                // so changing "Open with -> Always" to another app cleanly restores its thumbnails.
-                for ext in THUMBNAIL_EXTS {
-                    delete_hkcu_ext_thumb_if_owned(ext);
-                }
-                thumb_registered = true;
-            }
-        }
-
+        // OS thumbnail hooks are strictly OFF by default — Open With only.
         refresh_windows_shell_icons();
-        return Ok(if thumb_registered {
-            "REGISTERED IN WINDOWS EXPLORER OPEN WITH + THUMBNAILS".into()
-        } else {
-            "REGISTERED IN WINDOWS EXPLORER OPEN WITH (PLACE ufo_neo_thumb.dll NEXT TO EXE FOR THUMBNAILS)".into()
-        });
+        return Ok("REGISTERED IN WINDOWS OPEN WITH (OS THUMBNAILS UNTOUCHED)".into());
     }
 
     #[cfg(target_os = "linux")]
@@ -395,25 +491,7 @@ fn register_open_with_exe(exe: &std::path::Path) -> Result<String, String> {
             .arg(&apps_dir)
             .status();
 
-        // Install FreeDesktop .thumbnailer so Nautilus / Nemo / Thunar / Caja render UFO - Neo preview cards
-        let thumb_dir = PathBuf::from(&home).join(".local/share/thumbnailers");
-        let _ = std::fs::create_dir_all(&thumb_dir);
-        let thumb_content = format!(
-            "[Thumbnailer Entry]\n\
-             TryExec={exe}\n\
-             Exec=\"{exe}\" --thumbnail %i %o %s\n\
-             MimeType=model/gltf-binary;model/gltf+json;model/obj;model/stl;model/step;application/step;model/iges;model/vrml;model/x3d+xml;image/png;image/jpeg;image/webp;image/gif;image/svg+xml;image/avif;image/jxl;image/tiff;image/x-exr;image/vnd.radiance;image/vnd.adobe.photoshop;application/pdf;font/ttf;font/otf;application/zip;application/x-7z-compressed;text/plain;text/markdown;\n",
-            exe = exe.display()
-        );
-        let _ = std::fs::write(thumb_dir.join("ufo-neo.thumbnailer"), thumb_content);
-
-        // Clear failed thumbnail cache so Linux file managers regenerate previews immediately
-        let fail_cache = PathBuf::from(&home).join(".cache/thumbnails/fail");
-        if fail_cache.is_dir() {
-            let _ = std::fs::remove_dir_all(&fail_cache);
-        }
-
-        return Ok("REGISTERED IN LINUX OPEN WITH + THUMBNAILER".into());
+        return Ok("REGISTERED IN LINUX OPEN WITH (OS THUMBNAILS UNTOUCHED)".into());
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]

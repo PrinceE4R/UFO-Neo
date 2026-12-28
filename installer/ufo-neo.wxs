@@ -34,22 +34,6 @@
       DllEntry="WixShellExec"
       Impersonate="yes" />
 
-    <SetProperty
-      Id="WixQuietExecCmdLine"
-      Value='"[System64Folder]ie4uinit.exe" -show'
-      Before="RefreshShellIcons"
-      Sequence="execute" />
-    <CustomAction
-      Id="RefreshShellIcons"
-      BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
-      DllEntry="WixQuietExec"
-      Execute="immediate"
-      Return="ignore" />
-
-    <InstallExecuteSequence>
-      <Custom Action="RefreshShellIcons" After="InstallFinalize" Condition="NOT REMOVE" />
-    </InstallExecuteSequence>
-
     <UI Id="UfoNeo_InstallDir">
       <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
       <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
@@ -95,11 +79,11 @@
                  ShowCondition="WIX_UPGRADE_DETECTED" />
 
         <Control Id="Description" Type="Text" X="135" Y="80" Width="220" Height="110" Transparent="yes" NoPrefix="yes"
-                 Text="This wizard will install [ProductName] on your computer, add it to the Windows Open With menu, and register Explorer thumbnails for files associated with UFO Neo.&#13;&#10;&#13;&#10;Click Next to choose an installation folder and continue."
+                 Text="This wizard will install [ProductName] on your computer and add it to the Windows Open With menu.&#13;&#10;&#13;&#10;OS thumbnails are left completely untouched by default (strictly opt-in inside the app).&#13;&#10;&#13;&#10;Click Next to choose an installation folder and continue."
                  HideCondition="WIX_UPGRADE_DETECTED"
                  ShowCondition="NOT WIX_UPGRADE_DETECTED" />
         <Control Id="UpgradeDescription" Type="Text" X="135" Y="80" Width="220" Height="110" Transparent="yes" NoPrefix="yes"
-                 Text="An existing installation of [ProductName] was detected on this PC.&#13;&#10;&#13;&#10;Continuing will update / overwrite it with version $(var.ProductVersion) and refresh the Explorer thumbnail provider registration.&#13;&#10;&#13;&#10;Click Next to continue, or Cancel to abort."
+                 Text="An existing installation of [ProductName] was detected on this PC.&#13;&#10;&#13;&#10;Continuing will update / overwrite it with version $(var.ProductVersion) (Open With only; OS thumbnail hooks remain off by default).&#13;&#10;&#13;&#10;Click Next to continue, or Cancel to abort."
                  HideCondition="NOT WIX_UPGRADE_DETECTED"
                  ShowCondition="WIX_UPGRADE_DETECTED" />
       </Dialog>
@@ -171,48 +155,28 @@
           KeyPath="yes" />
       </Component>
 
-      <!-- Register COM IThumbnailProvider (ufo_neo_thumb.dll) & Open With integration machine-wide -->
+      <!-- Register Open With integration only (zero OS thumbnail hooks by default; opt-in toggle lives in-app) -->
       <Component Id="ShellIntegrationComponent" Guid="D1F4B2C9-5E8A-4D31-9B6F-8E2D1A4C5502">
-        <!-- COM CLSID -->
-        <RegistryKey Root="HKLM" Key="Software\Classes\CLSID\{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}">
-          <RegistryValue Type="string" Value="UFO - Neo Thumbnail Provider" KeyPath="yes" />
-          <RegistryValue Name="DisableProcessIsolation" Type="integer" Value="1" />
-          <RegistryKey Key="InprocServer32">
-            <RegistryValue Type="string" Value="[INSTALLFOLDER]ufo_neo_thumb.dll" />
-            <RegistryValue Name="ThreadingModel" Type="string" Value="Both" />
-          </RegistryKey>
-        </RegistryKey>
-
-        <!-- Approved Shell Extension -->
-        <RegistryValue
-          Root="HKLM"
-          Key="Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved"
-          Name="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}"
-          Type="string"
-          Value="UFO - Neo Thumbnail Provider" />
-
         <!-- App Paths -->
         <RegistryKey Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\ufo-neo.exe">
-          <RegistryValue Type="string" Value="[INSTALLFOLDER]ufo-neo.exe" />
+          <RegistryValue Type="string" Value="[INSTALLFOLDER]ufo-neo.exe" KeyPath="yes" />
           <RegistryValue Name="Path" Type="string" Value="[INSTALLFOLDER]" />
         </RegistryKey>
 
-        <!-- Applications\ufo-neo.exe (Open With menu + icon + thumbnail handler) -->
+        <!-- Applications\ufo-neo.exe (Open With menu + app icon, NO ShellEx thumbnail hook) -->
         <RegistryKey Root="HKLM" Key="Software\Classes\Applications\ufo-neo.exe">
           <RegistryValue Name="FriendlyAppName" Type="string" Value="Universal File Opener (UFO) - Neo" />
           <RegistryValue Key="DefaultIcon" Type="string" Value='"[INSTALLFOLDER]ufo-neo.exe",0' />
           <RegistryValue Key="shell\open" Name="FriendlyAppName" Type="string" Value="Universal File Opener (UFO) - Neo" />
           <RegistryValue Key="shell\open" Name="Icon" Type="string" Value='"[INSTALLFOLDER]ufo-neo.exe",0' />
           <RegistryValue Key="shell\open\command" Type="string" Value='"[INSTALLFOLDER]ufo-neo.exe" "%1"' />
-          <RegistryValue Key="ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
         </RegistryKey>
 
-        <!-- UFONeo.File ProgID -->
+        <!-- UFONeo.File ProgID (Open With / DefaultIcon only, NO ShellEx thumbnail hook) -->
         <RegistryKey Root="HKLM" Key="Software\Classes\UFONeo.File">
           <RegistryValue Type="string" Value="Universal File Opener (UFO) - Neo" />
           <RegistryValue Key="DefaultIcon" Type="string" Value='"[INSTALLFOLDER]ufo-neo.exe",0' />
           <RegistryValue Key="shell\open\command" Type="string" Value='"[INSTALLFOLDER]ufo-neo.exe" "%1"' />
-          <RegistryValue Key="ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" Type="string" Value="{7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}" />
         </RegistryKey>
 
         <!-- Universal Open With & Context Menu entry -->
@@ -222,9 +186,6 @@
           <RegistryValue Name="Icon" Type="string" Value='"[INSTALLFOLDER]ufo-neo.exe",0' />
           <RegistryValue Key="command" Type="string" Value='"[INSTALLFOLDER]ufo-neo.exe" "%1"' />
         </RegistryKey>
-
-        <!-- ShellEx is scoped strictly to Applications\ufo-neo.exe & UFONeo.File above so changing
-             "Open with -> Always" to another app immediately switches thumbnails away from UFO Neo. -->
       </Component>
     </ComponentGroup>
 

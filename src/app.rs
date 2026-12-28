@@ -80,6 +80,8 @@ pub struct UfoApp {
     recent_files: Vec<PathBuf>,
     instance_server: crate::ipc::InstanceServer,
     os_reg_status: Option<String>,
+    os_thumbs_enabled: bool,
+    os_thumb_warning_open: bool,
     theme_cfg: ThemeConfig,
     color_slot: ColorSlot,
     color_picker_open: bool,
@@ -135,6 +137,8 @@ impl UfoApp {
             recent_files: Vec::new(),
             instance_server,
             os_reg_status: None,
+            os_thumbs_enabled: crate::os_integration::is_os_thumbnails_enabled(),
+            os_thumb_warning_open: false,
             hex_input: color_to_hex(theme_cfg.active_major()),
             theme_cfg,
             color_slot: ColorSlot::Major,
@@ -1585,6 +1589,7 @@ impl eframe::App for UfoApp {
                                 tab.video_player.as_mut(),
                                 &self.recent_files,
                                 self.os_reg_status.as_deref(),
+                                self.os_thumbs_enabled,
                                 &p,
                             )
                         } else {
@@ -1604,6 +1609,7 @@ impl eframe::App for UfoApp {
                                 None,
                                 &self.recent_files,
                                 self.os_reg_status.as_deref(),
+                                self.os_thumbs_enabled,
                                 &p,
                             )
                         }
@@ -1624,6 +1630,7 @@ impl eframe::App for UfoApp {
                             None,
                             &self.recent_files,
                             self.os_reg_status.as_deref(),
+                            self.os_thumbs_enabled,
                             &p,
                         )
                     };
@@ -1635,12 +1642,27 @@ impl eframe::App for UfoApp {
                             Ok(msg) => format!("OK // {}", msg),
                             Err(e) => format!("ERR // {}", e),
                         });
+                        self.os_thumbs_enabled = crate::os_integration::is_os_thumbnails_enabled();
                     }
                     if sidebar_actions.unregister_open_with {
                         self.os_reg_status = Some(match crate::os_integration::unregister_open_with() {
                             Ok(msg) => format!("OK // {}", msg),
                             Err(e) => format!("ERR // {}", e),
                         });
+                        self.os_thumbs_enabled = crate::os_integration::is_os_thumbnails_enabled();
+                    }
+                    if sidebar_actions.toggle_os_thumbnails_request {
+                        if self.os_thumbs_enabled {
+                            self.os_reg_status =
+                                Some(match crate::os_integration::disable_os_thumbnails() {
+                                    Ok(msg) => format!("OK // {}", msg),
+                                    Err(e) => format!("ERR // {}", e),
+                                });
+                            self.os_thumbs_enabled =
+                                crate::os_integration::is_os_thumbnails_enabled();
+                        } else {
+                            self.os_thumb_warning_open = true;
+                        }
                     }
                 });
             sidebar_left_x = panel_resp.response.rect.left();
@@ -2536,7 +2558,160 @@ impl eframe::App for UfoApp {
         // 8. Frameless window edge/corner resizing (when not maximized/fullscreen)
         handle_frameless_resize(ctx);
 
-        // 9. Drag-and-drop hover overlay
+        // 9. Critical Warning modal for optional OS Explorer thumbnail hooks
+        if self.os_thumb_warning_open {
+            let screen = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("os_thumb_warning_scrim"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let (r, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                    ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(195));
+                });
+
+            let mut do_proceed = false;
+            let mut do_return = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+            egui::Window::new("os_thumb_warning_modal")
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .order(egui::Order::Tooltip)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .fixed_size(egui::Vec2::new(500.0, 0.0))
+                .frame(
+                    egui::Frame::new()
+                        .fill(p.bg_surface)
+                        .stroke(Stroke::new(2.0_f32, p.status_error))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::same(22)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(egui_phosphor::regular::WARNING)
+                                .size(24.0)
+                                .color(p.status_error),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new("CRITICAL WARNING // OS THUMBNAIL HOOKS")
+                                .font(crate::theme::display_font(17.0))
+                                .color(p.status_error),
+                        );
+                    });
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+
+                    ui.label(
+                        egui::RichText::new(
+                            "Enabling this switch registers an optional OS shell thumbnail extension \
+                             (Windows HKCU IThumbnailProvider running isolated in dllhost.exe, or a Linux \
+                             .thumbnailer entry) for file types opened with UFO Neo.",
+                        )
+                        .size(12.5)
+                        .color(p.text_primary),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "• In certain scenarios, custom shell thumbnail handlers may hang or crash \
+                             Windows Explorer / system UI, trigger black-screen shell restarts, slow down \
+                             large folders, or change how file icons and previews look across your system.\n\
+                             • This switch is strictly OFF by default. Leaving it OFF lets Open With -> Always \
+                             work normally while Windows, macOS, and Linux use their own default thumbnails.",
+                        )
+                        .size(12.0)
+                        .color(p.text_secondary),
+                    );
+                    ui.add_space(12.0);
+
+                    egui::Frame::new()
+                        .fill(p.bg_canvas)
+                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("HOW TO TURN OFF & CLEAR THUMBNAIL CACHE")
+                                    .monospace()
+                                    .size(10.5)
+                                    .strong()
+                                    .color(p.accent),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "1. Turn OFF: Flip 'EXPLORER THUMBNAILS' back to OFF on this landing panel, \
+                                     click the trash icon next to 'REGISTER OPEN WITH', or run:\n\
+                                     ufo-neo.exe --unregister-open-with\n\
+                                     2. Clear cache (Windows): Open Disk Cleanup -> check 'Thumbnails' -> OK \
+                                     (or restart Explorer after deleting %LocalAppData%\\Microsoft\\Windows\\Explorer\\thumbcache_*.db and iconcache_*.db).\n\
+                                     3. Clear cache (Linux): Delete ~/.cache/thumbnails/* and reopen your file manager.",
+                                )
+                                .monospace()
+                                .size(10.5)
+                                .color(p.text_primary),
+                            );
+                        });
+
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        let ret_btn = ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("  RETURN (KEEP OFF)  ")
+                                        .monospace()
+                                        .size(11.5)
+                                        .strong()
+                                        .color(p.text_primary),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::new(1.2_f32, p.border_strong))
+                                .corner_radius(CornerRadius::same(14))
+                                .min_size(Vec2::new(160.0, 32.0)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if ret_btn.clicked() {
+                            do_return = true;
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let ok_btn = ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("  PROCEED & ENABLE  ")
+                                            .monospace()
+                                            .size(11.5)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(p.status_error)
+                                    .corner_radius(CornerRadius::same(14))
+                                    .min_size(Vec2::new(170.0, 32.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if ok_btn.clicked() {
+                                do_proceed = true;
+                            }
+                        });
+                    });
+                });
+
+            if do_return {
+                self.os_thumb_warning_open = false;
+            } else if do_proceed {
+                self.os_thumb_warning_open = false;
+                self.os_reg_status = Some(match crate::os_integration::enable_os_thumbnails() {
+                    Ok(msg) => format!("OK // {}", msg),
+                    Err(e) => format!("ERR // {}", e),
+                });
+                self.os_thumbs_enabled = crate::os_integration::is_os_thumbnails_enabled();
+            }
+        }
+
+        // 10. Drag-and-drop hover overlay
         let is_hovering_file = ctx.input(|i| !i.raw.hovered_files.is_empty());
         if is_hovering_file {
             let screen = ctx.screen_rect();

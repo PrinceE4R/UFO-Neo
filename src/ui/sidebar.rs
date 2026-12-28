@@ -24,6 +24,7 @@ pub struct SidebarActions {
     pub open_recent: Option<PathBuf>,
     pub register_open_with: bool,
     pub unregister_open_with: bool,
+    pub toggle_os_thumbnails_request: bool,
 }
 
 /// Render the signature right-hand UFO-Neo Inspector panel (SYSTEM on Landing, METADATA on active file)
@@ -46,12 +47,14 @@ pub fn render_sidebar(
     active_video: Option<&mut VideoPlayer>,
     recent_files: &[PathBuf],
     os_reg_status: Option<&str>,
+    os_thumbs_enabled: bool,
     p: &Palette,
 ) -> SidebarActions {
     let mut actions = SidebarActions {
         open_recent: None,
         register_open_with: false,
         unregister_open_with: false,
+        toggle_os_thumbnails_request: false,
     };
 
     let full_rect = ui.available_rect_before_wrap();
@@ -198,7 +201,14 @@ pub fn render_sidebar(
                             render_metadata_fields(ui, meta, fmt, preview_lines, p);
                         }
                     } else {
-                        render_system_fields(ui, recent_files, os_reg_status, &mut actions, p);
+                        render_system_fields(
+                            ui,
+                            recent_files,
+                            os_reg_status,
+                            os_thumbs_enabled,
+                            &mut actions,
+                            p,
+                        );
                     }
                     ui.add_space(14.0);
                 });
@@ -284,6 +294,7 @@ fn render_system_fields(
     ui: &mut Ui,
     recent_files: &[PathBuf],
     os_reg_status: Option<&str>,
+    os_thumbs_enabled: bool,
     actions: &mut SidebarActions,
     p: &Palette,
 ) {
@@ -420,6 +431,73 @@ fn render_system_fields(
             actions.unregister_open_with = true;
         }
     });
+
+    ui.add_space(10.0);
+    // Optional OS Explorer thumbnail switch (strictly OFF by default — Open With works without it)
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("EXPLORER THUMBNAILS")
+                .size(10.0)
+                .color(p.sidebar_fg)
+                .strong(),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let sw_size = Vec2::new(42.0, 20.0);
+            let (sw_rect, sw_resp) = ui.allocate_exact_size(sw_size, Sense::click());
+            let sw_resp = sw_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if ui.is_rect_visible(sw_rect) {
+                let painter = ui.painter();
+                let r = CornerRadius::same(10);
+                if os_thumbs_enabled {
+                    painter.rect_filled(sw_rect, r, p.sidebar_fg);
+                } else {
+                    painter.rect_filled(sw_rect, r, Color32::TRANSPARENT);
+                    painter.rect_stroke(
+                        sw_rect,
+                        r,
+                        Stroke::new(1.5_f32, p.sidebar_fg),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let knob_x = if os_thumbs_enabled {
+                    sw_rect.right() - 10.0
+                } else {
+                    sw_rect.left() + 10.0
+                };
+                painter.circle_filled(
+                    Pos2::new(knob_x, sw_rect.center().y),
+                    6.0,
+                    if os_thumbs_enabled {
+                        p.sidebar_bg
+                    } else {
+                        p.sidebar_fg
+                    },
+                );
+            }
+            track_tooltip(
+                &sw_resp,
+                if os_thumbs_enabled {
+                    "DISABLE OS THUMBNAIL HOOKS (RESTORES OS DEFAULT THUMBNAILS)"
+                } else {
+                    "OPTIONAL: ENABLE OS THUMBNAIL HOOKS (SHOWS CRITICAL WARNING FIRST)"
+                },
+            );
+            if sw_resp.clicked() {
+                actions.toggle_os_thumbnails_request = true;
+            }
+        });
+    });
+    ui.label(
+        egui::RichText::new(if os_thumbs_enabled {
+            "ON (OPT-IN, ISOLATED) // CLICK TO TURN OFF"
+        } else {
+            "OFF BY DEFAULT // OS DEFAULT THUMBNAILS"
+        })
+        .monospace()
+        .size(9.5)
+        .color(p.sidebar_muted),
+    );
+
     if let Some(status) = os_reg_status {
         ui.add_space(6.0);
         ui.label(
