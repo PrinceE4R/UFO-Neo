@@ -34,7 +34,7 @@ This section contains the concise architectural specification, invariants, file 
 ├── Cargo.toml                        # Dependencies & crate metadata (v27.1.0)
 ├── build.rs                          # Windows icon embedding + optional OCCT C++ bridge build
 ├── native/occt_bridge.cpp            # Optional OpenCASCADE C++ helper bridge
-├── .github/workflows/release.yml     # Independent Win/Linux/macOS CI release pipeline
+├── .github/workflows/                # Independent Windows, Linux & macOS CI release workflows
 ├── index.html                        # GitHub Pages landing site (live GitHub Releases fetch)
 ├── assets/
 │   ├── Logo.svg / Logo.png           # Vector & raster app icon
@@ -117,4 +117,4 @@ cargo build --release
 # Run directly
 cargo run --release -- /path/to/any/file
 ```
-- **GitHub Actions (`.github/workflows/release.yml`)**: Triggered by tags matching `vXX.X`, `vXX.X-alpha`, `vXX.X-beta`, `vXX.X-pre`, or `vXX.X-rcX` (or manual `workflow_dispatch`). Builds Windows, Linux, and macOS in parallel with `fail-fast: false` so each OS uploads its release asset independently even if another platform fails.
+- **GitHub Actions (`.github/workflows/release-{windows,linux,macos}.yml`)**: Triggered by tags matching `vXX.X`, `vXX.X-alpha`, `vXX.X-beta`, `vXX.X-pre`, or `vXX.X-rcX` (or manual `workflow_dispatch`). Windows, Linux, and macOS run as completely separate workflows so each OS can build, time out, be re-run, and upload its release assets independently.
