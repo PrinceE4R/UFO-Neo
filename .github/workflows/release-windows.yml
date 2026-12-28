@@ -1,4 +1,4 @@
-name: Release Build (Windows, Linux, macOS)
+name: Release Build - Windows (x86_64)
 
 on:
   push:
@@ -22,97 +22,32 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  validate-tag:
-    name: Validate Tag & Release Metadata
-    runs-on: ubuntu-latest
-    outputs:
-      tag: ${{ steps.meta.outputs.tag }}
-      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
-      valid: ${{ steps.meta.outputs.valid }}
+  build-windows:
+    name: Build & Release Windows (x86_64)
+    runs-on: windows-latest
+    timeout-minutes: 60
+
     steps:
       - name: Parse and validate release tag
-        id: meta
-        shell: bash
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
-
-          # Matches: vXX.X, vXX.X-alpha, vXX.X-beta, vXX.X-pre, vXX.X-rcX (and optional numeric suffixes)
-          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?(-(alpha|beta|pre)[0-9]*|-rc[0-9]+)?$ ]]; then
-            echo "valid=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::error::Tag '$TAG' does not match supported release patterns (vXX.X, vXX.X-alpha, vXX.X-beta, vXX.X-pre, vXX.X-rcX)."
+          $tag = if ($env:EVENT_NAME -eq "workflow_dispatch") { $env:INPUT_TAG } else { $env:GITHUB_REF_NAME }
+          if ($tag -notmatch '^v\d+\.\d+(\.\d+)?(-(alpha|beta|pre)\d*|-rc\d+)?$') {
+            Write-Host "::error::Tag '$tag' does not match supported release patterns (vXX.X, vXX.X-alpha, vXX.X-beta, vXX.X-pre, vXX.X-rcX)."
             exit 1
-          fi
+          }
+          $isPre = if ($tag -match '-(alpha|beta|pre|rc)') { "true" } else { "false" }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "IS_PRERELEASE=$isPre" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Validated tag: $tag (prerelease=$isPre)"
 
-          if [[ "$TAG" =~ -(alpha|beta|pre|rc) ]]; then
-            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
-          fi
-
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "Validated tag: $TAG"
-
-  build-and-release:
-    name: Build & Release (${{ matrix.label }})
-    needs: validate-tag
-    if: needs.validate-tag.outputs.valid == 'true'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: Windows (x86_64)
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-            bin_name: ufo-neo.exe
-            archive_ext: zip
-            platform_slug: windows-x86_64
-          - label: Linux (x86_64)
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            bin_name: ufo-neo
-            archive_ext: tar.gz
-            platform_slug: linux-x86_64
-          - label: macOS (arm64)
-            os: macos-latest
-            target: aarch64-apple-darwin
-            bin_name: ufo-neo
-            archive_ext: tar.gz
-            platform_slug: macos-arm64
-
-    steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install Linux system & OpenCASCADE dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            libgtk-3-dev \
-            libasound2-dev \
-            libxkbcommon-dev \
-            libwayland-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libvulkan-dev \
-            libssl-dev \
-            libocct-data-exchange-dev \
-            libocct-modeling-algorithms-dev \
-            libocct-foundation-dev
-
-      - name: Install macOS OpenCASCADE (OCCT)
-        if: runner.os == 'macOS'
-        run: brew install opencascade
-
       - name: Install Windows OpenCASCADE (OCCT via micromamba)
-        if: runner.os == 'Windows'
         uses: mamba-org/setup-micromamba@v3
         with:
           environment-name: occt-env
@@ -121,7 +56,6 @@ jobs:
             occt
 
       - name: Configure Windows OCCT environment paths
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $root = "$env:MAMBA_ROOT_PREFIX\envs\occt-env\Library"
@@ -135,30 +69,29 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: x86_64-pc-windows-msvc
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.platform_slug }}
+          key: windows-x86_64
 
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --target x86_64-pc-windows-msvc
 
       - name: Package Windows archive (.zip + OCCT DLLs)
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $tag = "${{ needs.validate-tag.outputs.tag }}"
-          $zipAsset = "ufo-neo-$tag-${{ matrix.platform_slug }}.zip"
+          $tag = $env:RELEASE_TAG
+          $zipAsset = "ufo-neo-$tag-windows-x86_64.zip"
           $stage = "release-stage"
           $msiDeps = "msi-deps"
           Remove-Item -Recurse -Force $stage, $msiDeps -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $stage, $msiDeps | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" -Destination "$stage/"
-          if (Test-Path "target/${{ matrix.target }}/release/ufo_neo_thumb.dll") {
-            Copy-Item "target/${{ matrix.target }}/release/ufo_neo_thumb.dll" -Destination "$stage/" -Force
-            Copy-Item "target/${{ matrix.target }}/release/ufo_neo_thumb.dll" -Destination "$msiDeps/" -Force
+          Copy-Item "target/x86_64-pc-windows-msvc/release/ufo-neo.exe" -Destination "$stage/"
+          if (Test-Path "target/x86_64-pc-windows-msvc/release/ufo_neo_thumb.dll") {
+            Copy-Item "target/x86_64-pc-windows-msvc/release/ufo_neo_thumb.dll" -Destination "$stage/" -Force
+            Copy-Item "target/x86_64-pc-windows-msvc/release/ufo_neo_thumb.dll" -Destination "$msiDeps/" -Force
           }
 
           # Recursively collect all required non-system runtime DLLs (OCCT + transitive deps like FreeImage, freetype, tbb, etc.)
@@ -186,7 +119,7 @@ jobs:
           $visited = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
           $copied = [System.Collections.Generic.List[string]]::new()
           $queue = [System.Collections.Generic.Queue[string]]::new()
-          $queue.Enqueue((Resolve-Path "$stage/${{ matrix.bin_name }}").Path)
+          $queue.Enqueue((Resolve-Path "$stage/ufo-neo.exe").Path)
 
           while ($queue.Count -gt 0) {
             $current = $queue.Dequeue()
@@ -235,14 +168,13 @@ jobs:
             Copy-Item "LICENSE" -Destination "$msiDeps/"
           }
           Compress-Archive -Path "$stage/*" -DestinationPath $zipAsset -Force
-          echo "WIN_ZIP_ASSET=$zipAsset" >> $env:GITHUB_ENV
+          "WIN_ZIP_ASSET=$zipAsset" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Build Windows MSI installer (.msi setup)
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $tag = "${{ needs.validate-tag.outputs.tag }}"
-          $msiAsset = "ufo-neo-$tag-${{ matrix.platform_slug }}-setup.msi"
+          $tag = $env:RELEASE_TAG
+          $msiAsset = "ufo-neo-$tag-windows-x86_64-setup.msi"
 
           $verCore = ($tag -replace '^v', '') -replace '-.*$', ''
           $parts = $verCore.Split('.')
@@ -259,13 +191,13 @@ jobs:
           wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
           if ($LASTEXITCODE -ne 0) { throw "Failed to add WiX v5 extensions" }
 
-          $iconFile = Get-ChildItem "target/${{ matrix.target }}/release/build" -Recurse -Filter "ufo-neo.ico" -ErrorAction SilentlyContinue |
+          $iconFile = Get-ChildItem "target/x86_64-pc-windows-msvc/release/build" -Recurse -Filter "ufo-neo.ico" -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1
           if (-not $iconFile) {
-            throw "Generated ufo-neo.ico not found under target/${{ matrix.target }}/release/build."
+            throw "Generated ufo-neo.ico not found under target/x86_64-pc-windows-msvc/release/build."
           }
 
-          $exePath = (Resolve-Path "release-stage/${{ matrix.bin_name }}").Path
+          $exePath = (Resolve-Path "release-stage/ufo-neo.exe").Path
           $depsDir = (Resolve-Path "msi-deps").Path
 
           wix build "installer/ufo-neo.wxs" -arch x64 `
@@ -277,50 +209,60 @@ jobs:
             -out $msiAsset
           if ($LASTEXITCODE -ne 0) { throw "wix build failed with exit code $LASTEXITCODE" }
 
-          echo "WIN_MSI_ASSET=$msiAsset" >> $env:GITHUB_ENV
+          "WIN_MSI_ASSET=$msiAsset" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Build standalone Windows executable (.exe)
-        if: runner.os == 'Windows'
         shell: pwsh
         env:
           UFO_DISABLE_OCCT: "1"
         run: |
-          $tag = "${{ needs.validate-tag.outputs.tag }}"
-          $exeAsset = "ufo-neo-$tag-${{ matrix.platform_slug }}.exe"
-          cargo build --release --target ${{ matrix.target }}
+          $tag = $env:RELEASE_TAG
+          $exeAsset = "ufo-neo-$tag-windows-x86_64.exe"
+          cargo build --release --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { throw "Standalone cargo build failed with exit code $LASTEXITCODE" }
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" -Destination $exeAsset -Force
-          @"
-          ASSET_FILES<<EOF
-          $env:WIN_ZIP_ASSET
-          $env:WIN_MSI_ASSET
-          $exeAsset
-          EOF
-          "@ | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Copy-Item "target/x86_64-pc-windows-msvc/release/ufo-neo.exe" -Destination $exeAsset -Force
+          "WIN_EXE_ASSET=$exeAsset" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Package Unix archive (.tar.gz)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          TAG="${{ needs.validate-tag.outputs.tag }}"
-          ASSET="ufo-neo-${TAG}-${{ matrix.platform_slug }}.tar.gz"
-          STAGE="release-stage"
-          mkdir -p "$STAGE"
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$STAGE/"
-          chmod +x "$STAGE/${{ matrix.bin_name }}"
-          [ -f README.md ] && cp README.md "$STAGE/" || true
-          [ -f LICENSE ] && cp LICENSE "$STAGE/" || true
-          tar -czf "$ASSET" -C "$STAGE" .
-          echo "ASSET_FILES=$ASSET" >> "$GITHUB_ENV"
-
-      - name: Upload asset to GitHub Release (independent per OS)
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ needs.validate-tag.outputs.tag }}
-          name: UFO Neo ${{ needs.validate-tag.outputs.tag }}
-          prerelease: ${{ needs.validate-tag.outputs.is_prerelease == 'true' }}
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          files: ${{ env.ASSET_FILES }}
+      - name: Upload Windows assets to GitHub Release
+        shell: pwsh
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $files = @($env:WIN_ZIP_ASSET, $env:WIN_MSI_ASSET, $env:WIN_EXE_ASSET)
+          foreach ($f in $files) {
+            if (-not $f -or -not (Test-Path $f)) {
+              throw "Expected release asset missing: $f"
+            }
+          }
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            $createArgs = @("release", "create", $tag, "--title", "UFO Neo $tag", "--generate-notes")
+            if ($env:IS_PRERELEASE -eq "true") { $createArgs += "--prerelease" }
+            if ($env:EVENT_NAME -eq "workflow_dispatch") { $createArgs += @("--target", $env:TARGET_SHA) }
+            gh @createArgs
+            if ($LASTEXITCODE -ne 0) {
+              # Another OS workflow may have created the release concurrently; verify it exists now.
+              gh release view $tag *> $null
+              if ($LASTEXITCODE -ne 0) {
+                throw "Failed to create or locate GitHub release $tag"
+              }
+            }
+          }
+
+          $uploaded = $false
+          for ($i = 1; $i -le 3; $i++) {
+            gh release upload $tag @files --clobber
+            if ($LASTEXITCODE -eq 0) {
+              $uploaded = $true
+              break
+            }
+            Write-Warning "gh release upload attempt $i failed (exit $LASTEXITCODE); retrying in 5s..."
+            Start-Sleep -Seconds 5
+          }
+          if (-not $uploaded) {
+            throw "Failed to upload Windows release assets to $tag after 3 attempts"
+          }
