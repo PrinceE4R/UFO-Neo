@@ -3792,11 +3792,23 @@ fn decode_dxf(bytes: &[u8]) -> Result<LoadedModel3D, String> {
     let mut tri_col = Vec::new();
     let mut tri_idx = Vec::new();
 
+    // CADCraft `choose_origin` precision pattern: latch first finite world coordinate in f64
+    // and rebase all vertices in f64 before casting to f32 so large GIS/survey DXFs never jitter.
+    const MAX_DXF_ENTITIES: usize = 250_000;
+    let mut world_origin: Option<[f64; 3]> = None;
+    let mut rebase_pt = |x: f64, y: f64, z: f64| -> [f32; 3] {
+        let fx = if x.is_finite() { x } else { 0.0 };
+        let fy = if y.is_finite() { y } else { 0.0 };
+        let fz = if z.is_finite() { z } else { 0.0 };
+        let o = *world_origin.get_or_insert([fx, fy, fz]);
+        [(fx - o[0]) as f32, (fy - o[1]) as f32, (fz - o[2]) as f32]
+    };
+
     let mut in_entities = false;
     let mut entity_count = 0usize;
     let mut idx = 0usize;
 
-    while idx < pairs.len() {
+    while idx < pairs.len() && entity_count < MAX_DXF_ENTITIES {
         let (code, val) = pairs[idx];
         if code == 2 && val == "ENTITIES" {
             in_entities = true;
@@ -3822,48 +3834,49 @@ fn decode_dxf(bytes: &[u8]) -> Result<LoadedModel3D, String> {
                 .and_then(|(_, v)| v.parse::<i32>().ok())
                 .unwrap_or(7);
             let col = dxf_aci_color(aci);
-            let get_f = |c_target: i32| -> f32 {
+            let get_f64 = |c_target: i32| -> f64 {
                 props
                     .iter()
                     .find(|(c, _)| *c == c_target)
-                    .and_then(|(_, v)| v.parse::<f32>().ok())
+                    .and_then(|(_, v)| v.parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
                     .unwrap_or(0.0)
             };
 
             match etype {
                 "LINE" => {
                     entity_count += 1;
-                    let p0 = [get_f(10), get_f(20), get_f(30)];
-                    let p1 = [get_f(11), get_f(21), get_f(31)];
+                    let p0 = rebase_pt(get_f64(10), get_f64(20), get_f64(30));
+                    let p1 = rebase_pt(get_f64(11), get_f64(21), get_f64(31));
                     push_polyline_edges(&[p0, p1], col, &mut edge_pos, &mut edge_col, &mut edge_idx);
                 }
                 "CIRCLE" => {
                     entity_count += 1;
-                    let (cx, cy, cz) = (get_f(10), get_f(20), get_f(30));
-                    let r = get_f(40);
+                    let (cx, cy, cz) = (get_f64(10), get_f64(20), get_f64(30));
+                    let r = get_f64(40);
                     let segs = 36;
                     let mut pts = Vec::with_capacity(segs + 1);
                     for k in 0..=segs {
-                        let a = (k as f32 / segs as f32) * std::f32::consts::TAU;
-                        pts.push([cx + r * a.cos(), cy + r * a.sin(), cz]);
+                        let a = (k as f64 / segs as f64) * std::f64::consts::TAU;
+                        pts.push(rebase_pt(cx + r * a.cos(), cy + r * a.sin(), cz));
                     }
                     push_polyline_edges(&pts, col, &mut edge_pos, &mut edge_col, &mut edge_idx);
                 }
                 "ARC" => {
                     entity_count += 1;
-                    let (cx, cy, cz) = (get_f(10), get_f(20), get_f(30));
-                    let r = get_f(40);
-                    let a0 = get_f(50).to_radians();
-                    let a1 = get_f(51).to_radians();
+                    let (cx, cy, cz) = (get_f64(10), get_f64(20), get_f64(30));
+                    let r = get_f64(40);
+                    let a0 = get_f64(50).to_radians();
+                    let a1 = get_f64(51).to_radians();
                     let mut sweep = a1 - a0;
                     if sweep <= 0.0 {
-                        sweep += std::f32::consts::TAU;
+                        sweep += std::f64::consts::TAU;
                     }
                     let segs = ((sweep / 0.18).ceil() as usize).clamp(4, 36);
                     let mut pts = Vec::with_capacity(segs + 1);
                     for k in 0..=segs {
-                        let a = a0 + sweep * (k as f32 / segs as f32);
-                        pts.push([cx + r * a.cos(), cy + r * a.sin(), cz]);
+                        let a = a0 + sweep * (k as f64 / segs as f64);
+                        pts.push(rebase_pt(cx + r * a.cos(), cy + r * a.sin(), cz));
                     }
                     push_polyline_edges(&pts, col, &mut edge_pos, &mut edge_col, &mut edge_idx);
                 }
@@ -3876,15 +3889,15 @@ fn decode_dxf(bytes: &[u8]) -> Result<LoadedModel3D, String> {
                         .unwrap_or(0)
                         & 1
                         != 0;
-                    let elev = get_f(38);
+                    let elev = get_f64(38);
                     let mut pts = Vec::new();
-                    let mut cur_x: Option<f32> = None;
+                    let mut cur_x: Option<f64> = None;
                     for &(c, v) in &props {
                         if c == 10 {
-                            cur_x = v.parse::<f32>().ok();
+                            cur_x = v.parse::<f64>().ok();
                         } else if c == 20 {
-                            if let (Some(x), Ok(y)) = (cur_x.take(), v.parse::<f32>()) {
-                                pts.push([x, y, elev]);
+                            if let (Some(x), Ok(y)) = (cur_x.take(), v.parse::<f64>()) {
+                                pts.push(rebase_pt(x, y, elev));
                             }
                         }
                     }
@@ -3896,16 +3909,16 @@ fn decode_dxf(bytes: &[u8]) -> Result<LoadedModel3D, String> {
                 "SPLINE" => {
                     entity_count += 1;
                     let mut cps = Vec::new();
-                    let mut x = None;
-                    let mut y = None;
+                    let mut x: Option<f64> = None;
+                    let mut y: Option<f64> = None;
                     for &(c, v) in &props {
                         if c == 10 {
-                            x = v.parse::<f32>().ok();
+                            x = v.parse::<f64>().ok();
                         } else if c == 20 {
-                            y = v.parse::<f32>().ok();
+                            y = v.parse::<f64>().ok();
                         } else if c == 30 {
-                            if let (Some(xv), Some(yv), Ok(zv)) = (x.take(), y.take(), v.parse::<f32>()) {
-                                cps.push([xv, yv, zv]);
+                            if let (Some(xv), Some(yv), Ok(zv)) = (x.take(), y.take(), v.parse::<f64>()) {
+                                cps.push(rebase_pt(xv, yv, zv));
                             }
                         }
                     }
@@ -3916,10 +3929,10 @@ fn decode_dxf(bytes: &[u8]) -> Result<LoadedModel3D, String> {
                 }
                 "3DFACE" | "SOLID" => {
                     entity_count += 1;
-                    let p0 = [get_f(10), get_f(20), get_f(30)];
-                    let p1 = [get_f(11), get_f(21), get_f(31)];
-                    let p2 = [get_f(12), get_f(22), get_f(32)];
-                    let p3 = [get_f(13), get_f(23), get_f(33)];
+                    let p0 = rebase_pt(get_f64(10), get_f64(20), get_f64(30));
+                    let p1 = rebase_pt(get_f64(11), get_f64(21), get_f64(31));
+                    let p2 = rebase_pt(get_f64(12), get_f64(22), get_f64(32));
+                    let p3 = rebase_pt(get_f64(13), get_f64(23), get_f64(33));
                     let base = tri_pos.len() as u32;
                     tri_pos.extend_from_slice(&[p0, p1, p2, p3]);
                     tri_col.extend_from_slice(&[col, col, col, col]);

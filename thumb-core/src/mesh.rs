@@ -18,7 +18,7 @@ pub struct ThumbMesh {
 }
 
 impl ThumbMesh {
-    fn new(base_color: [f32; 3]) -> Self {
+    pub(crate) fn new(base_color: [f32; 3]) -> Self {
         Self {
             positions: Vec::new(),
             indices: Vec::new(),
@@ -28,6 +28,625 @@ impl ThumbMesh {
     }
 }
 
+/// Bounded pure-Rust Binary FBX (v7100-7700) + ASCII FBX extractor with full
+/// Objects UID table, Connections hierarchy, Model TRS/Pre/Post/Pivot/Geometric transforms,
+/// GlobalSettings Z-up correction, and Material diffuse colors so unopened Explorer thumbnails
+/// match UFO-Neo's in-app FBX viewer.
+fn parse_fbx_thumb(bytes: &[u8]) -> Option<ThumbMesh> {
+    use std::collections::{HashMap, HashSet};
+
+    const MAX_FBX_DEPTH: usize = 32;
+    const MAT4_ID: [[f32; 4]; 4] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+
+    enum P {
+        F(f64),
+        I(i64),
+        S(String),
+        FArr(Vec<f64>),
+        IArr(Vec<i32>),
+    }
+    impl P {
+        fn as_i64(&self) -> Option<i64> {
+            match *self {
+                Self::I(v) => Some(v),
+                Self::F(v) if v.is_finite() => Some(v as i64),
+                _ => None,
+            }
+        }
+        fn as_f64(&self) -> Option<f64> {
+            match *self {
+                Self::F(v) if v.is_finite() => Some(v),
+                Self::I(v) => Some(v as f64),
+                _ => None,
+            }
+        }
+        fn as_str(&self) -> Option<&str> {
+            match self {
+                Self::S(s) => Some(s.as_str()),
+                _ => None,
+            }
+        }
+    }
+    struct N {
+        name: String,
+        props: Vec<P>,
+        children: Vec<N>,
+    }
+    impl N {
+        fn child(&self, k: &str) -> Option<&N> {
+            self.children.iter().find(|c| c.name == k)
+        }
+    }
+
+    fn mmul(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+        let mut o = [[0.0f32; 4]; 4];
+        for c in 0..4 {
+            for r in 0..4 {
+                o[c][r] = a[0][r] * b[c][0] + a[1][r] * b[c][1] + a[2][r] * b[c][2] + a[3][r] * b[c][3];
+            }
+        }
+        o
+    }
+    fn mpt(m: &[[f32; 4]; 4], p: [f32; 3]) -> [f32; 3] {
+        [
+            m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
+            m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
+            m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
+        ]
+    }
+    fn mtr(t: [f64; 3]) -> [[f32; 4]; 4] {
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [t[0] as f32, t[1] as f32, t[2] as f32, 1.0],
+        ]
+    }
+    fn msc(s: [f64; 3]) -> [[f32; 4]; 4] {
+        [
+            [s[0] as f32, 0.0, 0.0, 0.0],
+            [0.0, s[1] as f32, 0.0, 0.0],
+            [0.0, 0.0, s[2] as f32, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+    }
+    fn meul(deg: [f64; 3], order: i32) -> [[f32; 4]; 4] {
+        let (sx, cx) = (deg[0] as f32).to_radians().sin_cos();
+        let (sy, cy) = (deg[1] as f32).to_radians().sin_cos();
+        let (sz, cz) = (deg[2] as f32).to_radians().sin_cos();
+        let mx = [[1.0, 0.0, 0.0, 0.0], [0.0, cx, sx, 0.0], [0.0, -sx, cx, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let my = [[cy, 0.0, -sy, 0.0], [0.0, 1.0, 0.0, 0.0], [sy, 0.0, cy, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let mz = [[cz, sz, 0.0, 0.0], [-sz, cz, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        match order {
+            1 => mmul(my, mmul(mz, mx)),
+            2 => mmul(mx, mmul(mz, my)),
+            3 => mmul(mz, mmul(mx, my)),
+            4 => mmul(my, mmul(mx, mz)),
+            5 => mmul(mx, mmul(my, mz)),
+            _ => mmul(mz, mmul(my, mx)),
+        }
+    }
+    fn props_map(node: &N) -> HashMap<String, Vec<f64>> {
+        let mut map = HashMap::new();
+        for pn in node.children.iter().filter(|c| c.name == "Properties70" || c.name == "Properties60") {
+            let start = if pn.name == "Properties70" { 4 } else { 3 };
+            for p in pn.children.iter().filter(|c| c.name == "P") {
+                let Some(k) = p.props.first().and_then(P::as_str) else { continue };
+                if start < p.props.len() {
+                    let vals: Vec<f64> = p.props[start..].iter().filter_map(P::as_f64).collect();
+                    if !vals.is_empty() {
+                        map.insert(k.to_string(), vals);
+                    }
+                }
+            }
+        }
+        map
+    }
+    fn v3(map: &HashMap<String, Vec<f64>>, k: &str, def: [f64; 3]) -> [f64; 3] {
+        match map.get(k) {
+            Some(v) if v.len() >= 3 => [v[0], v[1], v[2]],
+            _ => def,
+        }
+    }
+
+    fn parse_bin(bytes: &[u8], cur: &mut usize, limit: usize, is_64: bool, depth: usize) -> Vec<N> {
+        let mut out = Vec::new();
+        if depth >= MAX_FBX_DEPTH {
+            return out;
+        }
+        let hdr = if is_64 { 25 } else { 13 };
+        while *cur + hdr <= limit {
+            let (e, np, pl, nl) = if is_64 {
+                let e = u64::from_le_bytes([bytes[*cur], bytes[*cur+1], bytes[*cur+2], bytes[*cur+3], bytes[*cur+4], bytes[*cur+5], bytes[*cur+6], bytes[*cur+7]]) as usize;
+                let np = u64::from_le_bytes([bytes[*cur+8], bytes[*cur+9], bytes[*cur+10], bytes[*cur+11], bytes[*cur+12], bytes[*cur+13], bytes[*cur+14], bytes[*cur+15]]) as usize;
+                let pl = u64::from_le_bytes([bytes[*cur+16], bytes[*cur+17], bytes[*cur+18], bytes[*cur+19], bytes[*cur+20], bytes[*cur+21], bytes[*cur+22], bytes[*cur+23]]) as usize;
+                let nl = bytes[*cur+24] as usize;
+                *cur += 25;
+                (e, np, pl, nl)
+            } else {
+                let e = u32::from_le_bytes([bytes[*cur], bytes[*cur+1], bytes[*cur+2], bytes[*cur+3]]) as usize;
+                let np = u32::from_le_bytes([bytes[*cur+4], bytes[*cur+5], bytes[*cur+6], bytes[*cur+7]]) as usize;
+                let pl = u32::from_le_bytes([bytes[*cur+8], bytes[*cur+9], bytes[*cur+10], bytes[*cur+11]]) as usize;
+                let nl = bytes[*cur+12] as usize;
+                *cur += 13;
+                (e, np, pl, nl)
+            };
+            if e == 0 || *cur + nl > limit || e > limit || e < *cur + nl {
+                break;
+            }
+            let name = String::from_utf8_lossy(&bytes[*cur..*cur + nl]).into_owned();
+            *cur += nl;
+            let pe = (*cur + pl).min(e);
+            let mut props = Vec::with_capacity(np.min(32));
+            let mut pc = *cur;
+            for _ in 0..np {
+                if pc >= pe {
+                    break;
+                }
+                let ty = bytes[pc];
+                pc += 1;
+                match ty {
+                    b'Y' if pc + 2 <= pe => {
+                        props.push(P::I(i16::from_le_bytes([bytes[pc], bytes[pc+1]]) as i64));
+                        pc += 2;
+                    }
+                    b'C' if pc + 1 <= pe => {
+                        props.push(P::I(bytes[pc] as i64));
+                        pc += 1;
+                    }
+                    b'I' if pc + 4 <= pe => {
+                        props.push(P::I(i32::from_le_bytes([bytes[pc], bytes[pc+1], bytes[pc+2], bytes[pc+3]]) as i64));
+                        pc += 4;
+                    }
+                    b'F' if pc + 4 <= pe => {
+                        props.push(P::F(f32::from_le_bytes([bytes[pc], bytes[pc+1], bytes[pc+2], bytes[pc+3]]) as f64));
+                        pc += 4;
+                    }
+                    b'D' if pc + 8 <= pe => {
+                        props.push(P::F(f64::from_le_bytes([bytes[pc], bytes[pc+1], bytes[pc+2], bytes[pc+3], bytes[pc+4], bytes[pc+5], bytes[pc+6], bytes[pc+7]])));
+                        pc += 8;
+                    }
+                    b'L' if pc + 8 <= pe => {
+                        props.push(P::I(i64::from_le_bytes([bytes[pc], bytes[pc+1], bytes[pc+2], bytes[pc+3], bytes[pc+4], bytes[pc+5], bytes[pc+6], bytes[pc+7]])));
+                        pc += 8;
+                    }
+                    b'S' if pc + 4 <= pe => {
+                        let sl = u32::from_le_bytes([bytes[pc], bytes[pc+1], bytes[pc+2], bytes[pc+3]]) as usize;
+                        pc += 4;
+                        if pc + sl > pe { break; }
+                        if name == "C" || name == "P" || name == "MappingInformationType" || name == "ReferenceInformationType" {
+                            props.push(P::S(String::from_utf8_lossy(&bytes[pc..pc + sl]).into_owned()));
+                        } else {
+                            props.push(P::S(String::new()));
+                        }
+                        pc += sl;
+                    }
+                    b'R' if pc + 4 <= pe => {
+                        let sl = u32::from_le_bytes([bytes[pc], bytes[pc+1], bytes[pc+2], bytes[pc+3]]) as usize;
+                        pc += 4;
+                        if pc + sl > pe { break; }
+                        pc += sl;
+                    }
+                    b'f' | b'd' | b'i' | b'l' | b'b' | b'c' if pc + 12 <= pe => {
+                        let len = u32::from_le_bytes([bytes[pc], bytes[pc+1], bytes[pc+2], bytes[pc+3]]) as usize;
+                        let enc = u32::from_le_bytes([bytes[pc+4], bytes[pc+5], bytes[pc+6], bytes[pc+7]]);
+                        let cl = u32::from_le_bytes([bytes[pc+8], bytes[pc+9], bytes[pc+10], bytes[pc+11]]) as usize;
+                        pc += 12;
+                        if pc + cl > pe { break; }
+                        let slice = &bytes[pc..pc + cl];
+                        pc += cl;
+                        // Only inflate arrays inside Geometry nodes to stay tiny and fast.
+                        if matches!(name.as_str(), "Vertices" | "PolygonVertexIndex" | "Materials") {
+                            let raw = if enc == 1 {
+                                let mut dec = flate2::read::ZlibDecoder::new(slice).take(MAX_BIN_BYTES as u64);
+                                let mut b = Vec::new();
+                                if dec.read_to_end(&mut b).is_err() { break; }
+                                b
+                            } else {
+                                if slice.len() > MAX_BIN_BYTES { break; }
+                                slice.to_vec()
+                            };
+                            match ty {
+                                b'd' => props.push(P::FArr(raw.chunks_exact(8).take(len.min(MAX_VERTS * 3)).map(|c| f64::from_le_bytes([c[0],c[1],c[2],c[3],c[4],c[5],c[6],c[7]])).collect())),
+                                b'f' => props.push(P::FArr(raw.chunks_exact(4).take(len.min(MAX_VERTS * 3)).map(|c| f32::from_le_bytes([c[0],c[1],c[2],c[3]]) as f64).collect())),
+                                b'i' => props.push(P::IArr(raw.chunks_exact(4).take(len.min(MAX_TRIS * 4)).map(|c| i32::from_le_bytes([c[0],c[1],c[2],c[3]])).collect())),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            *cur = pe;
+            let want_children = matches!(
+                name.as_str(),
+                "GlobalSettings" | "Objects" | "Connections" | "Geometry" | "Model" | "Material" | "Properties70" | "Properties60" | "LayerElementMaterial"
+            );
+            let children = if want_children && *cur + hdr <= e {
+                parse_bin(bytes, cur, e, is_64, depth + 1)
+            } else {
+                Vec::new()
+            };
+            out.push(N { name, props, children });
+            *cur = e;
+        }
+        out
+    }
+
+    fn parse_ascii_block(b: &[u8], i: &mut usize, in_brace: bool, depth: usize) -> Vec<N> {
+        let mut out = Vec::new();
+        if depth >= MAX_FBX_DEPTH { return out; }
+        let skip = |b: &[u8], i: &mut usize| {
+            while *i < b.len() {
+                match b[*i] {
+                    b' ' | b'\t' | b'\r' | b'\n' => *i += 1,
+                    b';' => { while *i < b.len() && b[*i] != b'\n' { *i += 1; } }
+                    _ => break,
+                }
+            }
+        };
+        while *i < b.len() {
+            skip(b, i);
+            if *i >= b.len() { break; }
+            if b[*i] == b'}' { if in_brace { *i += 1; } break; }
+            let n0 = *i;
+            while *i < b.len() && !matches!(b[*i], b':' | b'{' | b'}' | b'\r' | b'\n' | b' ' | b'\t') { *i += 1; }
+            let name = String::from_utf8_lossy(&b[n0..*i]).trim().to_string();
+            if name.is_empty() { *i += 1; continue; }
+            skip(b, i);
+            if *i < b.len() && b[*i] == b':' { *i += 1; }
+            let mut props = Vec::new();
+            let mut children = Vec::new();
+            loop {
+                while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b',') { *i += 1; }
+                if *i >= b.len() { break; }
+                let ch = b[*i];
+                if matches!(ch, b'\r' | b'\n' | b';') {
+                    skip(b, i);
+                    if *i < b.len() && b[*i] == b'{' { *i += 1; children = parse_ascii_block(b, i, true, depth + 1); }
+                    break;
+                }
+                if ch == b'}' { break; }
+                if ch == b'{' { *i += 1; children = parse_ascii_block(b, i, true, depth + 1); break; }
+                if ch == b'*' {
+                    *i += 1;
+                    while *i < b.len() && b[*i].is_ascii_digit() { *i += 1; }
+                    skip(b, i);
+                    if *i < b.len() && b[*i] == b'{' {
+                        *i += 1;
+                        skip(b, i);
+                        if *i + 2 <= b.len() && b[*i] == b'a' && b[*i+1] == b':' { *i += 2; }
+                        let a0 = *i;
+                        while *i < b.len() && b[*i] != b'}' { *i += 1; }
+                        let s = String::from_utf8_lossy(&b[a0..*i]);
+                        if *i < b.len() { *i += 1; }
+                        if matches!(name.as_str(), "PolygonVertexIndex" | "Materials") {
+                            props.push(P::IArr(s.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|t| t.parse::<i32>().ok()).take(MAX_TRIS * 4).collect()));
+                        } else if name == "Vertices" {
+                            props.push(P::FArr(s.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|t| t.parse::<f64>().ok()).take(MAX_VERTS * 3).collect()));
+                        }
+                    }
+                    break;
+                }
+                if ch == b'"' {
+                    *i += 1;
+                    let s0 = *i;
+                    while *i < b.len() && b[*i] != b'"' { *i += 1; }
+                    props.push(P::S(String::from_utf8_lossy(&b[s0..*i]).into_owned()));
+                    if *i < b.len() { *i += 1; }
+                } else {
+                    let t0 = *i;
+                    while *i < b.len() && !matches!(b[*i], b',' | b' ' | b'\t' | b'\r' | b'\n' | b'{' | b'}') { *i += 1; }
+                    let tok = String::from_utf8_lossy(&b[t0..*i]);
+                    if let Ok(iv) = tok.parse::<i64>() { props.push(P::I(iv)); }
+                    else if let Ok(fv) = tok.parse::<f64>() { props.push(P::F(fv)); }
+                    else if !tok.is_empty() { props.push(P::S(tok.into_owned())); }
+                }
+            }
+            out.push(N { name, props, children });
+        }
+        out
+    }
+
+    let roots = if bytes.starts_with(b"Kaydara FBX Binary") && bytes.len() >= 27 {
+        let ver = u32::from_le_bytes([bytes[23], bytes[24], bytes[25], bytes[26]]);
+        let mut cur = 27usize;
+        parse_bin(bytes, &mut cur, bytes.len(), ver >= 7500, 0)
+    } else {
+        let limit = bytes.len().min(MAX_BIN_BYTES);
+        let mut i = 0usize;
+        parse_ascii_block(&bytes[..limit], &mut i, false, 0)
+    };
+
+    let mut root_mat = MAT4_ID;
+    if let Some(gs) = roots.iter().find(|n| n.name == "GlobalSettings") {
+        let gp = props_map(gs);
+        let up_axis = gp.get("UpAxis").and_then(|v| v.first()).copied().unwrap_or(1.0).round() as i32;
+        let up_sign = gp.get("UpAxisSign").and_then(|v| v.first()).copied().unwrap_or(1.0).round() as i32;
+        if up_axis == 2 {
+            root_mat = meul([if up_sign < 0 { 90.0 } else { -90.0 }, 0.0, 0.0], 0);
+        }
+    }
+
+    struct Geom {
+        verts: Vec<[f32; 3]>,
+        poly_idx: Vec<i32>,
+        mat_ids: Vec<i32>,
+        mat_by_poly: bool,
+    }
+    struct Mod {
+        local: [[f32; 4]; 4],
+        geom: [[f32; 4]; 4],
+        parent: Option<i64>,
+    }
+
+    let mut geoms: HashMap<i64, Geom> = HashMap::new();
+    let mut geom_order = Vec::new();
+    let mut models: HashMap<i64, Mod> = HashMap::new();
+    let mut model_order = Vec::new();
+    let mut mats: HashMap<i64, [u8; 3]> = HashMap::new();
+
+    if let Some(objs) = roots.iter().find(|n| n.name == "Objects") {
+        for obj in &objs.children {
+            let uid = obj.props.first().and_then(P::as_i64).unwrap_or(0);
+            match obj.name.as_str() {
+                "Geometry" => {
+                    let Some(vs) = obj.child("Vertices").and_then(|n| match n.props.first()? { P::FArr(v) => Some(v), _ => None }) else { continue };
+                    let Some(pi) = obj.child("PolygonVertexIndex").and_then(|n| match n.props.first()? { P::IArr(v) => Some(v), _ => None }) else { continue };
+                    let verts: Vec<[f32; 3]> = vs.chunks_exact(3).map(|c| {
+                        let p = [c[0] as f32, c[1] as f32, c[2] as f32];
+                        if finite3(p) { p } else { [0.0; 3] }
+                    }).collect();
+                    if verts.len() < 3 || pi.is_empty() { continue; }
+                    let mut mat_ids = Vec::new();
+                    let mut mat_by_poly = false;
+                    if let Some(lm) = obj.child("LayerElementMaterial") {
+                        if let Some(P::IArr(a)) = lm.child("Materials").and_then(|n| n.props.first()) {
+                            mat_ids = a.clone();
+                        }
+                        if let Some(s) = lm.child("MappingInformationType").and_then(|n| n.props.first()).and_then(P::as_str) {
+                            mat_by_poly = s == "ByPolygon";
+                        }
+                    }
+                    geoms.insert(uid, Geom { verts, poly_idx: pi.clone(), mat_ids, mat_by_poly });
+                    geom_order.push(uid);
+                }
+                "Model" => {
+                    let pm = props_map(obj);
+                    let t = v3(&pm, "Lcl Translation", [0.0; 3]);
+                    let r = v3(&pm, "Lcl Rotation", [0.0; 3]);
+                    let s = v3(&pm, "Lcl Scaling", [1.0; 3]);
+                    let pre_r = v3(&pm, "PreRotation", [0.0; 3]);
+                    let post_r = v3(&pm, "PostRotation", [0.0; 3]);
+                    let r_ord = pm.get("RotationOrder").and_then(|v| v.first()).copied().unwrap_or(0.0).round() as i32;
+                    let r_off = v3(&pm, "RotationOffset", [0.0; 3]);
+                    let r_piv = v3(&pm, "RotationPivot", [0.0; 3]);
+                    let s_off = v3(&pm, "ScalingOffset", [0.0; 3]);
+                    let s_piv = v3(&pm, "ScalingPivot", [0.0; 3]);
+                    let gt = v3(&pm, "GeometricTranslation", [0.0; 3]);
+                    let gr = v3(&pm, "GeometricRotation", [0.0; 3]);
+                    let gs = v3(&pm, "GeometricScaling", [1.0; 3]);
+                    let local = mmul(mtr(t), mmul(mtr(r_off), mmul(mtr(r_piv), mmul(meul(pre_r, 0), mmul(meul(r, r_ord), mmul(meul(post_r, 0), mmul(mtr([-r_piv[0], -r_piv[1], -r_piv[2]]), mmul(mtr(s_off), mmul(mtr(s_piv), mmul(msc(s), mtr([-s_piv[0], -s_piv[1], -s_piv[2]])))))))))));
+                    let geom = mmul(mtr(gt), mmul(meul(gr, 0), msc(gs)));
+                    models.insert(uid, Mod { local, geom, parent: None });
+                    model_order.push(uid);
+                }
+                "Material" => {
+                    let pm = props_map(obj);
+                    let dc = pm.get("Maya|baseColor")
+                        .or_else(|| pm.get("BaseColor"))
+                        .or_else(|| pm.get("DiffuseColor"))
+                        .or_else(|| pm.get("Diffuse"))
+                        .filter(|v| v.len() >= 3)
+                        .map(|v| [v[0], v[1], v[2]])
+                        .unwrap_or([0.82, 0.84, 0.88]);
+                    let df = pm.get("DiffuseFactor").and_then(|v| v.first()).copied().unwrap_or(1.0);
+                    mats.insert(uid, [
+                        ((dc[0] * df).clamp(0.0, 1.0) * 255.0).round() as u8,
+                        ((dc[1] * df).clamp(0.0, 1.0) * 255.0).round() as u8,
+                        ((dc[2] * df).clamp(0.0, 1.0) * 255.0).round() as u8,
+                    ]);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut model_geoms: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut model_mats: HashMap<i64, Vec<[u8; 3]>> = HashMap::new();
+    if let Some(conns) = roots.iter().find(|n| n.name == "Connections") {
+        for c in conns.children.iter().filter(|c| c.name == "C") {
+            let (Some(src), Some(dst)) = (c.props.get(1).and_then(P::as_i64), c.props.get(2).and_then(P::as_i64)) else { continue };
+            if models.contains_key(&src) && models.contains_key(&dst) && src != dst {
+                if let Some(m) = models.get_mut(&src) { m.parent = Some(dst); }
+            } else if geoms.contains_key(&src) && models.contains_key(&dst) {
+                model_geoms.entry(dst).or_default().push(src);
+            } else if let Some(&col) = mats.get(&src) {
+                if models.contains_key(&dst) {
+                    model_mats.entry(dst).or_default().push(col);
+                }
+            }
+        }
+    }
+
+    fn world_mat(uid: i64, models: &HashMap<i64, Mod>, root_mat: [[f32; 4]; 4], cache: &mut HashMap<i64, [[f32; 4]; 4]>, visiting: &mut HashSet<i64>) -> [[f32; 4]; 4] {
+        if let Some(&m) = cache.get(&uid) { return m; }
+        let Some(md) = models.get(&uid) else { return root_mat };
+        if !visiting.insert(uid) { return mmul(root_mat, md.local); }
+        let pm = md.parent.map(|p| world_mat(p, models, root_mat, cache, visiting)).unwrap_or(root_mat);
+        visiting.remove(&uid);
+        let w = mmul(pm, md.local);
+        cache.insert(uid, w);
+        w
+    }
+
+    let mut mesh = ThumbMesh::new([0.82, 0.84, 0.88]);
+    let mut wm_cache = HashMap::new();
+    let mut visiting = HashSet::new();
+    let mut used_geoms = HashSet::new();
+
+    let emit_geom = |mesh: &mut ThumbMesh, g: &Geom, xform: [[f32; 4]; 4], slots: &[[u8; 3]]| {
+        if mesh.positions.len() >= MAX_VERTS || mesh.indices.len() >= MAX_TRIS * 3 { return; }
+        let mut poly: Vec<usize> = Vec::new();
+        let mut poly_i = 0usize;
+        for &raw_i in &g.poly_idx {
+            let end_poly = raw_i < 0;
+            let vi = if end_poly { (!raw_i) as usize } else { raw_i as usize };
+            if vi < g.verts.len() { poly.push(vi); }
+            if end_poly {
+                if poly.len() >= 3 && mesh.positions.len() + poly.len() <= MAX_VERTS && mesh.indices.len() + (poly.len() - 2) * 3 <= MAX_TRIS * 3 {
+                    let slot = if g.mat_ids.is_empty() { 0 } else if g.mat_by_poly { g.mat_ids.get(poly_i).copied().unwrap_or(0).max(0) as usize } else { g.mat_ids[0].max(0) as usize };
+                    let col = slots.get(slot).or_else(|| slots.first()).copied().unwrap_or([209, 214, 224]);
+                    let base = mesh.positions.len() as u32;
+                    for &v in &poly {
+                        let p = mpt(&xform, g.verts[v]);
+                        mesh.positions.push(if finite3(p) { p } else { [0.0; 3] });
+                        mesh.colors.push(col);
+                    }
+                    for k in 1..(poly.len() - 1) {
+                        mesh.indices.push(base);
+                        mesh.indices.push(base + k as u32);
+                        mesh.indices.push(base + k as u32 + 1);
+                    }
+                }
+                poly.clear();
+                poly_i += 1;
+            }
+        }
+    };
+
+    for &muid in &model_order {
+        let Some(gs) = model_geoms.get(&muid) else { continue };
+        let Some(md) = models.get(&muid) else { continue };
+        let wm = mmul(world_mat(muid, &models, root_mat, &mut wm_cache, &mut visiting), md.geom);
+        let slots = model_mats.get(&muid).map(|v| v.as_slice()).unwrap_or(&[]);
+        for &guid in gs {
+            if let Some(g) = geoms.get(&guid) {
+                used_geoms.insert(guid);
+                emit_geom(&mut mesh, g, wm, slots);
+            }
+        }
+    }
+    for guid in geom_order {
+        if !used_geoms.contains(&guid) {
+            if let Some(g) = geoms.get(&guid) {
+                emit_geom(&mut mesh, g, root_mat, &[]);
+            }
+        }
+    }
+
+    if mesh.indices.is_empty() { None } else { Some(mesh) }
+}
+
+/// Bounded pure-Rust Collada (.dae) mesh preview extractor.
+fn parse_dae_thumb(bytes: &[u8]) -> Option<ThumbMesh> {
+    if bytes.len() as u64 > MAX_XML_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut reader = quick_xml::Reader::from_str(text);
+    let mut buf = Vec::new();
+    let mut in_pos_array = false;
+    let mut in_p = false;
+    let mut in_triangles = false;
+    let mut tri_stride = 1usize;
+    let mut mesh = ThumbMesh::new([0.80, 0.85, 0.90]);
+    let mut cur_floats: Vec<f32> = Vec::new();
+    let mut base_v = 0u32;
+    let mut nv = 0usize;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(quick_xml::events::Event::Start(e)) => {
+                let ln = e.local_name();
+                if ln.as_ref() == b"float_array" {
+                    let mut is_pos = false;
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == b"id" {
+                            let val = String::from_utf8_lossy(&a.value).to_ascii_lowercase();
+                            if val.contains("position") {
+                                is_pos = true;
+                            }
+                        }
+                    }
+                    if is_pos {
+                        in_pos_array = true;
+                        cur_floats.clear();
+                    }
+                } else if ln.as_ref() == b"triangles" || ln.as_ref() == b"polylist" {
+                    in_triangles = true;
+                    tri_stride = 1;
+                } else if in_triangles && ln.as_ref() == b"input" {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == b"offset" {
+                            if let Ok(off) = String::from_utf8_lossy(&a.value).parse::<usize>() {
+                                tri_stride = tri_stride.max(off + 1);
+                            }
+                        }
+                    }
+                } else if in_triangles && ln.as_ref() == b"p" {
+                    in_p = true;
+                }
+            }
+            Ok(quick_xml::events::Event::Text(t)) => {
+                if in_pos_array {
+                    if let Ok(s) = std::str::from_utf8(t.as_ref()) {
+                        for tok in s.split_whitespace() {
+                            if let Ok(v) = tok.parse::<f32>() {
+                                cur_floats.push(v);
+                            }
+                            if cur_floats.len() >= MAX_VERTS * 3 {
+                                break;
+                            }
+                        }
+                    }
+                } else if in_p && nv >= 3 {
+                    if let Ok(s) = std::str::from_utf8(t.as_ref()) {
+                        let vals: Vec<usize> = s.split_whitespace().filter_map(|w| w.parse::<usize>().ok()).take(MAX_TRIS * 3 * tri_stride.max(1)).collect();
+                        let v_idxs: Vec<u32> = vals.chunks(tri_stride.max(1)).filter_map(|c| {
+                            let vi = c[0];
+                            if vi < nv { Some(base_v + vi as u32) } else { None }
+                        }).collect();
+                        for tri in v_idxs.chunks_exact(3) {
+                            if mesh.indices.len() + 3 > MAX_TRIS * 3 {
+                                break;
+                            }
+                            mesh.indices.push(tri[0]);
+                            mesh.indices.push(tri[1]);
+                            mesh.indices.push(tri[2]);
+                        }
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::End(e)) => {
+                let ln = e.local_name();
+                if ln.as_ref() == b"float_array" && in_pos_array {
+                    in_pos_array = false;
+                    base_v = mesh.positions.len() as u32;
+                    nv = (cur_floats.len() / 3).min(MAX_VERTS.saturating_sub(mesh.positions.len()));
+                    for c in cur_floats.chunks_exact(3).take(nv) {
+                        let p = [c[0], c[1], c[2]];
+                        mesh.positions.push(if finite3(p) { p } else { [0.0; 3] });
+                    }
+                } else if ln.as_ref() == b"p" {
+                    in_p = false;
+                } else if ln.as_ref() == b"triangles" || ln.as_ref() == b"polylist" {
+                    in_triangles = false;
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    if mesh.indices.is_empty() { None } else { Some(mesh) }
+}
+
 pub fn render_mesh_thumbnail(bytes: &[u8], ext: &str, vw: usize, vh: usize) -> Option<Vec<u8>> {
     let mesh = match ext {
         "stl" => parse_stl(bytes),
@@ -35,6 +654,8 @@ pub fn render_mesh_thumbnail(bytes: &[u8], ext: &str, vw: usize, vh: usize) -> O
         "ply" => parse_ply(bytes),
         "off" => parse_off(bytes),
         "3mf" => parse_3mf(bytes),
+        "fbx" => parse_fbx_thumb(bytes),
+        "dae" => parse_dae_thumb(bytes),
         "glb" | "vrm" => parse_glb(bytes),
         "gltf" => {
             if bytes.starts_with(b"glTF") {

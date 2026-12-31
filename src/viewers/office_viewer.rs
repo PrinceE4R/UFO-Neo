@@ -519,6 +519,9 @@ pub fn render_office_viewer(
         return;
     }
 
+    // Enable drag-highlighting & Ctrl+C text selection across all Office slides and documents!
+    ui.style_mut().interaction.selectable_labels = true;
+
     // Lazily decode embedded PPTX / DOCX media images into egui textures for Native View!
     for i in 0..state.media_images.len().min(16) {
         if state.media_textures[i].is_none() {
@@ -595,6 +598,37 @@ pub fn render_office_viewer(
                         track_tooltip(&notes_r, "TOGGLE SPEAKER NOTES");
                         if notes_r.clicked() {
                             state.show_notes = !state.show_notes;
+                        }
+                        if let Some(slide) = state.slides.get(state.current_slide) {
+                            let cp_r = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!("{} COPY SLIDE", egui_phosphor::regular::COPY))
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(p.text_primary),
+                                    )
+                                    .fill(p.bg_surface_alt)
+                                    .corner_radius(CornerRadius::same(13)),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            track_tooltip(&cp_r, "COPY CURRENT SLIDE TEXT");
+                            if cp_r.clicked() {
+                                let mut txt = slide.title.clone();
+                                for line in &slide.body_lines {
+                                    txt.push_str("
+• ");
+                                    txt.push_str(line);
+                                }
+                                if !slide.notes.is_empty() {
+                                    txt.push_str("
+
+Notes:
+");
+                                    txt.push_str(&slide.notes);
+                                }
+                                ui.ctx().copy_text(txt);
+                            }
                         }
                     });
                 });
@@ -700,6 +734,30 @@ pub fn render_office_viewer(
                         .color(p.accent),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let cp_r = ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("{} COPY ALL", egui_phosphor::regular::COPY))
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(p.text_primary),
+                            )
+                            .fill(p.bg_surface_alt)
+                            .corner_radius(CornerRadius::same(13)),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    track_tooltip(&cp_r, "COPY ALL DOCUMENT TEXT TO CLIPBOARD");
+                    if cp_r.clicked() {
+                        let all_txt: String = state
+                            .blocks
+                            .iter()
+                            .map(|b| b.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join("
+
+");
+                        ui.ctx().copy_text(all_txt);
+                    }
                     pill_search_bar(ui, &mut state.search_query, "Search document...", 230.0, false, p);
                 });
             });

@@ -8,7 +8,8 @@ use crate::viewers::image_decode::{ChannelView, LoadedImage, ToneMapMode};
 use crate::viewers::image_viewer::{Image3DShape, ImageViewOptions};
 use crate::viewers::model3d_decode::LoadedModel3D;
 use crate::viewers::model3d_viewer::{
-    ColorOverrideMode, Model3DViewOptions, NavPreset3D, PreviewPrimitive3D, ShadingMode,
+    ColorOverrideMode, HdriLightPreset, Model3DViewOptions, NavPreset3D, PreviewPrimitive3D,
+    ShadingMode,
 };
 use crate::viewers::audio_viewer::{AudioPlayer, LoopMode, VizStyle};
 use crate::viewers::media_probe::format_timecode;
@@ -25,6 +26,7 @@ pub struct SidebarActions {
     pub register_open_with: bool,
     pub unregister_open_with: bool,
     pub toggle_os_thumbnails_request: bool,
+    pub throw_open_with: bool,
 }
 
 /// Render the signature right-hand UFO-Neo Inspector panel (SYSTEM on Landing, METADATA on active file)
@@ -55,6 +57,7 @@ pub fn render_sidebar(
         register_open_with: false,
         unregister_open_with: false,
         toggle_os_thumbnails_request: false,
+        throw_open_with: false,
     };
 
     let full_rect = ui.available_rect_before_wrap();
@@ -163,6 +166,29 @@ pub fn render_sidebar(
                     if let (Some(meta), Some(fmt)) = (active_meta, active_format) {
                         // Unified Explorer-synced Thumbnail Preview Card for ALL file types (3D, CAD, ZIP, Images, PDF, Video, Audio, Code, etc.)
                         render_synced_preview_card(ui, meta, sidebar_thumb, p);
+                        ui.add_space(8.0);
+                        let throw_btn = ui
+                            .add_sized(
+                                Vec2::new(ui.available_width(), 28.0),
+                                egui::Button::new(
+                                    egui::RichText::new(format!(
+                                        "{}  THROW / OPEN WITH APP",
+                                        egui_phosphor::regular::ARROW_SQUARE_OUT
+                                    ))
+                                    .monospace()
+                                    .size(10.5)
+                                    .strong()
+                                    .color(p.sidebar_fg),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::new(1.25_f32, p.sidebar_fg))
+                                .corner_radius(CornerRadius::same(14)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        track_tooltip(&throw_btn, "OPEN ACTIVE FILE WITH ANOTHER OS APPLICATION");
+                        if throw_btn.clicked() {
+                            actions.throw_open_with = true;
+                        }
                         ui.add_space(10.0);
 
                         if let (Some(img), Some(opts)) = (active_image, image_opts) {
@@ -299,7 +325,7 @@ fn render_system_fields(
     p: &Palette,
 ) {
     major_block(ui, "STATUS", "IDLE / READY", p);
-    major_block(ui, "ENGINE", "UFO NEO v27.1 // WGPU", p);
+    major_block(ui, "ENGINE", "UFO NEO v27.2 // WGPU", p);
 
     ui.label(
         egui::RichText::new("RECENT FILES")
@@ -1647,6 +1673,55 @@ fn render_model3d_metadata_and_controls(
             }
         });
         draw_tagged_rule(ui, "PRV", p);
+
+        // 0a. HDRI Environment Lighting (brightens dark & metallic models with procedural IBL)
+        section_label(ui, "HDRI LIGHTING", p);
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+            for preset in [
+                HdriLightPreset::Off,
+                HdriLightPreset::Studio,
+                HdriLightPreset::Daylight,
+                HdriLightPreset::Sunset,
+                HdriLightPreset::Neon,
+            ] {
+                let active = opts.hdri_preset == preset;
+                let tip = match preset {
+                    HdriLightPreset::Off => "DISABLE HDRI IBL (DIRECT 3-POINT LIGHTS ONLY)",
+                    HdriLightPreset::Studio => "NEUTRAL STUDIO SOFTBOX HDRI LIGHTING",
+                    HdriLightPreset::Daylight => "BRIGHT OUTDOOR SKY & SUN HDRI LIGHTING",
+                    HdriLightPreset::Sunset => "WARM GOLDEN HORIZON SUNSET HDRI LIGHTING",
+                    HdriLightPreset::Neon => "CYBER DUAL-RIM NEON STUDIO HDRI LIGHTING",
+                };
+                if sidebar_toggle_chip_tip(ui, preset.label(), active, tip, p) {
+                    opts.hdri_preset = preset;
+                    opts.dirty = true;
+                    ui.ctx().request_repaint();
+                }
+            }
+        });
+        if opts.hdri_preset != HdriLightPreset::Off {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("INTENSITY")
+                        .monospace()
+                        .size(9.5)
+                        .color(p.sidebar_fg),
+                );
+                let sl = ui.add(
+                    egui::Slider::new(&mut opts.hdri_intensity, 0.2..=3.0)
+                        .step_by(0.05)
+                        .show_value(true),
+                );
+                if sl.changed() {
+                    opts.dirty = true;
+                    ui.ctx().request_repaint();
+                }
+            });
+        }
+        draw_tagged_rule(ui, "IBL", p);
     }
 
     // 0b. STEP-to-Mesh Algorithm Switcher (Surface Based vs Model Based)
@@ -2565,13 +2640,13 @@ fn render_video_metadata_and_controls(
         ui.add(egui::Slider::new(&mut player.crt.vignette, 0.0..=1.0).show_value(true));
     }
 
-    // Audio track selector (for multi-language MKV / MP4 movies)
-    if player.info.audio_tracks.len() > 1 {
+    // Full Audio track selector (shows all embedded streams with language, codec, channels & title)
+    if !player.info.audio_tracks.is_empty() {
         ui.add_space(10.0);
         draw_heavy_rule(ui, p.sidebar_rule);
         ui.add_space(8.0);
         ui.label(
-            egui::RichText::new("AUDIO TRACKS")
+            egui::RichText::new(format!("AUDIO TRACKS ({})", player.info.audio_tracks.len()))
                 .size(10.0)
                 .color(p.sidebar_muted)
                 .strong(),
@@ -2581,9 +2656,22 @@ fn render_video_metadata_and_controls(
         for tr in &player.info.audio_tracks {
             let active = tr.audio_ord == player.active_audio_track;
             let lbl = if tr.title.is_empty() {
-                format!("#{} {} · {} ({}CH)", tr.audio_ord + 1, tr.language, tr.codec, tr.channels)
+                format!(
+                    "#{} {} · {} · {}CH · {}KHZ",
+                    tr.audio_ord + 1,
+                    tr.language,
+                    tr.codec,
+                    tr.channels,
+                    tr.sample_rate / 1000
+                )
             } else {
-                format!("#{} {} · {}", tr.audio_ord + 1, tr.language, truncate_end(&tr.title, 18))
+                format!(
+                    "#{} {} · {} ({}CH)",
+                    tr.audio_ord + 1,
+                    tr.language,
+                    truncate_end(&tr.title, 16),
+                    tr.channels
+                )
             };
             let btn = ui
                 .add(
@@ -2607,20 +2695,20 @@ fn render_video_metadata_and_controls(
         }
     }
 
-    // Subtitle track selector
-    if !player.info.subtitle_tracks.is_empty() {
-        ui.add_space(10.0);
-        draw_heavy_rule(ui, p.sidebar_rule);
-        ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new("SUBTITLES")
-                .size(10.0)
-                .color(p.sidebar_muted)
-                .strong(),
-        );
-        ui.add_space(4.0);
-        let mut pick_sub: Option<Option<usize>> = None;
-        let off_active = !player.subtitles_enabled;
+    // Full Subtitle track selector (OFF + all embedded tracks + Load External .SRT/.VTT/.ASS)
+    ui.add_space(10.0);
+    draw_heavy_rule(ui, p.sidebar_rule);
+    ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new(format!("SUBTITLES ({})", player.info.subtitle_tracks.len()))
+            .size(10.0)
+            .color(p.sidebar_muted)
+            .strong(),
+    );
+    ui.add_space(4.0);
+    let mut pick_sub: Option<Option<usize>> = None;
+    let off_active = !player.subtitles_enabled;
+    ui.horizontal_wrapped(|ui| {
         if ui
             .add(
                 egui::Button::new(
@@ -2633,40 +2721,78 @@ fn render_video_metadata_and_controls(
                 .stroke(Stroke::new(1.0_f32, p.sidebar_fg))
                 .corner_radius(CornerRadius::same(8)),
             )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked()
         {
             pick_sub = Some(None);
         }
-        for st in &player.info.subtitle_tracks {
-            if !st.is_text {
-                continue;
-            }
-            let active = player.subtitles_enabled && player.active_sub_track == Some(st.sub_ord);
-            let lbl = if st.title.is_empty() {
-                format!("#{} {} ({})", st.sub_ord + 1, st.language, st.codec)
-            } else {
-                format!("#{} {} · {}", st.sub_ord + 1, st.language, truncate_end(&st.title, 18))
-            };
-            if ui
-                .add(
-                    egui::Button::new(
-                        egui::RichText::new(lbl)
-                            .monospace()
-                            .size(9.5)
-                            .color(if active { p.sidebar_bg } else { p.sidebar_fg }),
-                    )
-                    .fill(if active { p.sidebar_fg } else { Color32::TRANSPARENT })
-                    .stroke(Stroke::new(1.0_f32, p.sidebar_fg))
-                    .corner_radius(CornerRadius::same(8)),
+        if ui
+            .add(
+                egui::Button::new(
+                    egui::RichText::new("+ LOAD .SRT/.VTT/.ASS")
+                        .monospace()
+                        .size(9.5)
+                        .color(p.sidebar_fg),
                 )
-                .clicked()
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::new(1.0_f32, p.sidebar_fg))
+                .corner_radius(CornerRadius::same(8)),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            if let Some(sub_file) = rfd::FileDialog::new()
+                .add_filter("Subtitles", &["srt", "vtt", "ass", "ssa"])
+                .pick_file()
             {
-                pick_sub = Some(Some(st.sub_ord));
+                player.load_external_subtitle_file(&sub_file);
             }
         }
-        if let Some(choice) = pick_sub {
-            player.switch_subtitle_track(choice);
+    });
+    if let Some(ref ext_name) = player.external_sub_name {
+        ui.add_space(4.0);
+        let active = player.subtitles_enabled && player.active_sub_track.is_none();
+        ui.add(
+            egui::Button::new(
+                egui::RichText::new(format!("EXT · {}", truncate_end(ext_name, 20)))
+                    .monospace()
+                    .size(9.5)
+                    .color(if active { p.sidebar_bg } else { p.sidebar_fg }),
+            )
+            .fill(if active { p.sidebar_fg } else { Color32::TRANSPARENT })
+            .stroke(Stroke::new(1.0_f32, p.sidebar_fg))
+            .corner_radius(CornerRadius::same(8)),
+        );
+    }
+    for st in &player.info.subtitle_tracks {
+        ui.add_space(3.0);
+        let active = player.subtitles_enabled && player.active_sub_track == Some(st.sub_ord);
+        let tag = if st.is_text { "" } else { " [BITMAP]" };
+        let lbl = if st.title.is_empty() {
+            format!("#{} {} ({}){}", st.sub_ord + 1, st.language, st.codec, tag)
+        } else {
+            format!("#{} {} · {}{}", st.sub_ord + 1, st.language, truncate_end(&st.title, 16), tag)
+        };
+        let btn = ui
+            .add_enabled(
+                st.is_text,
+                egui::Button::new(
+                    egui::RichText::new(lbl)
+                        .monospace()
+                        .size(9.5)
+                        .color(if active { p.sidebar_bg } else { p.sidebar_fg }),
+                )
+                .fill(if active { p.sidebar_fg } else { Color32::TRANSPARENT })
+                .stroke(Stroke::new(1.0_f32, p.sidebar_fg))
+                .corner_radius(CornerRadius::same(8)),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if btn.clicked() {
+            pick_sub = Some(Some(st.sub_ord));
         }
+    }
+    if let Some(choice) = pick_sub {
+        player.switch_subtitle_track(choice);
     }
 
     // Folder episode/video queue

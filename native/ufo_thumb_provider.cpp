@@ -17,6 +17,7 @@
 #define WIN32_LEAN_AND_MEAN
 
 #include <windows.h>
+#include <shlobj.h>
 #include <shlwapi.h>
 #include <shobjidl.h>
 #include <thumbcache.h>
@@ -67,10 +68,67 @@ extern "C" int32_t ufo_render_video_frame_bgra(
     size_t out_cap
 );
 
-// {7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}
+// Modular per-category CLSIDs so each DLL runs isolated in its own dllhost.exe surrogate.
+#if defined(UFO_THUMB_MODULE_3D)
+// ufo_thumb_3d.dll -> {7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5511}
+static const CLSID CLSID_UfoNeoThumbProvider = {
+    0x7f4b2c91, 0x5e8a, 0x4d31, {0x9b, 0x6f, 0x8e, 0x2d, 0x1a, 0x4c, 0x55, 0x11}
+};
+#elif defined(UFO_THUMB_MODULE_MEDIA)
+// ufo_thumb_media.dll -> {7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5512}
+static const CLSID CLSID_UfoNeoThumbProvider = {
+    0x7f4b2c91, 0x5e8a, 0x4d31, {0x9b, 0x6f, 0x8e, 0x2d, 0x1a, 0x4c, 0x55, 0x12}
+};
+#elif defined(UFO_THUMB_MODULE_DOCS)
+// ufo_thumb_docs.dll -> {7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5513}
+static const CLSID CLSID_UfoNeoThumbProvider = {
+    0x7f4b2c91, 0x5e8a, 0x4d31, {0x9b, 0x6f, 0x8e, 0x2d, 0x1a, 0x4c, 0x55, 0x13}
+};
+#else
+// Legacy fallback -> {7F4B2C91-5E8A-4D31-9B6F-8E2D1A4C5501}
 static const CLSID CLSID_UfoNeoThumbProvider = {
     0x7f4b2c91, 0x5e8a, 0x4d31, {0x9b, 0x6f, 0x8e, 0x2d, 0x1a, 0x4c, 0x55, 0x01}
 };
+#endif
+
+// Strict per-module allowlist. Formats with native OS thumbnailers (png/jpg/webp/gif/bmp/ico/mp4/mov/wmv/avi/exe/dll)
+// are deliberately excluded so Windows Explorer always falls back to the OS default.
+static bool IsExtensionHandledByModule(const std::string& ext) {
+    if (ext.empty()) return true; // stream-only callers without filename
+#if defined(UFO_THUMB_MODULE_3D)
+    static const char* kExts[] = {
+        "glb", "gltf", "obj", "stl", "3mf", "ply", "fbx", "3ds", "dae",
+        "off", "vrm", "usd", "usdz", "step", "stp", "p21", "iges", "igs",
+        "brep", "dxf", "dwg", "splat", "spz", "ksplat"
+    };
+#elif defined(UFO_THUMB_MODULE_MEDIA)
+    static const char* kExts[] = {
+        "svg", "svgz", "eps", "ai",
+        "exr", "hdr", "psd", "ora", "kra", "tga", "dds", "qoi", "ppm", "pgm", "pbm", "pnm",
+        "mkv", "webm", "flv",
+        "mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "wma", "aiff"
+    };
+#elif defined(UFO_THUMB_MODULE_DOCS)
+    static const char* kExts[] = {
+        "pdf", "epub",
+        "docx", "docm", "dotx", "dotm", "odt", "fodt",
+        "pptx", "pptm", "ppsx", "potx", "odp", "otp", "key",
+        "xlsx", "xlsm", "xltx", "xltm", "ods", "ots", "fods", "csv", "tsv",
+        "txt", "md", "markdown", "mdx", "rst", "tex", "rtf", "org", "adoc",
+        "rs", "py", "js", "ts", "tsx", "jsx", "c", "cpp", "h", "hpp", "java", "go", "cs", "sh", "ps1", "sql",
+        "json", "yaml", "yml", "toml", "xml", "ini", "cfg", "conf", "log",
+        "html", "htm", "css", "scss",
+        "ttf", "otf", "woff", "woff2",
+        "zip", "7z", "rar", "tar", "gz", "xz", "zst"
+    };
+#else
+    return true;
+#endif
+    for (const char* e : kExts) {
+        if (ext == e) return true;
+    }
+    return false;
+}
 
 static constexpr size_t MAX_STREAM_BYTES = 48ULL * 1024ULL * 1024ULL;
 static HINSTANCE g_hInst = nullptr;
@@ -96,7 +154,7 @@ static std::string ExtractExtUtf8(const std::wstring& pathOrName) {
 
 static bool IsVideoExt(const std::string& ext) {
     static const char* kVideoExts[] = {
-        "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "asf",
+        "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "asf", "flv",
         "mpg", "mpeg", "3gp", "3g2", "mts", "m2ts", "mp4v"
     };
     for (const char* v : kVideoExts) {
@@ -367,6 +425,7 @@ public:
         *phbmp = nullptr;
         *pdwAlpha = WTSAT_UNKNOWN;
         if (!m_pStream && m_filePath.empty()) return E_UNEXPECTED;
+        if (!IsExtensionHandledByModule(m_extUtf8)) return E_FAIL;
 
         UINT dim = cx;
         if (dim < 64) dim = 64;
@@ -388,8 +447,32 @@ public:
         }
         const size_t outCap = (size_t)dim * (size_t)dim * 4;
 
-        // 1. Videos: stream directly via built-in Media Foundation (works on multi-GB files, zero ffmpeg).
-        if (IsVideoExt(m_extUtf8)) {
+        // 0. Exact METADATA & OPTIONS right-panel preview cache (bit-for-bit match, <0.3ms, zero process spawn).
+        if (TryLoadSharedRightPanelPreview(m_pStream, m_filePath, dim, static_cast<uint8_t*>(pBits), outCap)) {
+            *phbmp = hbmp;
+            *pdwAlpha = WTSAT_ARGB;
+            return S_OK;
+        }
+
+        // 1. Non-OS-native videos: stream directly via built-in Media Foundation (works on multi-GB files, zero ffmpeg).
+        bool isVideo = IsVideoExt(m_extUtf8);
+        if (!isVideo && m_extUtf8.empty() && m_pStream) {
+            uint8_t head[16] = {};
+            ULONG got = 0;
+            LARGE_INTEGER zero = {};
+            if (SUCCEEDED(m_pStream->Seek(zero, STREAM_SEEK_SET, nullptr)) &&
+                SUCCEEDED(m_pStream->Read(head, sizeof(head), &got)) && got >= 12) {
+                if ((head[0] == 0x1A && head[1] == 0x45 && head[2] == 0xDF && head[3] == 0xA3) ||
+                    (head[0] == 'F' && head[1] == 'L' && head[2] == 'V' && head[3] == 0x01) ||
+                    (head[4] == 'f' && head[5] == 't' && head[6] == 'y' && head[7] == 'p') ||
+                    (head[0] == 'R' && head[1] == 'I' && head[2] == 'F' && head[3] == 'F' &&
+                     head[8] == 'A' && head[9] == 'V' && head[10] == 'I' && head[11] == ' ')) {
+                    isVideo = true;
+                }
+            }
+            m_pStream->Seek(zero, STREAM_SEEK_SET, nullptr);
+        }
+        if (isVideo) {
             uint32_t fw = 0, fh = 0;
             std::vector<uint8_t> frame;
             if (TryGrabVideoFrameMF(m_pStream, m_filePath, fw, fh, frame)) {
@@ -446,7 +529,192 @@ private:
         m_extUtf8.clear();
     }
 
-    static bool ReadBoundedStream(IStream* pstream, std::vector<uint8_t>& out) {
+    static uint64_t Fnv1aMix(uint64_t h, const uint8_t* data, size_t len) {
+    static constexpr uint64_t kPrime = 0x00000100000001b3ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)data[i];
+        h *= kPrime;
+    }
+    return h;
+}
+
+static bool ComputeContentThumbHashHex(IStream* pstream, const std::wstring& filePath, wchar_t outHex[17]) {
+    static constexpr uint64_t kChunk = 65536ULL;
+    uint64_t h = 0xcbf29ce484222325ULL;
+    uint64_t fileLen = 0;
+    std::vector<uint8_t> buf(kChunk);
+
+    if (pstream) {
+        STATSTG stat = {};
+        if (FAILED(pstream->Stat(&stat, STATFLAG_NONAME))) return false;
+        fileLen = stat.cbSize.QuadPart;
+        uint8_t lenBytes[8];
+        for (int i = 0; i < 8; i++) lenBytes[i] = (uint8_t)((fileLen >> (i * 8)) & 0xFF);
+        h = Fnv1aMix(h, lenBytes, 8);
+
+        LARGE_INTEGER zero = {};
+        if (FAILED(pstream->Seek(zero, STREAM_SEEK_SET, nullptr))) return false;
+        ULONG headWant = (ULONG)(fileLen < kChunk ? fileLen : kChunk);
+        size_t got = 0;
+        while (got < headWant) {
+            ULONG n = 0;
+            if (FAILED(pstream->Read(buf.data() + got, headWant - (ULONG)got, &n)) || n == 0) break;
+            got += n;
+        }
+        h = Fnv1aMix(h, buf.data(), got);
+
+        if (fileLen > kChunk) {
+            LARGE_INTEGER tailPos = {};
+            tailPos.QuadPart = (LONGLONG)(fileLen - kChunk);
+            if (SUCCEEDED(pstream->Seek(tailPos, STREAM_SEEK_SET, nullptr))) {
+                got = 0;
+                while (got < kChunk) {
+                    ULONG n = 0;
+                    if (FAILED(pstream->Read(buf.data() + got, (ULONG)(kChunk - got), &n)) || n == 0) break;
+                    got += n;
+                }
+                h = Fnv1aMix(h, buf.data(), got);
+            }
+        }
+        pstream->Seek(zero, STREAM_SEEK_SET, nullptr);
+    } else if (!filePath.empty()) {
+        HANDLE hFile = CreateFileW(
+            filePath.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr
+        );
+        if (hFile == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER fsz = {};
+        if (!GetFileSizeEx(hFile, &fsz) || fsz.QuadPart < 0) {
+            CloseHandle(hFile);
+            return false;
+        }
+        fileLen = (uint64_t)fsz.QuadPart;
+        uint8_t lenBytes[8];
+        for (int i = 0; i < 8; i++) lenBytes[i] = (uint8_t)((fileLen >> (i * 8)) & 0xFF);
+        h = Fnv1aMix(h, lenBytes, 8);
+
+        DWORD headWant = (DWORD)(fileLen < kChunk ? fileLen : kChunk);
+        size_t got = 0;
+        while (got < headWant) {
+            DWORD n = 0;
+            if (!ReadFile(hFile, buf.data() + got, headWant - (DWORD)got, &n, nullptr) || n == 0) break;
+            got += n;
+        }
+        h = Fnv1aMix(h, buf.data(), got);
+
+        if (fileLen > kChunk) {
+            LARGE_INTEGER tailPos = {};
+            tailPos.QuadPart = (LONGLONG)(fileLen - kChunk);
+            if (SetFilePointerEx(hFile, tailPos, nullptr, FILE_BEGIN)) {
+                got = 0;
+                while (got < kChunk) {
+                    DWORD n = 0;
+                    if (!ReadFile(hFile, buf.data() + got, (DWORD)(kChunk - got), &n, nullptr) || n == 0) break;
+                    got += n;
+                }
+                h = Fnv1aMix(h, buf.data(), got);
+            }
+        }
+        CloseHandle(hFile);
+    } else {
+        return false;
+    }
+
+    static const wchar_t kHex[] = L"0123456789abcdef";
+    for (int i = 0; i < 16; i++) {
+        outHex[15 - i] = kHex[(h >> (i * 4)) & 0xF];
+    }
+    outHex[16] = L'\0';
+    return true;
+}
+
+static bool TryLoadSharedRightPanelPreview(
+    IStream* pstream,
+    const std::wstring& filePath,
+    uint32_t dim,
+    uint8_t* outBgra,
+    size_t outCap
+) {
+    if (!outBgra || outCap < (size_t)dim * (size_t)dim * 4) return false;
+    wchar_t hashHex[17] = {};
+    if (!ComputeContentThumbHashHex(pstream, filePath, hashHex)) return false;
+
+    std::wstring cachePath;
+    PWSTR pLow = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppDataLow, 0, nullptr, &pLow)) && pLow) {
+        cachePath = pLow;
+        CoTaskMemFree(pLow);
+    } else {
+        wchar_t up[MAX_PATH] = {};
+        DWORD n = GetEnvironmentVariableW(L"USERPROFILE", up, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) return false;
+        cachePath = up;
+        cachePath += L"\\AppData\\LocalLow";
+    }
+    cachePath += L"\\UFO-Neo\\thumbs\\";
+    cachePath += hashHex;
+    cachePath += L".bgra";
+
+    HANDLE hFile = CreateFileW(
+        cachePath.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr
+    );
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+
+    uint8_t hdr[8] = {};
+    DWORD got = 0;
+    if (!ReadFile(hFile, hdr, 8, &got, nullptr) || got != 8) {
+        CloseHandle(hFile);
+        return false;
+    }
+    uint32_t sw = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
+    uint32_t sh = (uint32_t)hdr[4] | ((uint32_t)hdr[5] << 8) | ((uint32_t)hdr[6] << 16) | ((uint32_t)hdr[7] << 24);
+    if (sw == 0 || sh == 0 || sw > 512 || sh > 512) {
+        CloseHandle(hFile);
+        return false;
+    }
+    const size_t srcLen = (size_t)sw * (size_t)sh * 4;
+    if (sw == dim && sh == dim) {
+        size_t total = 0;
+        while (total < srcLen) {
+            DWORD n = 0;
+            if (!ReadFile(hFile, outBgra + total, (DWORD)(srcLen - total), &n, nullptr) || n == 0) break;
+            total += n;
+        }
+        CloseHandle(hFile);
+        return total == srcLen;
+    }
+
+    std::vector<uint8_t> src(srcLen);
+    size_t total = 0;
+    while (total < srcLen) {
+        DWORD n = 0;
+        if (!ReadFile(hFile, src.data() + total, (DWORD)(srcLen - total), &n, nullptr) || n == 0) break;
+        total += n;
+    }
+    CloseHandle(hFile);
+    if (total != srcLen) return false;
+
+    for (uint32_t dy = 0; dy < dim; dy++) {
+        uint32_t sy = (uint32_t)((uint64_t)dy * sh / dim);
+        const uint8_t* srow = src.data() + (size_t)sy * (size_t)sw * 4;
+        uint8_t* drow = outBgra + (size_t)dy * (size_t)dim * 4;
+        for (uint32_t dx = 0; dx < dim; dx++) {
+            uint32_t sx = (uint32_t)((uint64_t)dx * sw / dim);
+            const uint8_t* sp = srow + (size_t)sx * 4;
+            uint8_t* dp = drow + (size_t)dx * 4;
+            dp[0] = sp[0];
+            dp[1] = sp[1];
+            dp[2] = sp[2];
+            dp[3] = sp[3];
+        }
+    }
+    return true;
+}
+
+static bool ReadBoundedStream(IStream* pstream, std::vector<uint8_t>& out) {
         LARGE_INTEGER zero = {};
         pstream->Seek(zero, STREAM_SEEK_SET, nullptr);
         out.clear();

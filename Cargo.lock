@@ -166,12 +166,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc7bb162ec39d46ab1ca8c77bf72e890535becd1751bb45f64c597edb4c8c6b3"
 
 [[package]]
+name = "alloc-no-stdlib"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a"
+
+[[package]]
 name = "alloc-stdlib"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195"
 dependencies = [
- "alloc-no-stdlib",
+ "alloc-no-stdlib 2.0.4",
 ]
 
 [[package]]
@@ -597,6 +603,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "base64"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+
+[[package]]
 name = "bindgen"
 version = "0.72.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -711,9 +723,9 @@ version = "8.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5cc91aac060a7a1e25823bdccbfb6af1875b88f17c6daac97894eed8207166b3"
 dependencies = [
- "alloc-no-stdlib",
+ "alloc-no-stdlib 2.0.4",
  "alloc-stdlib",
- "brotli-decompressor",
+ "brotli-decompressor 5.0.3",
 ]
 
 [[package]]
@@ -722,8 +734,17 @@ version = "5.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a32acac15fe1967bc3986b2a6347dffc965602354ea6f450ad07e8bfd253583"
 dependencies = [
- "alloc-no-stdlib",
+ "alloc-no-stdlib 2.0.4",
  "alloc-stdlib",
+]
+
+[[package]]
+name = "brotli-decompressor"
+version = "6.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "968e28b51837a735d00f25c8d10cca6ab376cec4813a65bb8eab1bbce97502c2"
+dependencies = [
+ "alloc-no-stdlib 3.0.0",
 ]
 
 [[package]]
@@ -907,6 +928,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6972a9d60fcd316c19fb3fd476a164a844692b6941f705552e4787a66217f44c"
 dependencies = [
  "error-code",
+]
+
+[[package]]
+name = "codepage"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bdff162541cd8b79de82e2edcc7eff3a8c2a6dc3d75152636028f96d93de3b26"
+dependencies = [
+ "encoding_rs",
 ]
 
 [[package]]
@@ -1359,6 +1389,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e4cadcff7a5353ba72b7fea76bf2122b5ebdbc68e8155aa56dfdea90083fe1b"
 dependencies = [
  "bytemuck",
+]
+
+[[package]]
+name = "embedded-io"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9eb1aa714776b75c7e67e1da744b81a129b3ff919c8712b5e1b32252c1f07cc7"
+
+[[package]]
+name = "emf-core"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "39d2536e6d586ca33ffc6007c725294d933be4670a2dea61da9434933f43e469"
+dependencies = [
+ "embedded-io",
+ "snafu",
+ "strum 0.28.0",
+ "wmf-core",
 ]
 
 [[package]]
@@ -1838,7 +1886,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "log",
  "peniko",
- "png",
+ "png 0.18.1",
  "skrifa 0.44.0",
  "smallvec",
  "vello_common",
@@ -2063,6 +2111,12 @@ dependencies = [
 
 [[package]]
 name = "hayro-ccitt"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2866f0d976e76497480b853d5e258dab6e4b89ecfe991124e08f15dfa8fd03ad"
+
+[[package]]
+name = "hayro-ccitt"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "adbed896e99325bc312778bb9c9c289d795d51c12775c44dd5e4352f679c7e46"
@@ -2112,12 +2166,34 @@ dependencies = [
 
 [[package]]
 name = "hayro-jbig2"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "000e025850f4592ddcaee85640db70704151f2bafd43b6f431aa5b6a2c6a35a9"
+dependencies = [
+ "fearless_simd 1.4.0",
+ "hayro-ccitt 0.4.0",
+ "image",
+]
+
+[[package]]
+name = "hayro-jbig2"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb5c7f3a4eb551c2bb7fa16e268f728d4bc2a5c9b090554b8dc0ee2503fb5840"
 dependencies = [
  "fearless_simd 1.4.0",
- "hayro-ccitt",
+ "hayro-ccitt 0.5.0",
+]
+
+[[package]]
+name = "hayro-jpeg2000"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "122c5f834c37a2260b9c851bb8be685cf539b2a8b94b704a931ef7d2525d5835"
+dependencies = [
+ "fearless_simd 1.4.0",
+ "image",
+ "moxcms",
 ]
 
 [[package]]
@@ -2142,9 +2218,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6ced8279487b029813f6cc05399099fa34df6fa23d8f7b0d41d972c49d5b30d"
 dependencies = [
  "flate2",
- "hayro-ccitt",
- "hayro-jbig2",
- "hayro-jpeg2000",
+ "hayro-ccitt 0.5.0",
+ "hayro-jbig2 0.4.0",
+ "hayro-jpeg2000 0.5.0",
  "memchr",
  "rustc-hash 2.1.5",
  "smallvec",
@@ -2335,7 +2411,7 @@ dependencies = [
  "image-webp",
  "moxcms",
  "num-traits",
- "png",
+ "png 0.18.1",
  "qoi",
  "tiff",
  "zune-core",
@@ -2497,6 +2573,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "jpeg-decoder"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00810f1d8b74be64b13dbf3db89ac67740615d6c891f0e7b6179326533011a07"
+
+[[package]]
+name = "jpeg-encoder"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
+
+[[package]]
 name = "jpeg2k"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2596,7 +2684,7 @@ version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d032bcec660647828527ff42c6f5776d2fd44b8357f9f6d9ac6dc07218e46"
 dependencies = [
- "brotli-decompressor",
+ "brotli-decompressor 5.0.3",
  "jxl-bitstream",
  "jxl-frame",
  "jxl-grid",
@@ -2628,7 +2716,7 @@ version = "0.12.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d36c662923f47586880211f3bc7c0d83fb3a9b410d278c7bde93450748abeef3"
 dependencies = [
- "brotli-decompressor",
+ "brotli-decompressor 5.0.3",
  "bytemuck",
  "image",
  "jxl-bitstream",
@@ -3722,6 +3810,19 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "png"
+version = "0.17.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82151a2fc869e011c153adc57cf2789ccb8d9906ce52c0b39a6b5697749d7526"
+dependencies = [
+ "bitflags 1.3.2",
+ "crc32fast",
+ "fdeflate",
+ "flate2",
+ "miniz_oxide 0.8.9",
+]
+
+[[package]]
+name = "png"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61"
@@ -4578,6 +4679,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "snafu"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e45cb604038abb7b926b679887b3226d8d0f23874b66623625a0454be425a4b7"
+dependencies = [
+ "snafu-derive",
+]
+
+[[package]]
+name = "snafu-derive"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "287f59010008f0d7cf5e3b03196d666c1acc46c8d3e9cf34c28a1a7157601e72"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "spin"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4603,6 +4725,146 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "stet"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6bdce0f50d95dd21b8970eb9de0ae0111c270ee0834647876eb0e85f623d2c2f"
+dependencies = [
+ "stet-core",
+ "stet-engine",
+ "stet-fonts",
+ "stet-graphics",
+ "stet-ops",
+ "stet-pdf",
+ "stet-render",
+]
+
+[[package]]
+name = "stet-core"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00f59be9b03e69107c18bd63a67c15fe60433fd97c479fce1bc8743efcbfa48d"
+dependencies = [
+ "flate2",
+ "hayro-jbig2 0.3.1",
+ "hayro-jpeg2000 0.4.1",
+ "jpeg-encoder",
+ "moxcms",
+ "rustc-hash 2.1.5",
+ "serde",
+ "serde_json",
+ "sha2",
+ "stet-fonts",
+ "stet-graphics",
+ "thiserror 2.0.24",
+ "weezl",
+]
+
+[[package]]
+name = "stet-engine"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e93a736728d303a569f9ede33571a315cf8344cbcc5e83b7d033956f7745ac1"
+dependencies = [
+ "stet-core",
+ "stet-ops",
+]
+
+[[package]]
+name = "stet-fonts"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7057c9abbe45cd4f54bd78c54d6db331d4e371a71c007d43b1b4f54e45dd40e8"
+dependencies = [
+ "flate2",
+ "rustc-hash 2.1.5",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "stet-graphics"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "921d5907a5d54dd0e12555e1b7d0bb3ae2bc5c7bb98813df14ee4a8e545e4015"
+dependencies = [
+ "fax",
+ "glob",
+ "hayro-ccitt 0.4.0",
+ "jpeg-decoder",
+ "moxcms",
+ "sha2",
+ "stet-fonts",
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "stet-ops"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "48443d1748a036ab9ed683718c4d0920d09c12163f807dd091dd4faeb03c3626"
+dependencies = [
+ "flate2",
+ "rustc-hash 2.1.5",
+ "stet-core",
+ "stet-fonts",
+ "stet-graphics",
+]
+
+[[package]]
+name = "stet-pdf"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d10c0892ebb95d9106c1603533840bc4f5f3345559dec864c141ee01cb7d0af"
+dependencies = [
+ "flate2",
+ "stet-core",
+ "stet-fonts",
+ "stet-graphics",
+]
+
+[[package]]
+name = "stet-render"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3da9c4d5a24562f70be707d055b2f00aaab33fa9c86ac4ada4af83c00cd2592"
+dependencies = [
+ "png 0.17.16",
+ "rayon",
+ "stet-core",
+ "stet-fonts",
+ "stet-graphics",
+ "stet-tiny-skia",
+]
+
+[[package]]
+name = "stet-tiny-skia"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ade355bad5680e11e58345d9db74cf94803fe9c5b56c98d2b44b31c1225a4be"
+dependencies = [
+ "arrayref",
+ "arrayvec",
+ "bytemuck",
+ "cfg-if",
+ "log",
+ "png 0.17.16",
+ "stet-tiny-skia-path",
+]
+
+[[package]]
+name = "stet-tiny-skia-path"
+version = "0.11.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc2aeeb2536dff51e105317e18badc2d271651f5b4d9c803b5d3bff0d8a75a32"
+dependencies = [
+ "arrayref",
+ "bytemuck",
+ "strict-num",
+]
 
 [[package]]
 name = "strict-num"
@@ -4975,7 +5237,7 @@ dependencies = [
  "bytemuck",
  "cfg-if",
  "log",
- "png",
+ "png 0.18.1",
  "tiny-skia-path 0.12.0",
 ]
 
@@ -5181,7 +5443,7 @@ dependencies = [
 
 [[package]]
 name = "ufo-neo"
-version = "27.1.0"
+version = "27.2.0"
 dependencies = [
  "base64 0.22.1",
  "bytemuck",
@@ -5189,6 +5451,7 @@ dependencies = [
  "chrono",
  "eframe",
  "egui-phosphor",
+ "emf-core",
  "encoding_rs",
  "flate2",
  "gltf",
@@ -5205,8 +5468,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "skrifa 0.49.0",
+ "stet",
  "texture2ddecoder",
  "winresource",
+ "wuff",
  "zenavif",
  "zenpixels-convert",
  "zip",
@@ -5374,7 +5640,7 @@ dependencies = [
  "guillotiere",
  "log",
  "peniko",
- "png",
+ "png 0.18.1",
  "smallvec",
  "thiserror 2.0.24",
 ]
@@ -5388,7 +5654,7 @@ dependencies = [
  "bytemuck",
  "glifo",
  "hashbrown 0.17.2",
- "png",
+ "png 0.18.1",
  "vello_common",
 ]
 
@@ -6210,10 +6476,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
+name = "wmf-core"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61661b3cfd7134c6c1bee72d4f161b2f8a36ffd52d179f8772bd5a2ae10dd78c"
+dependencies = [
+ "base64 0.23.1",
+ "codepage",
+ "embedded-io",
+ "encoding_rs",
+ "snafu",
+ "strum 0.28.0",
+ "unicode-segmentation",
+ "unicode-width 0.2.3",
+]
+
+[[package]]
 name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+
+[[package]]
+name = "wuff"
+version = "0.2.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6a992b57b3d1ee972b2e3fd9225e44793104d49818836dd812d5459187712dd"
+dependencies = [
+ "brotli-decompressor 6.4.2",
+ "bytes",
+ "flate2",
+]
 
 [[package]]
 name = "x11-dl"

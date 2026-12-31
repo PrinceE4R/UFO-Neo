@@ -49,6 +49,7 @@ pub struct PdfViewOptions {
     pub render_scale: f32,
     pub page_dirty: bool,
     pub filter_dirty: bool,
+    pub show_text_panel: bool,
     pub last_theme_key: (bool, Color32, Color32, Color32),
 }
 
@@ -67,6 +68,7 @@ impl Default for PdfViewOptions {
             render_scale: 2.0,
             page_dirty: true,
             filter_dirty: true,
+            show_text_panel: false,
             last_theme_key: (
                 true,
                 Color32::TRANSPARENT,
@@ -103,11 +105,21 @@ pub struct LoadedPdf {
     pub cached_height: u32,
     pub raw_page_rgba: Vec<u8>,
     pub filtered_page_rgba: Vec<u8>,
+    pub cached_text_page: Option<usize>,
+    pub cached_page_text: String,
 }
 
 impl LoadedPdf {
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
-        let pdf = Pdf::new(bytes.clone()).map_err(|e| format!("PDF parse error: {:?}", e))?;
+        // PdfCraft safety cap: reject hostile >256 MB PDFs before parser allocation
+        const MAX_PDF_BYTES: usize = 256 * 1024 * 1024;
+        if bytes.len() > MAX_PDF_BYTES {
+            return Err(format!("PDF exceeds 256 MB safety limit ({} MB)", bytes.len() / (1024 * 1024)));
+        }
+        let bytes_for_parse = bytes.clone();
+        let pdf = std::panic::catch_unwind(move || Pdf::new(bytes_for_parse))
+            .map_err(|_| "PDF parser panicked on malformed input".to_string())?
+            .map_err(|e| format!("PDF parse error: {:?}", e))?;
         let pages = pdf.pages();
         let page_count = pages.len();
         if page_count == 0 {
@@ -123,6 +135,8 @@ impl LoadedPdf {
             cached_height: 0,
             raw_page_rgba: Vec::new(),
             filtered_page_rgba: Vec::new(),
+            cached_text_page: None,
+            cached_page_text: String::new(),
         })
     }
 
@@ -130,24 +144,35 @@ impl LoadedPdf {
         let pages = self.pdf.pages();
         let idx = page_idx.min(pages.len().saturating_sub(1));
         let page = &pages[idx];
-        let (pt_w, pt_h) = page.render_dimensions();
+        let (raw_w, raw_h) = page.render_dimensions();
+        // PdfCraft #1770 guard: sanitize non-finite / sub-pixel page dimensions so vello_common never allocates 0-width pixmaps
+        let pt_w = if raw_w.is_finite() && raw_w >= 1.0 { raw_w } else { 612.0 };
+        let pt_h = if raw_h.is_finite() && raw_h >= 1.0 { raw_h } else { 792.0 };
         self.current_page_pt = (pt_w, pt_h);
 
         let max_pt = pt_w.max(pt_h).max(1.0);
         let clamped_scale = desired_scale.clamp(0.75, (MAX_RENDER_DIM / max_pt).clamp(0.75, 4.0));
 
-        let cache = RenderCache::new();
-        let pixmap = hayro::render(
-            page,
-            &cache,
-            &InterpreterSettings::default(),
-            &RenderSettings::default(),
-            &PixmapSettings {
-                x_scale: clamped_scale,
-                y_scale: clamped_scale,
-                bg_color: WHITE,
-            },
-        );
+        let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let cache = RenderCache::new();
+            hayro::render(
+                page,
+                &cache,
+                &InterpreterSettings::default(),
+                &RenderSettings::default(),
+                &PixmapSettings {
+                    x_scale: clamped_scale,
+                    y_scale: clamped_scale,
+                    bg_color: WHITE,
+                },
+            )
+        }));
+        let Ok(pixmap) = rendered else {
+            self.cached_width = 0;
+            self.cached_height = 0;
+            self.raw_page_rgba.clear();
+            return;
+        };
 
         let w = pixmap.width() as u32;
         let h = pixmap.height() as u32;
@@ -200,6 +225,23 @@ impl LoadedPdf {
         } else {
             &self.raw_page_rgba
         }
+    }
+
+    /// Ensure selectable text for `page_idx` is extracted and cached (uses `pdftotext` when installed,
+    /// falling back to a built-in pure-Rust PDF stream text decoder).
+    pub fn ensure_page_text(&mut self, page_idx: usize) -> &str {
+        if self.cached_text_page != Some(page_idx) {
+            let extracted = try_pdftotext_page(&self.raw_bytes, page_idx)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| extract_pdf_text_fallback(&self.raw_bytes));
+            self.cached_page_text = if extracted.trim().is_empty() {
+                "(No selectable text layer found on this page — scanned/image PDF.)".to_string()
+            } else {
+                extracted
+            };
+            self.cached_text_page = Some(page_idx);
+        }
+        &self.cached_page_text
     }
 }
 
@@ -467,6 +509,95 @@ pub fn render_pdf_viewer(
             Stroke::new(1.0_f32, border_col),
             StrokeKind::Outside,
         );
+
+        // Floating top-right pill bar for Selectable Text Mode & 1-click Copy Page Text
+        let bar_rect = Rect::from_min_size(
+            Pos2::new((canvas_rect.right() - 250.0).max(canvas_rect.left() + 8.0), canvas_rect.top() + 10.0),
+            Vec2::new(240.0, 28.0),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let copy_btn = ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(format!("{} COPY PAGE", egui_phosphor::regular::COPY))
+                                .monospace()
+                                .size(10.0)
+                                .color(p.text_primary),
+                        )
+                        .fill(p.bg_surface.gamma_multiply(0.92))
+                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                        .corner_radius(CornerRadius::same(12)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if copy_btn.clicked() {
+                    let txt = doc.ensure_page_text(opts.current_page).to_string();
+                    ui.ctx().copy_text(txt);
+                }
+                let sel_btn = ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(format!("{} SELECT TEXT", egui_phosphor::regular::TEXT_T))
+                                .monospace()
+                                .size(10.0)
+                                .color(if opts.show_text_panel { p.on_accent } else { p.text_primary }),
+                        )
+                        .fill(if opts.show_text_panel { p.accent } else { p.bg_surface.gamma_multiply(0.92) })
+                        .stroke(Stroke::new(1.0_f32, if opts.show_text_panel { p.accent } else { p.border_subtle }))
+                        .corner_radius(CornerRadius::same(12)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if sel_btn.clicked() {
+                    opts.show_text_panel = !opts.show_text_panel;
+                }
+            });
+        });
+
+        // Selectable Text Drawer overlay (drag-highlight & Ctrl+C any text from the active PDF page!)
+        if opts.show_text_panel {
+            let page_text = doc.ensure_page_text(opts.current_page).to_string();
+            let panel_w = (canvas_rect.width() * 0.42).clamp(260.0, 520.0);
+            let panel_rect = Rect::from_min_max(
+                Pos2::new(canvas_rect.right() - panel_w - 10.0, canvas_rect.top() + 44.0),
+                Pos2::new(canvas_rect.right() - 10.0, canvas_rect.bottom() - 12.0),
+            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(panel_rect), |ui| {
+                egui::Frame::new()
+                    .fill(p.bg_surface.gamma_multiply(0.96))
+                    .stroke(Stroke::new(1.0_f32, p.border_strong))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "PAGE {} TEXT (HIGHLIGHT & CTRL+C)",
+                                    opts.current_page + 1
+                                ))
+                                .monospace()
+                                .size(10.0)
+                                .strong()
+                                .color(p.accent_text),
+                            );
+                        });
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("pdf_sel_text", opts.current_page))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let mut buf = page_text;
+                                ui.add_sized(
+                                    ui.available_size(),
+                                    egui::TextEdit::multiline(&mut buf)
+                                        .font(FontId::proportional(13.0))
+                                        .text_color(p.text_primary)
+                                        .frame(false)
+                                        .interactive(true),
+                                );
+                            });
+                    });
+            });
+        }
     }
 }
 
@@ -695,4 +826,135 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
         hue_to_rgb(h),
         hue_to_rgb(h - 1.0 / 3.0),
     )
+}
+
+
+fn try_pdftotext_page(raw_pdf: &[u8], page_idx: usize) -> Option<String> {
+    let tmp = std::env::temp_dir().join(format!(
+        "ufo_pdftxt_{}_{}.pdf",
+        std::process::id(),
+        page_idx
+    ));
+    std::fs::write(&tmp, raw_pdf).ok()?;
+    let page_num = (page_idx + 1).to_string();
+    let mut cmd = std::process::Command::new("pdftotext");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd
+        .args(["-f", &page_num, "-l", &page_num, "-layout"])
+        .arg(&tmp)
+        .arg("-")
+        .output()
+        .ok();
+    let _ = std::fs::remove_file(&tmp);
+    let out = out?;
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        None
+    }
+}
+
+/// Pure-Rust fallback PDF text extractor: decompresses FlateDecode content streams and decodes `Tj`/`TJ` text runs.
+fn extract_pdf_text_fallback(raw: &[u8]) -> String {
+    use std::io::Read;
+    let mut out = String::new();
+    let mut pos = 0usize;
+    let mut streams_scanned = 0usize;
+
+    while pos < raw.len() && streams_scanned < 40 && out.len() < 48_000 {
+        let Some(rel) = raw[pos..].windows(6).position(|w| w == b"stream") else {
+            break;
+        };
+        let mut s_start = pos + rel + 6;
+        if s_start < raw.len() && raw[s_start] == b'\r' {
+            s_start += 1;
+        }
+        if s_start < raw.len() && raw[s_start] == b'\n' {
+            s_start += 1;
+        }
+        let Some(end_rel) = raw[s_start..].windows(9).position(|w| w == b"endstream") else {
+            break;
+        };
+        let stream_slice = &raw[s_start..s_start + end_rel];
+        pos = s_start + end_rel + 9;
+        streams_scanned += 1;
+
+        let mut decompressed = Vec::new();
+        let data: &[u8] = {
+            let mut dec = flate2::read::ZlibDecoder::new(stream_slice);
+            if dec.read_to_end(&mut decompressed).is_ok() && !decompressed.is_empty() {
+                &decompressed
+            } else {
+                stream_slice
+            }
+        };
+
+        if !data.windows(2).any(|w| w == b"BT") {
+            continue;
+        }
+        let text_chunk = extract_tj_strings_from_stream(data);
+        if !text_chunk.trim().is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(text_chunk.trim());
+        }
+    }
+    out
+}
+
+fn extract_tj_strings_from_stream(data: &[u8]) -> String {
+    let mut out = String::new();
+    let mut i = 0usize;
+    let n = data.len();
+    while i < n {
+        if data[i] == b'(' {
+            i += 1;
+            let mut depth = 1usize;
+            let mut cur = String::new();
+            while i < n && depth > 0 {
+                let b = data[i];
+                if b == b'\\' && i + 1 < n {
+                    i += 1;
+                    let esc = data[i];
+                    match esc {
+                        b'n' => cur.push('\n'),
+                        b'r' => cur.push('\r'),
+                        b't' => cur.push('\t'),
+                        b'(' | b')' | b'\\' => cur.push(esc as char),
+                        _ => {}
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'(' {
+                    depth += 1;
+                    cur.push('(');
+                } else if b == b')' {
+                    depth -= 1;
+                    if depth > 0 {
+                        cur.push(')');
+                    }
+                } else if (0x20..=0x7E).contains(&b) {
+                    cur.push(b as char);
+                }
+                i += 1;
+            }
+            if !cur.is_empty() {
+                out.push_str(&cur);
+            }
+        } else if i + 1 < n && data[i] == b'T' && (data[i + 1] == b'd' || data[i + 1] == b'D' || data[i + 1] == b'*') {
+            if !out.ends_with('\n') && !out.is_empty() {
+                out.push('\n');
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out
 }

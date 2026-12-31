@@ -186,7 +186,7 @@ pub fn render_topbar(
                         actions.toggle_fullscreen = true;
                     }
 
-                    // 5. Reload current/selected tab from disk (between scroll right and fullscreen)
+                    // 5. Reload current/selected tab from disk
                     if !tabs.is_empty() {
                         let rel_resp = pill_button(
                             ui,
@@ -194,7 +194,7 @@ pub fn render_topbar(
                             false,
                             p,
                         );
-                        track_tooltip(&rel_resp, "RELOAD ACTIVE FILE (F5 / CTRL+R)");
+                        track_tooltip(&rel_resp, "RELOAD ACTIVE FILE & THUMBNAILS (F5 / CTRL+R)");
                         if rel_resp.clicked() {
                             actions.reload_active = true;
                         }

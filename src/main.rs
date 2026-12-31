@@ -28,6 +28,13 @@ fn main() -> eframe::Result<()> {
         match arg.as_str() {
             "--new-window" => new_window = true,
             "--paused" => start_paused = true,
+            "--max-file-mb" => {
+                if let Some(val) = args.next() {
+                    if let Ok(mb) = val.parse::<u64>() {
+                        app::set_max_file_mb(mb);
+                    }
+                }
+            }
             "--seek" => {
                 if let Some(val) = args.next() {
                     if let Ok(s) = val.parse::<f64>() {

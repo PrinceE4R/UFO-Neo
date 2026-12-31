@@ -184,7 +184,8 @@ impl VideoStreamWorker {
             "FFMPEG NOT FOUND ON PATH — INSTALL FFMPEG FOR 100% VIDEO & MOVIE PLAYBACK".to_string()
         })?;
 
-        let vf = format!("scale={}:{}:flags=fast_bilinear", out_w, out_h);
+        // FilmCraft color-range fix: preserve full-range yuvj420p vs limited-range without crushing blacks
+        let vf = format!("scale={}:{}:flags=lanczos:in_range=auto:out_range=full", out_w, out_h);
         let mut cmd = silent_command(&ffmpeg);
         cmd.args(["-v", "quiet"]);
         if seek_secs > 0.05 {
@@ -220,7 +221,10 @@ impl VideoStreamWorker {
         let stop_for_thread = Arc::clone(&stop_flag);
         let (tx, rx) = mpsc::sync_channel::<DecodedFrame>(8);
         let frame_bytes = (out_w as usize) * (out_h as usize) * 4;
-        let frame_dur = 1.0 / (fps.max(1.0) as f64);
+        // FilmCraft exact integer tick timebase (254,016,000,000 ticks/sec divides 23.976/29.97/59.94/48kHz cleanly)
+        const TICKS_PER_SEC: u128 = 254_016_000_000;
+        let ticks_per_frame: u128 = ((TICKS_PER_SEC as f64) / (fps.max(1.0) as f64)).round().max(1.0) as u128;
+        let seek_ticks: u128 = (seek_secs.max(0.0) * (TICKS_PER_SEC as f64)).round() as u128;
 
         std::thread::spawn(move || {
             let mut frame_idx: u64 = 0;
@@ -248,7 +252,8 @@ impl VideoStreamWorker {
                 if eof || read_so_far < frame_bytes {
                     break;
                 }
-                let pts_secs = seek_secs + frame_idx as f64 * frame_dur;
+                let pts_ticks = seek_ticks.saturating_add((frame_idx as u128).saturating_mul(ticks_per_frame));
+                let pts_secs = (pts_ticks as f64) / (TICKS_PER_SEC as f64);
                 frame_idx += 1;
                 if tx.send(DecodedFrame { pts_secs, rgba: buf }).is_err() {
                     break;
@@ -307,6 +312,7 @@ pub struct VideoPlayer {
     pub active_audio_track: usize,
     pub subtitles_enabled: bool,
     pub active_sub_track: Option<usize>,
+    pub external_sub_name: Option<String>,
     pub subtitle_cues: Vec<SubtitleCue>,
     pub error_msg: Option<String>,
     pub ffmpeg_missing: bool,
@@ -390,6 +396,7 @@ impl VideoPlayer {
             active_audio_track: 0,
             subtitles_enabled: !subtitle_cues.is_empty(),
             active_sub_track,
+            external_sub_name: None,
             subtitle_cues,
             error_msg: if ffmpeg_missing {
                 Some("FFMPEG NOT DETECTED — INSTALL FFMPEG FOR 100% VIDEO PLAYBACK".to_string())
@@ -592,6 +599,7 @@ impl VideoPlayer {
 
     pub fn switch_subtitle_track(&mut self, ord: Option<usize>) {
         self.active_sub_track = ord;
+        self.external_sub_name = None;
         match ord {
             Some(o) => {
                 self.subtitle_cues = extract_embedded_subtitles(&self.path, o);
@@ -600,6 +608,19 @@ impl VideoPlayer {
             None => {
                 self.subtitles_enabled = false;
             }
+        }
+    }
+
+    pub fn load_external_subtitle_file(&mut self, sub_path: &Path) {
+        let cues = crate::viewers::media_probe::parse_subtitle_file(sub_path);
+        if !cues.is_empty() {
+            self.subtitle_cues = cues;
+            self.active_sub_track = None;
+            self.external_sub_name = sub_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_string());
+            self.subtitles_enabled = true;
         }
     }
 
@@ -823,7 +844,7 @@ fn apply_crt_filter_parallel(
         p.bg_canvas.g() as f32 / 255.0,
         p.bg_canvas.b() as f32 / 255.0,
     ];
-    let canvas_rgb = [
+    let _canvas_rgb = [
         p.bg_canvas.r() as f32 / 255.0,
         p.bg_canvas.g() as f32 / 255.0,
         p.bg_canvas.b() as f32 / 255.0,
@@ -875,19 +896,23 @@ fn apply_crt_filter_parallel(
                         let d = local_row + x * 4;
                         let (sx, sy, vig_u8) = lut_ref[lut_row + x];
                         if sx == u16::MAX {
-                            // Clean void background; optional outer drop-shadow edge glow only when toggled ON
+                            // Transparent out-of-bezel alpha so any canvas theme color shows seamlessly
                             let amb = if cfg.edge_glow && cfg.mode != CrtMode::Cctv {
-                                (vig_u8 as f32 * (1.0 / 255.0)) * (0.14 * bloom_gain.clamp(0.0, 1.5))
+                                ((vig_u8 as f32 * (1.0 / 255.0)) * (0.24 * bloom_gain.clamp(0.0, 1.5))).clamp(0.0, 1.0)
                             } else {
                                 0.0
                             };
-                            let r = (canvas_rgb[0] + maj[0] * amb).clamp(0.0, 1.0);
-                            let g = (canvas_rgb[1] + maj[1] * amb).clamp(0.0, 1.0);
-                            let b = (canvas_rgb[2] + maj[2] * amb).clamp(0.0, 1.0);
-                            dst_band[d] = (r * 255.0) as u8;
-                            dst_band[d + 1] = (g * 255.0) as u8;
-                            dst_band[d + 2] = (b * 255.0) as u8;
-                            dst_band[d + 3] = 255;
+                            if amb > 0.004 {
+                                dst_band[d] = (maj[0] * 255.0) as u8;
+                                dst_band[d + 1] = (maj[1] * 255.0) as u8;
+                                dst_band[d + 2] = (maj[2] * 255.0) as u8;
+                                dst_band[d + 3] = (amb * 255.0) as u8;
+                            } else {
+                                dst_band[d] = 0;
+                                dst_band[d + 1] = 0;
+                                dst_band[d + 2] = 0;
+                                dst_band[d + 3] = 0;
+                            }
                             continue;
                         }
 
@@ -1148,7 +1173,8 @@ pub fn render_video_viewer(
     let draw_rect = Rect::from_center_size(avail.center(), draw_size);
 
     if let Some(tex_id) = gpu_crt_tex_id.or_else(|| player.video_tex.as_ref().map(|t| t.id())) {
-        painter.image(
+        let vid_painter = painter.with_clip_rect(avail);
+        vid_painter.image(
             tex_id,
             draw_rect,
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),

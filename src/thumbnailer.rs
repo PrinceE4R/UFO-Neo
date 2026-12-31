@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Headless OS Thumbnail Renderer for Windows Explorer (COM ShellEx) & Linux (.thumbnailer).
 //!
 //! Invoked via:
@@ -74,20 +75,7 @@ pub fn run_thumbnail_cli(
     let rgba = render_file_thumbnail_card(input, dim)?;
 
     if raw_bgra {
-        let mut out = Vec::with_capacity(8 + (dim * dim * 4) as usize);
-        out.extend_from_slice(&dim.to_le_bytes());
-        out.extend_from_slice(&dim.to_le_bytes());
-        // Premultiplied BGRA for Win32 CreateDIBSection / WTSAT_ARGB
-        for px in rgba.chunks_exact(4) {
-            let a = px[3] as u32;
-            let b = ((px[2] as u32 * a + 127) / 255) as u8;
-            let g = ((px[1] as u32 * a + 127) / 255) as u8;
-            let r = ((px[0] as u32 * a + 127) / 255) as u8;
-            out.push(b);
-            out.push(g);
-            out.push(r);
-            out.push(px[3]);
-        }
+        let out = encode_premul_bgra(dim, &rgba);
         std::fs::write(output, &out)
             .map_err(|e| format!("Failed to write BGRA thumbnail: {}", e))?;
     } else {
@@ -97,6 +85,173 @@ pub fn run_thumbnail_cli(
             .map_err(|e| format!("Failed to save PNG thumbnail: {}", e))?;
     }
     Ok(())
+}
+
+fn encode_premul_bgra(dim: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + (dim * dim * 4) as usize);
+    out.extend_from_slice(&dim.to_le_bytes());
+    out.extend_from_slice(&dim.to_le_bytes());
+    // Premultiplied BGRA for Win32 CreateDIBSection / WTSAT_ARGB
+    for px in rgba.chunks_exact(4) {
+        let a = px[3] as u32;
+        out.push(((px[2] as u32 * a + 127) / 255) as u8);
+        out.push(((px[1] as u32 * a + 127) / 255) as u8);
+        out.push(((px[0] as u32 * a + 127) / 255) as u8);
+        out.push(px[3]);
+    }
+    out
+}
+
+/// Deterministic FNV-1a 64-bit content hash (file_size_u64_le + head_64kb + tail_64kb).
+/// Matches `native/ufo_thumb_provider.cpp` bit-for-bit across both disk files and COM `IStream`.
+pub fn compute_content_thumb_hash(path: &Path) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    const CHUNK: u64 = 65_536;
+    let mut f = std::fs::File::open(path).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let prime: u64 = 0x0000_0100_0000_01b3;
+    let mut mix = |buf: &[u8]| {
+        for &b in buf {
+            h ^= b as u64;
+            h = h.wrapping_mul(prime);
+        }
+    };
+    mix(&file_len.to_le_bytes());
+    let mut buf = vec![0u8; CHUNK as usize];
+    let head_want = file_len.min(CHUNK) as usize;
+    if head_want > 0 {
+        let mut got = 0usize;
+        while got < head_want {
+            let n = f.read(&mut buf[got..head_want]).ok()?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        mix(&buf[..got]);
+    }
+    if file_len > CHUNK {
+        let tail_off = file_len - CHUNK;
+        f.seek(SeekFrom::Start(tail_off)).ok()?;
+        let mut got = 0usize;
+        while got < CHUNK as usize {
+            let n = f.read(&mut buf[got..CHUNK as usize]).ok()?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        mix(&buf[..got]);
+    }
+    Some(format!("{:016x}", h))
+}
+
+fn shared_thumb_cache_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStringExt;
+
+        #[repr(C)]
+        struct Guid {
+            data1: u32,
+            data2: u16,
+            data3: u16,
+            data4: [u8; 8],
+        }
+        // FOLDERID_LocalAppDataLow (readable by both Medium-integrity app & Low-integrity dllhost.exe)
+        const FOLDERID_LOCAL_APP_DATA_LOW: Guid = Guid {
+            data1: 0xA520_A1A4,
+            data2: 0x1780,
+            data3: 0x4FF6,
+            data4: [0xBD, 0x18, 0x16, 0x73, 0x43, 0xC5, 0xAF, 0x16],
+        };
+        #[link(name = "shell32")]
+        extern "system" {
+            fn SHGetKnownFolderPath(
+                rfid: *const Guid,
+                dw_flags: u32,
+                h_token: *mut c_void,
+                ppsz_path: *mut *mut u16,
+            ) -> i32;
+        }
+        #[link(name = "ole32")]
+        extern "system" {
+            fn CoTaskMemFree(pv: *mut c_void);
+        }
+        unsafe {
+            let mut ptr: *mut u16 = std::ptr::null_mut();
+            if SHGetKnownFolderPath(&FOLDERID_LOCAL_APP_DATA_LOW, 0, std::ptr::null_mut(), &mut ptr) >= 0
+                && !ptr.is_null()
+            {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let os = std::ffi::OsString::from_wide(std::slice::from_raw_parts(ptr, len));
+                CoTaskMemFree(ptr as *mut c_void);
+                return Some(std::path::PathBuf::from(os).join("UFO-Neo").join("thumbs"));
+            }
+        }
+        std::env::var_os("USERPROFILE")
+            .map(|u| std::path::PathBuf::from(u).join("AppData").join("LocalLow").join("UFO-Neo").join("thumbs"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join("Library/Caches/ufo-neo/thumbs"))
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join(".cache/ufo-neo/thumbs"))
+    }
+}
+
+/// Persist the exact right-panel preview bitmap so Windows Explorer (`ufo_thumb_*.dll`) displays it verbatim.
+pub fn save_shared_preview_cache(path: &Path, dim: u32, rgba: &[u8]) {
+    if rgba.len() != (dim as usize) * (dim as usize) * 4 {
+        return;
+    }
+    let Some(hash) = compute_content_thumb_hash(path) else {
+        return;
+    };
+    let Some(dir) = shared_thumb_cache_dir() else {
+        return;
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let final_path = dir.join(format!("{}.bgra", hash));
+    let tmp_path = dir.join(format!("{}.{}.tmp", hash, std::process::id()));
+    let encoded = encode_premul_bgra(dim, rgba);
+    if std::fs::write(&tmp_path, &encoded).is_ok() {
+        let _ = std::fs::rename(&tmp_path, &final_path);
+    } else {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    // Keep cache bounded (<= 256 files, ~64 MB max)
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        let mut entries: Vec<(std::time::SystemTime, std::path::PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("bgra") {
+                    let mtime = e.metadata().ok()?.modified().ok()?;
+                    Some((mtime, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if entries.len() > 256 {
+            entries.sort_by_key(|(t, _)| *t);
+            for (_, p) in entries.into_iter().take(32) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
 }
 
 fn classify_thumb_style(format: &FileFormat, ext_lower: &str) -> ThumbStyle {
@@ -162,13 +317,14 @@ fn classify_thumb_style(format: &FileFormat, ext_lower: &str) -> ThumbStyle {
     }
 }
 
-/// Render a square `dim x dim` category-shaped minimal UFO - Neo thumbnail for `input`.
+/// Render a clean, frameless `dim x dim` thumbnail for `input` (synced with Windows Explorer DLLs).
 pub fn render_file_thumbnail_card(input: &Path, dim: u32) -> Result<Vec<u8>, String> {
     let w = dim as usize;
     let h = dim as usize;
-    let mut fb = vec![0u8; w * h * 4]; // Transparent outside silhouette
+    let mut fb = vec![0u8; w * h * 4];
+    let full_mask = vec![255u8; w * h];
 
-    // Read file bytes safely (cap for massive videos/archives so Explorer never stalls)
+    // Read file bytes safely (cap for massive videos/archives so UI & file managers never stall)
     let file_len = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
     let bytes = if file_len > MAX_READ_BYTES {
         read_head_bytes(input, 65_536).unwrap_or_default()
@@ -193,12 +349,7 @@ pub fn render_file_thumbnail_card(input: &Path, dim: u32) -> Result<Vec<u8>, Str
         }
     };
 
-    let style = classify_thumb_style(&format, &ext_lower);
-    let df = dim as f32;
-    let stroke_w = (df * 0.024).clamp(2.0, 5.5);
-
-    // Pre-decode images safely so the card silhouette adapts tightly to the image's aspect ratio.
-    let pre_decoded_image = match format {
+    match format {
         FileFormat::Image { kind, .. } => {
             let safe_to_decode = if file_len > MAX_READ_BYTES {
                 false
@@ -214,166 +365,95 @@ pub fn render_file_thumbnail_card(input: &Path, dim: u32) -> Result<Vec<u8>, Str
                 true
             };
             if safe_to_decode {
-                decode_image_file(input, &bytes, kind)
-                    .ok()
-                    .filter(|img| img.width > 0 && img.height > 0 && img.current_rgba(0).is_some())
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-    let adaptive_card = pre_decoded_image
-        .as_ref()
-        .map(|img| compute_adaptive_image_card(img.width, img.height));
-
-    let eval_sdf = |nx: f32, ny: f32| -> f32 {
-        if let Some(card) = adaptive_card {
-            sd_rounded_box(nx - 0.5, ny - card.cy, card.bx, card.by, card.r)
-        } else {
-            eval_shape_sdf(style, nx, ny)
-        }
-    };
-
-    // 1. Precompute interior mask & draw dark backdrop
-    let mut inner_mask = vec![0u8; w * h];
-    for y in 0..h {
-        let ny = (y as f32 + 0.5) / df;
-        for x in 0..w {
-            let nx = (x as f32 + 0.5) / df;
-            let d = eval_sdf(nx, ny) * df;
-            let fill_a = clamp01(0.5 - d);
-            if fill_a > 0.0 {
-                let inner_a = clamp01(0.5 - (d + stroke_w * 0.7));
-                inner_mask[y * w + x] = (inner_a * 255.0) as u8;
-                // Subtle studio vertical gradient inside dark card
-                let g = 1.0 - ny * 0.35;
-                let bg = [
-                    (BG_DARK[0] as f32 * g + BG_DEEP[0] as f32 * (1.0 - g)) as u8,
-                    (BG_DARK[1] as f32 * g + BG_DEEP[1] as f32 * (1.0 - g)) as u8,
-                    (BG_DARK[2] as f32 * g + BG_DEEP[2] as f32 * (1.0 - g)) as u8,
-                    (fill_a * 255.0) as u8,
-                ];
-                blend_px(&mut fb, w, x, y, bg);
-            }
-        }
-    }
-
-    // 2. Compute content viewport box for this silhouette
-    let (vx0, vy0, vx1, vy1) = if let Some(card) = adaptive_card {
-        let inset = stroke_w * 0.65 / df;
-        let wf = w as f32;
-        let hf = h as f32;
-        (
-            ((0.5 - card.bx + inset).clamp(0.0, 1.0) * wf) as usize,
-            ((card.cy - card.by + inset).clamp(0.0, 1.0) * hf) as usize,
-            ((0.5 + card.bx - inset).clamp(0.0, 1.0) * wf) as usize,
-            ((card.cy + card.by - inset).clamp(0.0, 1.0) * hf) as usize,
-        )
-    } else {
-        content_bounds(style, w, h)
-    };
-    let vw = vx1.saturating_sub(vx0).max(16);
-    let vh = vy1.saturating_sub(vy0).max(16);
-
-    // Vector checkerboard backdrop for Category 03
-    if style == ThumbStyle::VectorSquare {
-        let cell = (dim / 20).max(6) as usize;
-        for y in vy0..vy1 {
-            for x in vx0..vx1 {
-                if inner_mask[y * w + x] == 0 {
-                    continue;
-                }
-                let dark = ((x / cell) + (y / cell)) % 2 == 0;
-                let v = if dark { 0x18 } else { 0x24 };
-                let idx = (y * w + x) * 4;
-                fb[idx] = v;
-                fb[idx + 1] = v;
-                fb[idx + 2] = v + 2;
-                fb[idx + 3] = 255;
-            }
-        }
-    }
-
-    // 3. Render live content preview clipped to interior mask
-    let mut rendered_live = false;
-    match format {
-        FileFormat::Image { .. } => {
-            if let Some(ref img) = pre_decoded_image {
-                if let Some(src) = img.current_rgba(0) {
-                    // Use "fit" mode inside the aspect-adapted card so nothing is cropped
-                    blit_masked(
-                        &mut fb,
-                        &inner_mask,
-                        w,
-                        h,
-                        vx0,
-                        vy0,
-                        vw,
-                        vh,
-                        src,
-                        img.width as usize,
-                        img.height as usize,
-                        false,
-                    );
-                    rendered_live = true;
+                if let Ok(img) = decode_image_file(input, &bytes, kind) {
+                    if img.width > 0 && img.height > 0 {
+                        if let Some(src) = img.current_rgba(0) {
+                            if kind.is_vector() {
+                                let pad = (w / 32).max(2);
+                                blit_masked(
+                                    &mut fb,
+                                    &full_mask,
+                                    w,
+                                    h,
+                                    pad,
+                                    pad,
+                                    w.saturating_sub(pad * 2),
+                                    h.saturating_sub(pad * 2),
+                                    src,
+                                    img.width as usize,
+                                    img.height as usize,
+                                    false,
+                                );
+                            } else {
+                                render_frameless_image_with_play(
+                                    &mut fb,
+                                    w,
+                                    h,
+                                    src,
+                                    img.width as usize,
+                                    img.height as usize,
+                                    false,
+                                );
+                            }
+                            return Ok(fb);
+                        }
+                    }
                 }
             }
+            draw_clean_generic_page(&mut fb, w, h, &ext_badge);
         }
         FileFormat::Model3D { kind, .. } => {
+            let pad = (w / 32).max(2);
+            let vw = w.saturating_sub(pad * 2).max(16);
+            let vh = h.saturating_sub(pad * 2).max(16);
             if let Ok(model) = decode_model3d_file(input, &bytes, kind) {
                 let mut m_fb = vec![0u8; vw * vh * 4];
                 if rasterize_model3d_preview(&model, &mut m_fb, vw, vh) {
-                    blit_rgba_masked(&mut fb, &inner_mask, w, h, vx0, vy0, &m_fb, vw, vh);
-                    rendered_live = true;
+                    blit_rgba_masked(&mut fb, &full_mask, w, h, pad, pad, &m_fb, vw, vh);
+                    return Ok(fb);
                 }
             }
+            draw_clean_generic_page(&mut fb, w, h, &ext_badge);
         }
         FileFormat::Pdf => {
             if !bytes.is_empty() && bytes.len() <= MAX_PDF_THUMB_BYTES {
                 if let Ok(mut doc) = LoadedPdf::from_bytes(bytes.clone()) {
                     doc.rasterize_page(0, 0.75);
                     if doc.cached_width > 0 && doc.cached_height > 0 && !doc.raw_page_rgba.is_empty() {
-                        blit_masked(
+                        draw_clean_white_media_page(
                             &mut fb,
-                            &inner_mask,
                             w,
                             h,
-                            vx0,
-                            vy0,
-                            vw,
-                            vh,
                             &doc.raw_page_rgba,
                             doc.cached_width as usize,
                             doc.cached_height as usize,
-                            false,
                         );
-                        rendered_live = true;
+                        return Ok(fb);
                     }
                 }
             }
+            draw_clean_generic_page(&mut fb, w, h, &ext_badge);
         }
         FileFormat::Video { .. } => {
             if let Some((fw, fh, frame_rgba)) = try_grab_video_frame(input) {
-                blit_masked(
-                    &mut fb,
-                    &inner_mask,
-                    w,
-                    h,
-                    vx0,
-                    vy0,
-                    vw,
-                    vh,
-                    &frame_rgba,
-                    fw,
-                    fh,
-                    true,
-                );
-                rendered_live = true;
+                render_frameless_image_with_play(&mut fb, w, h, &frame_rgba, fw, fh, true);
+                return Ok(fb);
+            }
+            draw_clean_video_fallback(&mut fb, w, h);
+        }
+        FileFormat::Audio { .. } => {
+            draw_clean_cd_disc(&mut fb, w, h);
+        }
+        FileFormat::Font { .. } => {
+            if !draw_real_font_card(&mut fb, w, h, &bytes, &ext_badge) {
+                draw_clean_font_card(&mut fb, w, h);
             }
         }
         FileFormat::Office { kind, .. } => {
-            if matches!(
+            let pad = (w / 28).max(3);
+            let vw = w.saturating_sub(pad * 2).max(16);
+            let vh = h.saturating_sub(pad * 2).max(16);
+            let ok = if matches!(
                 kind,
                 OfficeKind::WordDoc
                     | OfficeKind::OdtDoc
@@ -381,38 +461,37 @@ pub fn render_file_thumbnail_card(input: &Path, dim: u32) -> Result<Vec<u8>, Str
                     | OfficeKind::OdpPresentation
                     | OfficeKind::Keynote
             ) {
-                rendered_live = try_render_office_thumbnail(
-                    input,
-                    &bytes,
-                    kind,
-                    &mut fb,
-                    &inner_mask,
-                    w,
-                    h,
-                    vx0,
-                    vy0,
-                    vw,
-                    vh,
-                );
+                try_render_office_thumbnail(input, &bytes, kind, &mut fb, &full_mask, w, h, pad, pad, vw, vh)
+            } else {
+                false
+            };
+            if !ok {
+                draw_clean_generic_page(&mut fb, w, h, &ext_badge);
             }
         }
         FileFormat::Data {
             kind: DataKind::Spreadsheet,
             ..
         } => {
-            rendered_live = try_render_spreadsheet_thumbnail(
+            let pad = (w / 32).max(2);
+            let vw = w.saturating_sub(pad * 2).max(16);
+            let vh = h.saturating_sub(pad * 2).max(16);
+            if !try_render_spreadsheet_thumbnail(
                 input,
                 &bytes,
                 &ext_lower,
                 &mut fb,
-                &inner_mask,
+                &full_mask,
                 w,
                 h,
-                vx0,
-                vy0,
+                pad,
+                pad,
                 vw,
                 vh,
-            );
+            ) {
+                let empty_grid = vec![vec![ThumbCell::default(); SHEET_PREVIEW_COLS]; SHEET_PREVIEW_ROWS];
+                draw_spreadsheet_corner_masked(&mut fb, &full_mask, w, h, pad, pad, vw, vh, &empty_grid);
+            }
         }
         FileFormat::Text { .. } => {
             let slice = &bytes[..bytes.len().min(4096)];
@@ -432,63 +511,613 @@ pub fn render_file_thumbnail_card(input: &Path, dim: u32) -> Result<Vec<u8>, Str
                 String::from_utf8_lossy(slice.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(slice))
                     .into_owned()
             };
-            if !text.trim().is_empty() {
-                draw_code_lines_masked(&mut fb, &inner_mask, w, h, vx0, vy0, vw, vh, &text);
-                rendered_live = true;
-            }
+            draw_clean_text_page(&mut fb, w, h, &text, &ext_badge);
         }
-        _ => {}
-    }
-
-    // 4. Category-specific crisp minimalist interior motifs (either as primary visual or subtle overlay)
-    draw_category_interior(
-        &mut fb,
-        &inner_mask,
-        w,
-        h,
-        style,
-        rendered_live,
-        &bytes,
-        vx0,
-        vy0,
-        vw,
-        vh,
-    );
-
-    // 5. Crisp white/light anti-aliased silhouette outline stroke
-    for y in 0..h {
-        let ny = (y as f32 + 0.5) / df;
-        for x in 0..w {
-            let nx = (x as f32 + 0.5) / df;
-            let d = eval_sdf(nx, ny) * df;
-            let dist_to_edge = (d + stroke_w * 0.5).abs();
-            let edge_a = clamp01(stroke_w * 0.5 + 0.6 - dist_to_edge);
-            if edge_a > 0.0 {
-                let col = [
-                    OUTLINE_WHITE[0],
-                    OUTLINE_WHITE[1],
-                    OUTLINE_WHITE[2],
-                    (edge_a * 255.0) as u8,
-                ];
-                blend_px(&mut fb, w, x, y, col);
-            }
+        FileFormat::ArchiveSecurity { .. } => {
+            draw_clean_archive_folder(&mut fb, w, h, &ext_badge);
+        }
+        FileFormat::Binary { .. } | FileFormat::System { .. } => {
+            draw_clean_binary_card(&mut fb, w, h, &bytes, &ext_badge);
+        }
+        _ => {
+            draw_clean_generic_page(&mut fb, w, h, &ext_badge);
         }
     }
-
-    // Dog-ear fold crease line for GenericDogEar
-    if style == ThumbStyle::GenericDogEar {
-        let fx = (df * 0.68) as i32;
-        let fy = (df * 0.28) as i32;
-        let x1 = (df * 0.84) as i32;
-        let y0 = (df * 0.10) as i32;
-        draw_thick_line(&mut fb, w, h, fx, y0, fx, fy, stroke_w * 0.8, OUTLINE_WHITE);
-        draw_thick_line(&mut fb, w, h, fx, fy, x1, fy, stroke_w * 0.8, OUTLINE_WHITE);
-    }
-
-    // 6. Signature Acid-Lime `#C8FD04` Extension Pill Badge (overlaps silhouette edge cleanly)
-    draw_extension_badge(&mut fb, w, h, style, &ext_badge, adaptive_card);
 
     Ok(fb)
+}
+
+fn render_frameless_image_with_play(
+    fb: &mut [u8],
+    w: usize,
+    h: usize,
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    with_play: bool,
+) {
+    if sw == 0 || sh == 0 || src.len() < sw * sh * 4 {
+        return;
+    }
+    let pad = (w as f32 * 0.03).max(2.0);
+    let max_w = (w as f32 - pad * 2.0).max(8.0);
+    let max_h = (h as f32 - pad * 2.0).max(8.0);
+    let scale = (max_w / sw as f32).min(max_h / sh as f32);
+    let dw = ((sw as f32 * scale).round() as usize).clamp(4, w);
+    let dh = ((sh as f32 * scale).round() as usize).clamp(4, h);
+    let ox = (w - dw) / 2;
+    let oy = (h - dh) / 2;
+    let rad = (dw.min(dh) as f32 * 0.045).clamp(2.0, 10.0);
+
+    let mut mask = vec![0u8; w * h];
+    let cx = ox as f32 + dw as f32 * 0.5;
+    let cy = oy as f32 + dh as f32 * 0.5;
+    let bx = dw as f32 * 0.5;
+    let by = dh as f32 * 0.5;
+    for y in oy..(oy + dh).min(h) {
+        let py = y as f32 + 0.5 - cy;
+        for x in ox..(ox + dw).min(w) {
+            let px = x as f32 + 0.5 - cx;
+            let a = clamp01(0.5 - sd_rounded_box(px, py, bx, by, rad));
+            mask[y * w + x] = (a * 255.0) as u8;
+        }
+    }
+
+    blit_masked(fb, &mask, w, h, ox, oy, dw, dh, src, sw, sh, false);
+
+    if with_play {
+        let r = (dw.min(dh) as f32 * 0.19).clamp(12.0, 42.0);
+        draw_circle_masked(fb, &mask, w, h, cx, cy, r, [0x0F, 0x17, 0x2A, 165]);
+        draw_circle_ring_masked(fb, &mask, w, h, cx, cy, r, 1.8, [0xFF, 0xFF, 0xFF, 220]);
+        let tr = r * 0.45;
+        draw_play_triangle_masked(fb, &mask, w, h, cx + tr * 0.16, cy, tr, [0xFF, 0xFF, 0xFF, 245]);
+    }
+}
+
+fn draw_clean_white_media_page(fb: &mut [u8], w: usize, h: usize, src: &[u8], sw: usize, sh: usize) {
+    if sw == 0 || sh == 0 {
+        return;
+    }
+    let pad = (w as f32 * 0.04).max(3.0);
+    let max_w = (w as f32 - pad * 2.0).max(12.0);
+    let max_h = (h as f32 - pad * 2.0).max(12.0);
+    let scale = (max_w / sw as f32).min(max_h / sh as f32);
+    let dw = ((sw as f32 * scale).round() as usize).clamp(12, w);
+    let dh = ((sh as f32 * scale).round() as usize).clamp(12, h);
+    let ox = (w - dw) / 2;
+    let oy = (h - dh) / 2;
+    let rad = (dw.min(dh) as f32 * 0.03).clamp(2.0, 7.0);
+    let mask = fill_clean_card_rect(fb, w, h, ox, oy, dw, dh, rad, [0xFF, 0xFF, 0xFF, 255], [0xD4, 0xDA, 0xE3, 255]);
+    blit_masked(fb, &mask, w, h, ox, oy, dw, dh, src, sw, sh, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_clean_card_rect(
+    fb: &mut [u8],
+    w: usize,
+    h: usize,
+    ox: usize,
+    oy: usize,
+    dw: usize,
+    dh: usize,
+    rad: f32,
+    fill: [u8; 4],
+    border: [u8; 4],
+) -> Vec<u8> {
+    let mut mask = vec![0u8; w * h];
+    let cx = ox as f32 + dw as f32 * 0.5;
+    let cy = oy as f32 + dh as f32 * 0.5;
+    let bx = dw as f32 * 0.5;
+    let by = dh as f32 * 0.5;
+    let y0 = oy.saturating_sub(2);
+    let y1 = (oy + dh + 2).min(h);
+    let x0 = ox.saturating_sub(2);
+    let x1 = (ox + dw + 2).min(w);
+    for y in y0..y1 {
+        let py = y as f32 + 0.5 - cy;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5 - cx;
+            let d = sd_rounded_box(px, py, bx, by, rad);
+            let fill_a = clamp01(0.5 - d);
+            if fill_a > 0.0 {
+                mask[y * w + x] = (clamp01(0.5 - (d + 1.0)) * 255.0) as u8;
+                blend_px(fb, w, x, y, [fill[0], fill[1], fill[2], ((fill[3] as f32) * fill_a) as u8]);
+            }
+            let edge_a = clamp01(1.1 - (d + 0.5).abs());
+            if edge_a > 0.0 {
+                blend_px(fb, w, x, y, [border[0], border[1], border[2], ((border[3] as f32) * edge_a) as u8]);
+            }
+        }
+    }
+    mask
+}
+
+fn draw_clean_text_page(fb: &mut [u8], w: usize, h: usize, text: &str, badge: &str) {
+    let ph = ((h as f32) * 0.90).round() as usize;
+    let pw = ((ph as f32) * 0.78).round().min((w as f32) * 0.88) as usize;
+    let ox = (w - pw) / 2;
+    let oy = (h - ph) / 2;
+    let rad = (pw as f32 * 0.035).clamp(2.0, 8.0);
+    let mask = fill_clean_card_rect(fb, w, h, ox, oy, pw, ph, rad, [0xFF, 0xFF, 0xFF, 255], [0xD4, 0xDA, 0xE3, 255]);
+
+    if text.trim().is_empty() {
+        draw_centered_muted_label(fb, &mask, w, h, ox, oy, pw, ph, badge);
+        return;
+    }
+
+    let pad_x = (pw / 12).max(8);
+    let pad_y = (ph / 14).max(8);
+    let mut y = oy + pad_y;
+    let max_y = oy + ph.saturating_sub(pad_y);
+    let max_c = (pw.saturating_sub(pad_x * 2) / 6).max(6);
+
+    for (li, raw_line) in text.lines().take(26).enumerate() {
+        if y + 8 > max_y {
+            break;
+        }
+        let trimmed = raw_line.trim_start();
+        let col = if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("--") {
+            [0x64, 0x74, 0x8B, 255]
+        } else if li == 0 || trimmed.starts_with("fn ") || trimmed.starts_with("def ") || trimmed.starts_with("class ") || trimmed.starts_with("import ") {
+            [0x0F, 0x17, 0x2A, 255]
+        } else {
+            [0x33, 0x41, 0x55, 255]
+        };
+        let snip: String = raw_line.replace('\t', "  ").chars().take(max_c).collect();
+        draw_text_5x7_clipped(fb, &mask, w, h, ox + pad_x, y, ox + pw - pad_x, max_y, &snip, col, 1);
+        y += 10;
+    }
+}
+
+fn draw_clean_cd_disc(fb: &mut [u8], w: usize, h: usize) {
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let max_r = (w.min(h) as f32) * 0.44;
+    let hole_r = max_r * 0.16;
+    let hub_r = max_r * 0.34;
+
+    for y in 0..h {
+        let dy = y as f32 + 0.5 - cy;
+        for x in 0..w {
+            let dx = x as f32 + 0.5 - cx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let outer_a = clamp01(0.5 - (dist - max_r));
+            let hole_a = clamp01(0.5 - (hole_r - dist));
+            let a = outer_a * hole_a;
+            if a <= 0.0 {
+                continue;
+            }
+            let angle = dy.atan2(dx);
+            let sheen = ((angle * 2.0 - 0.8).cos() * 0.5 + 0.5).powf(2.2);
+            let spec_r = (angle * 2.0 - 0.4).cos().max(0.0).powf(3.0);
+            let spec_g = (angle * 2.0 - 0.9).cos().max(0.0).powf(3.0);
+            let spec_b = (angle * 2.0 - 1.4).cos().max(0.0).powf(3.0);
+
+            let (r, g, b, alpha) = if dist < hub_r {
+                let hub_edge = (1.0 - ((dist - hub_r).abs() / 2.2).clamp(0.0, 1.0)) * 0.25;
+                let base = 212.0 - hub_edge * 60.0;
+                (base, base + 4.0, base + 10.0, a * 0.78)
+            } else {
+                let rad_t = ((dist - hub_r) / (max_r - hub_r)).clamp(0.0, 1.0);
+                let groove = (rad_t * 14.0).sin() * 3.5;
+                let base = 204.0 + sheen * 36.0 + groove;
+                (
+                    (base + spec_r * 24.0 - spec_b * 10.0).clamp(0.0, 255.0),
+                    (base + spec_g * 22.0 + 3.0).clamp(0.0, 255.0),
+                    (base + spec_b * 30.0 + 8.0).clamp(0.0, 255.0),
+                    a,
+                )
+            };
+            blend_px(fb, w, x, y, [r as u8, g as u8, b as u8, (alpha * 255.0) as u8]);
+
+            let rim_out = clamp01(1.1 - (dist - max_r + 0.6).abs());
+            if rim_out > 0.0 {
+                blend_px(fb, w, x, y, [0x94, 0xA3, 0xB8, (rim_out * 210.0) as u8]);
+            }
+            let rim_in = clamp01(1.0 - (dist - hole_r - 0.5).abs());
+            if rim_in > 0.0 {
+                blend_px(fb, w, x, y, [0x94, 0xA3, 0xB8, (rim_in * 190.0) as u8]);
+            }
+        }
+    }
+}
+
+fn draw_clean_video_fallback(fb: &mut [u8], w: usize, h: usize) {
+    let dw = ((w as f32) * 0.90).round() as usize;
+    let dh = ((dw as f32) * 9.0 / 16.0).round() as usize;
+    let ox = (w - dw) / 2;
+    let oy = (h - dh) / 2;
+    let rad = (dh as f32 * 0.08).clamp(3.0, 10.0);
+    let mask = fill_clean_card_rect(fb, w, h, ox, oy, dw, dh, rad, [0x1E, 0x24, 0x30, 255], [0x33, 0x41, 0x55, 255]);
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let r = (dh as f32 * 0.24).clamp(12.0, 38.0);
+    draw_circle_masked(fb, &mask, w, h, cx, cy, r, [0x0F, 0x17, 0x2A, 175]);
+    draw_circle_ring_masked(fb, &mask, w, h, cx, cy, r, 1.8, [0xFF, 0xFF, 0xFF, 225]);
+    let tr = r * 0.45;
+    draw_play_triangle_masked(fb, &mask, w, h, cx + tr * 0.16, cy, tr, [0xFF, 0xFF, 0xFF, 245]);
+}
+
+fn draw_real_font_card(fb: &mut [u8], w: usize, h: usize, raw: &[u8], badge: &str) -> bool {
+    use skrifa::outline::{DrawSettings, OutlinePen};
+    use skrifa::prelude::{LocationRef, Size};
+    use skrifa::string::StringId;
+    use skrifa::{FontRef, MetadataProvider};
+
+    let sfnt_owned: Vec<u8>;
+    let sfnt: &[u8] = if raw.starts_with(b"wOF2") {
+        let rc = raw.to_vec();
+        let Some(dec) = std::panic::catch_unwind(move || wuff::decompress_woff2(&rc))
+            .ok()
+            .and_then(|r| r.ok())
+            .filter(|b| !b.is_empty() && b.len() <= 32 * 1024 * 1024)
+        else {
+            return false;
+        };
+        sfnt_owned = dec;
+        &sfnt_owned
+    } else if raw.starts_with(b"wOFF") {
+        let rc = raw.to_vec();
+        let Some(dec) = std::panic::catch_unwind(move || wuff::decompress_woff1(&rc))
+            .ok()
+            .and_then(|r| r.ok())
+            .filter(|b| !b.is_empty() && b.len() <= 32 * 1024 * 1024)
+        else {
+            return false;
+        };
+        sfnt_owned = dec;
+        &sfnt_owned
+    } else if raw.len() >= 4
+        && (raw.starts_with(&[0x00, 0x01, 0x00, 0x00])
+            || raw.starts_with(b"OTTO")
+            || raw.starts_with(b"true")
+            || raw.starts_with(b"ttcf"))
+    {
+        raw
+    } else {
+        return false;
+    };
+
+    let font = match FontRef::from_index(sfnt, 0) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+
+    struct SkiaPen<'a> {
+        pb: &'a mut resvg::tiny_skia::PathBuilder,
+        ox: f32,
+        oy: f32,
+    }
+    impl OutlinePen for SkiaPen<'_> {
+        fn move_to(&mut self, x: f32, y: f32) {
+            self.pb.move_to(self.ox + x, self.oy - y);
+        }
+        fn line_to(&mut self, x: f32, y: f32) {
+            self.pb.line_to(self.ox + x, self.oy - y);
+        }
+        fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+            self.pb.quad_to(self.ox + cx0, self.oy - cy0, self.ox + x, self.oy - y);
+        }
+        fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+            self.pb.cubic_to(
+                self.ox + cx0,
+                self.oy - cy0,
+                self.ox + cx1,
+                self.oy - cy1,
+                self.ox + x,
+                self.oy - y,
+            );
+        }
+        fn close(&mut self) {
+            self.pb.close();
+        }
+    }
+
+    let side = ((w.min(h) as f32) * 0.88).round() as usize;
+    let ox = (w - side) / 2;
+    let oy = (h - side) / 2;
+    let rad = (side as f32 * 0.055).clamp(3.0, 10.0);
+    let card_mask = fill_clean_card_rect(
+        fb, w, h, ox, oy, side, side, rad,
+        [0xFF, 0xFF, 0xFF, 255], [0xD4, 0xDA, 0xE3, 255],
+    );
+
+    let charmap = font.charmap();
+    let outlines = font.outline_glyphs();
+    let draw_text_line = |pm: &mut resvg::tiny_skia::PixmapMut,
+                          text: &str,
+                          px_size: f32,
+                          center_x: f32,
+                          baseline_y: f32,
+                          color: resvg::tiny_skia::Color|
+     -> bool {
+        let size = Size::new(px_size);
+        let loc = LocationRef::default();
+        let gmetrics = font.glyph_metrics(size, loc);
+        let mut total_w = 0.0f32;
+        let mut gids = Vec::with_capacity(text.len());
+        for ch in text.chars() {
+            if let Some(gid) = charmap.map(ch) {
+                let adv = gmetrics.advance_width(gid).unwrap_or(px_size * 0.5);
+                total_w += adv;
+                gids.push(gid);
+            }
+        }
+        if gids.is_empty() || total_w <= 0.1 {
+            return false;
+        }
+        let max_w = side as f32 * 0.84;
+        let eff_size = if total_w > max_w {
+            px_size * (max_w / total_w)
+        } else {
+            px_size
+        };
+        let eff_scale = Size::new(eff_size);
+        let eff_gm = font.glyph_metrics(eff_scale, loc);
+        let eff_w: f32 = gids
+            .iter()
+            .map(|g| eff_gm.advance_width(*g).unwrap_or(eff_size * 0.5))
+            .sum();
+        let mut pen_x = center_x - eff_w * 0.5;
+        let mut pb = resvg::tiny_skia::PathBuilder::new();
+        let mut any_outline = false;
+        for gid in gids {
+            if let Some(og) = outlines.get(gid) {
+                let mut pen = SkiaPen {
+                    pb: &mut pb,
+                    ox: pen_x,
+                    oy: baseline_y,
+                };
+                if og.draw(DrawSettings::unhinted(eff_scale, loc), &mut pen).is_ok() {
+                    any_outline = true;
+                }
+            }
+            pen_x += eff_gm.advance_width(gid).unwrap_or(eff_size * 0.5);
+        }
+        if !any_outline {
+            return false;
+        }
+        if let Some(path) = pb.finish() {
+            let mut paint = resvg::tiny_skia::Paint::default();
+            paint.set_color(color);
+            paint.anti_alias = true;
+            pm.fill_path(
+                &path,
+                &paint,
+                resvg::tiny_skia::FillRule::Winding,
+                resvg::tiny_skia::Transform::identity(),
+                None,
+            );
+            return true;
+        }
+        false
+    };
+
+    let mut overlay = match resvg::tiny_skia::Pixmap::new(w as u32, h as u32) {
+        Some(p) => p,
+        None => return false,
+    };
+    let cx = w as f32 * 0.5;
+    let big_px = side as f32 * 0.48;
+    let big_base = oy as f32 + side as f32 * 0.55;
+    let mut pm = overlay.as_mut();
+    if !draw_text_line(
+        &mut pm,
+        "Aa",
+        big_px,
+        cx,
+        big_base,
+        resvg::tiny_skia::Color::from_rgba8(0x0F, 0x17, 0x2A, 255),
+    ) {
+        return false;
+    }
+
+    let sub_px = (side as f32 * 0.115).max(11.0);
+    let _ = draw_text_line(
+        &mut pm,
+        "ABC 123",
+        sub_px,
+        cx,
+        oy as f32 + side as f32 * 0.76,
+        resvg::tiny_skia::Color::from_rgba8(0x47, 0x55, 0x69, 255),
+    );
+
+    for i in 0..(w * h) {
+        let m = card_mask[i] as u32;
+        if m == 0 {
+            continue;
+        }
+        let pi = i * 4;
+        let sa = overlay.data()[pi + 3] as u32;
+        if sa == 0 {
+            continue;
+        }
+        let eff_a = (sa * m + 127) / 255;
+        let inv_a = 255 - eff_a;
+        let sr = ((overlay.data()[pi] as u32 * 255 + sa / 2) / sa).min(255);
+        let sg = ((overlay.data()[pi + 1] as u32 * 255 + sa / 2) / sa).min(255);
+        let sb = ((overlay.data()[pi + 2] as u32 * 255 + sa / 2) / sa).min(255);
+        fb[pi] = ((sr * eff_a + fb[pi] as u32 * inv_a + 127) / 255) as u8;
+        fb[pi + 1] = ((sg * eff_a + fb[pi + 1] as u32 * inv_a + 127) / 255) as u8;
+        fb[pi + 2] = ((sb * eff_a + fb[pi + 2] as u32 * inv_a + 127) / 255) as u8;
+    }
+
+    let div_y = oy + (side * 82) / 100;
+    fill_rect_masked(fb, &card_mask, w, h, ox + side / 12, div_y, (side * 10) / 12, 1, [0xE2, 0xE8, 0xF0, 255]);
+    let fam: String = font
+        .localized_strings(StringId::FAMILY_NAME)
+        .english_or_first()
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| badge.to_string());
+    let fs = 1usize;
+    let max_chars = ((side * 10) / 12) / (6 * fs).max(1);
+    let label: String = fam.to_ascii_uppercase().chars().take(max_chars.max(4)).collect();
+    let lw = label.len() * 6 * fs;
+    draw_text_5x7_masked(
+        fb,
+        &card_mask,
+        w,
+        h,
+        w.saturating_sub(lw) / 2,
+        div_y + ((side.saturating_sub((side * 82) / 100)).saturating_sub(7)) / 2,
+        &label,
+        [0x64, 0x74, 0x8B, 255],
+        fs,
+    );
+    true
+}
+
+fn draw_clean_font_card(fb: &mut [u8], w: usize, h: usize) {
+    let side = ((w.min(h) as f32) * 0.86).round() as usize;
+    let ox = (w - side) / 2;
+    let oy = (h - side) / 2;
+    let rad = (side as f32 * 0.055).clamp(3.0, 10.0);
+    let mask = fill_clean_card_rect(fb, w, h, ox, oy, side, side, rad, [0xFF, 0xFF, 0xFF, 255], [0xD4, 0xDA, 0xE3, 255]);
+
+    let big_scale = (side / 28).clamp(3, 8);
+    let tw = 11 * big_scale;
+    let th = 7 * big_scale;
+    let tx = w.saturating_sub(tw) / 2;
+    let ty = oy + (side.saturating_sub(th)) * 42 / 100;
+    draw_text_5x7_case_masked(fb, &mask, w, h, tx, ty, "Aa", [0x0F, 0x17, 0x2A, 255], big_scale);
+
+    let sub = "ABC 123";
+    let ss = if side >= 160 { 2 } else { 1 };
+    let sw = sub.len() * 6 * ss;
+    let sub_y = ty + th + (side / 12).max(8);
+    draw_text_5x7_masked(fb, &mask, w, h, w.saturating_sub(sw) / 2, sub_y, sub, [0x64, 0x74, 0x8B, 255], ss);
+}
+
+fn draw_clean_archive_folder(fb: &mut [u8], w: usize, h: usize, badge: &str) {
+    let dw = ((w as f32) * 0.86).round() as usize;
+    let dh = ((h as f32) * 0.68).round() as usize;
+    let ox = (w - dw) / 2;
+    let oy = (h - dh) / 2 + (h / 20);
+    let rad = (dw as f32 * 0.05).clamp(3.0, 9.0);
+
+    let tab_w = (dw as f32 * 0.40).round() as usize;
+    let tab_h = (dh as f32 * 0.22).round() as usize;
+    let _ = fill_clean_card_rect(fb, w, h, ox, oy.saturating_sub(tab_h / 2), tab_w, tab_h, rad * 0.8, [0xE8, 0xC2, 0x6A, 255], [0xC9, 0xA0, 0x45, 255]);
+
+    let mask = fill_clean_card_rect(fb, w, h, ox, oy, dw, dh, rad, [0xF6, 0xDA, 0x8E, 255], [0xD1, 0xAA, 0x4E, 255]);
+
+    let zip_w = (dw / 14).max(6);
+    let zx = ox + (dw - zip_w) / 2;
+    fill_rect_masked(fb, &mask, w, h, zx, oy, zip_w, dh, [0xDF, 0xBD, 0x68, 255]);
+    let tooth_h = (dh / 18).max(3);
+    let mut ty = oy + 4;
+    let mut left = true;
+    while ty + tooth_h < oy + dh - 4 {
+        let tx = if left { zx + 1 } else { zx + zip_w / 2 };
+        fill_rect_masked(fb, &mask, w, h, tx, ty, (zip_w / 2).max(2), tooth_h / 2 + 1, [0x6B, 0x56, 0x24, 255]);
+        ty += tooth_h;
+        left = !left;
+    }
+
+    let fs = if w >= 180 { 2 } else { 1 };
+    draw_text_5x7_masked(fb, &mask, w, h, ox + (dw / 12).max(8), oy + dh.saturating_sub(7 * fs + 10), badge, [0x5C, 0x48, 0x1B, 255], fs);
+}
+
+fn draw_clean_binary_card(fb: &mut [u8], w: usize, h: usize, bytes: &[u8], badge: &str) {
+    let dw = ((w as f32) * 0.86).round() as usize;
+    let dh = ((h as f32) * 0.78).round() as usize;
+    let ox = (w - dw) / 2;
+    let oy = (h - dh) / 2;
+    let rad = (dw as f32 * 0.05).clamp(3.0, 9.0);
+    let mask = fill_clean_card_rect(fb, w, h, ox, oy, dw, dh, rad, [0xF8, 0xFA, 0xFC, 255], [0xCB, 0xD5, 0xE1, 255]);
+
+    let bar_h = (dh / 6).max(12);
+    fill_rect_masked(fb, &mask, w, h, ox, oy, dw, bar_h, [0xE2, 0xE8, 0xF0, 255]);
+    draw_hline_masked(fb, &mask, w, h, ox, ox + dw, oy + bar_h, [0xCB, 0xD5, 0xE1, 255]);
+    draw_text_5x7_masked(fb, &mask, w, h, ox + 10, oy + bar_h.saturating_sub(7) / 2, badge, [0x33, 0x41, 0x55, 255], 1);
+
+    let mut y = oy + bar_h + 8;
+    let step = ((dh - bar_h) / 8).max(10);
+    for row in 0..7 {
+        if y + 8 >= oy + dh - 4 {
+            break;
+        }
+        let mut line = format!("{:04X}:", row * 4);
+        for bi in 0..4 {
+            if let Some(&b) = bytes.get(row * 4 + bi) {
+                line.push_str(&format!(" {:02X}", b));
+            } else {
+                line.push_str(" --");
+            }
+        }
+        let col = if row == 0 { [0x0F, 0x17, 0x2A, 255] } else { [0x64, 0x74, 0x8B, 255] };
+        draw_text_5x7_clipped(fb, &mask, w, h, ox + 10, y, ox + dw - 6, oy + dh - 4, &line, col, 1);
+        y += step;
+    }
+}
+
+fn draw_clean_generic_page(fb: &mut [u8], w: usize, h: usize, badge: &str) {
+    let ph = ((h as f32) * 0.88).round() as usize;
+    let pw = ((ph as f32) * 0.78).round().min((w as f32) * 0.84) as usize;
+    let ox = (w - pw) / 2;
+    let oy = (h - ph) / 2;
+    let rad = (pw as f32 * 0.04).clamp(2.0, 8.0);
+    let mask = fill_clean_card_rect(fb, w, h, ox, oy, pw, ph, rad, [0xFF, 0xFF, 0xFF, 255], [0xD4, 0xDA, 0xE3, 255]);
+    draw_centered_muted_label(fb, &mask, w, h, ox, oy, pw, ph, badge);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_centered_muted_label(
+    fb: &mut [u8],
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    ox: usize,
+    oy: usize,
+    pw: usize,
+    ph: usize,
+    label: &str,
+) {
+    let fs = if pw >= 140 && label.len() <= 4 { 3 } else if pw >= 90 { 2 } else { 1 };
+    let tw = label.len() * 6 * fs;
+    let th = 7 * fs;
+    let tx = ox + pw.saturating_sub(tw) / 2;
+    let ty = oy + ph.saturating_sub(th) / 2;
+    draw_text_5x7_masked(fb, mask, w, h, tx, ty, label, [0x47, 0x55, 0x69, 255], fs);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_5x7_case_masked(
+    fb: &mut [u8],
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    x0: usize,
+    y0: usize,
+    text: &str,
+    col: [u8; 4],
+    scale: usize,
+) {
+    let mut cx = x0;
+    for ch in text.chars() {
+        let g = if ch == 'a' {
+            [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F]
+        } else {
+            glyph_5x7(ch.to_ascii_uppercase())
+        };
+        for (row, &bits) in g.iter().enumerate() {
+            for ci in 0..5 {
+                if (bits & (1 << (4 - ci))) != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let tx = cx + ci * scale + sx;
+                            let ty = y0 + row * scale + sy;
+                            if tx < w && ty < h && mask[ty * w + tx] > 128 {
+                                blend_px(fb, w, tx, ty, col);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx += 6 * scale;
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1434,8 +2063,51 @@ fn rasterize_model3d_preview(model: &LoadedModel3D, fb: &mut [u8], w: usize, h: 
     let cx = w as f32 * 0.5;
     let cy_scr = h as f32 * 0.50;
 
-    let center = model.center;
-    let inv_r = 1.0 / model.radius.max(1e-5);
+    // Compute exact world-space bounds after node transforms so GLBs with root TRS offsets never render blank!
+    let mut wmin = [f32::INFINITY; 3];
+    let mut wmax = [f32::NEG_INFINITY; 3];
+    let mut has_wbounds = false;
+    for mesh in &model.meshes {
+        if mesh.positions.is_empty() {
+            continue;
+        }
+        let world_m = mesh
+            .node_idx
+            .and_then(|ni| node_worlds.get(ni).copied())
+            .unwrap_or(MAT4_ID);
+        let vstep = (mesh.positions.len() / 512).max(1);
+        for vi in (0..mesh.positions.len()).step_by(vstep) {
+            let wp = if mesh.node_idx.is_some() {
+                mat4_mul_point(&world_m, mesh.positions[vi])
+            } else {
+                mesh.positions[vi]
+            };
+            if wp[0].is_finite() && wp[1].is_finite() && wp[2].is_finite() {
+                for a in 0..3 {
+                    wmin[a] = wmin[a].min(wp[a]);
+                    wmax[a] = wmax[a].max(wp[a]);
+                }
+                has_wbounds = true;
+            }
+        }
+    }
+    let (center, radius) = if has_wbounds {
+        let c = [
+            (wmin[0] + wmax[0]) * 0.5,
+            (wmin[1] + wmax[1]) * 0.5,
+            (wmin[2] + wmax[2]) * 0.5,
+        ];
+        let ext = [
+            (wmax[0] - wmin[0]) * 0.5,
+            (wmax[1] - wmin[1]) * 0.5,
+            (wmax[2] - wmin[2]) * 0.5,
+        ];
+        let r = (ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]).sqrt();
+        if r > 1e-6 { (c, r) } else { (model.center, model.radius) }
+    } else {
+        (model.center, model.radius)
+    };
+    let inv_r = 1.0 / radius.max(1e-5);
 
     let project = |p: [f32; 3]| -> Option<(f32, f32, f32)> {
         let np = [
@@ -1543,6 +2215,54 @@ fn rasterize_model3d_preview(model: &LoadedModel3D, fb: &mut [u8], w: usize, h: 
                             fb[pi] = r;
                             fb[pi + 1] = g;
                             fb[pi + 2] = b;
+                            fb[pi + 3] = 255;
+                            drew_any = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !drew_any {
+        // Fallback for line-only CAD formats (DXF, G-Code, wireframe-only IGES/STEP)
+        for mesh in &model.meshes {
+            if mesh.primitive_mode != PrimitiveMode3D::Lines || mesh.indices.len() < 2 {
+                continue;
+            }
+            let world_m = mesh
+                .node_idx
+                .and_then(|ni| node_worlds.get(ni).copied())
+                .unwrap_or(MAT4_ID);
+            let seg_count = mesh.indices.len() / 2;
+            let step = (seg_count / 25_000).max(1);
+            for si in (0..seg_count).step_by(step) {
+                let i0 = mesh.indices[si * 2] as usize;
+                let i1 = mesh.indices[si * 2 + 1] as usize;
+                if i0 >= mesh.positions.len() || i1 >= mesh.positions.len() {
+                    continue;
+                }
+                let p0 = if mesh.node_idx.is_some() { mat4_mul_point(&world_m, mesh.positions[i0]) } else { mesh.positions[i0] };
+                let p1 = if mesh.node_idx.is_some() { mat4_mul_point(&world_m, mesh.positions[i1]) } else { mesh.positions[i1] };
+                let (Some(s0), Some(s1)) = (project(p0), project(p1)) else {
+                    continue;
+                };
+                let dx = s1.0 - s0.0;
+                let dy = s1.1 - s0.1;
+                let steps = dx.abs().max(dy.abs()).ceil().clamp(1.0, 512.0) as usize;
+                for k in 0..=steps {
+                    let t = k as f32 / steps as f32;
+                    let px = (s0.0 + dx * t).round() as isize;
+                    let py = (s0.1 + dy * t).round() as isize;
+                    if px >= 0 && py >= 0 && (px as usize) < w && (py as usize) < h {
+                        let z = s0.2 + (s1.2 - s0.2) * t;
+                        let idx = py as usize * w + px as usize;
+                        if z < zbuf[idx] {
+                            zbuf[idx] = z;
+                            let pi = idx * 4;
+                            fb[pi] = 0xC8;
+                            fb[pi + 1] = 0xE2;
+                            fb[pi + 2] = 0xF8;
                             fb[pi + 3] = 255;
                             drew_any = true;
                         }

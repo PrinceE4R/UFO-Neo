@@ -89,9 +89,10 @@ jobs:
           Remove-Item -Recurse -Force $stage, $msiDeps -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $stage, $msiDeps | Out-Null
           Copy-Item "target/x86_64-pc-windows-msvc/release/ufo-neo.exe" -Destination "$stage/"
-          if (Test-Path "target/x86_64-pc-windows-msvc/release/ufo_neo_thumb.dll") {
-            Copy-Item "target/x86_64-pc-windows-msvc/release/ufo_neo_thumb.dll" -Destination "$stage/" -Force
-            Copy-Item "target/x86_64-pc-windows-msvc/release/ufo_neo_thumb.dll" -Destination "$msiDeps/" -Force
+          Get-ChildItem "target/x86_64-pc-windows-msvc/release/ufo_thumb_*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item $_.FullName -Destination "$stage/" -Force
+            Copy-Item $_.FullName -Destination "$msiDeps/" -Force
+            Write-Host "Bundled isolated thumbnail provider: $($_.Name)"
           }
 
           # Recursively collect all required non-system runtime DLLs (OCCT + transitive deps like FreeImage, freetype, tbb, etc.)

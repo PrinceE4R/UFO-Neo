@@ -1,6 +1,6 @@
 [package]
 name = "ufo-neo"
-version = "27.1.0"
+version = "27.2.0"
 edition = "2021"
 description = "Universal File Opener (UFO) - Neo: Fast native WGPU universal file viewer built with egui"
 
@@ -22,6 +22,9 @@ jpeg2k = "0.11"
 texture2ddecoder = "0.1"
 hayro = { version = "0.9", features = ["embed-fonts"] }
 resvg = "0.47"
+skrifa = "0.49"
+stet = "0.13"
+emf-core = { version = "0.1.2", default-features = false, features = ["svg"] }
 gltf = { version = "1.4", features = ["allow_empty_texture", "extensions", "extras", "names", "utils", "import", "guess_mime_type", "KHR_lights_punctual", "KHR_materials_pbrSpecularGlossiness", "KHR_materials_unlit", "KHR_texture_transform", "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_variants", "KHR_materials_volume", "KHR_materials_specular", "KHR_materials_emissive_strength"] }
 rodio = { version = "0.20", default-features = false, features = ["symphonia-all"] }
 serde = { version = "1", features = ["derive"] }
@@ -30,6 +33,7 @@ encoding_rs = "0.8"
 pulldown-cmark = "0.12"
 quick-xml = "0.37"
 base64 = "0.22"
+wuff = "0.2.10"
 
 [features]
 # Optional: forces warning if OpenCASCADE headers are missing; build.rs also auto-detects OCCT
@@ -55,11 +59,22 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.tiny-skia]
 opt-level = 2
+[profile.dev.package.stet]
+opt-level = 2
+[profile.dev.package.stet-render]
+opt-level = 2
+[profile.dev.package.emf-core]
+opt-level = 2
 [profile.dev.package.gltf]
 opt-level = 2
 [profile.dev.package.rodio]
 opt-level = 2
 [profile.dev.package.symphonia-core]
+opt-level = 2
+# ArtCraft SoundCraft fix: 32-bit LPC FLAC intentionally wraps i32 in symphonia-bundle-flac
+[profile.dev.package.symphonia-bundle-flac]
+opt-level = 1
+[profile.dev.package.wuff]
 opt-level = 2
 
 [profile.release]

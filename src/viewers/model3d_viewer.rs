@@ -595,8 +595,41 @@ pub enum StepMeshAlgorithm {
     ModelBased,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HdriLightPreset {
+    Off,
+    Studio,
+    Daylight,
+    Sunset,
+    Neon,
+}
+
+impl HdriLightPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            HdriLightPreset::Off => "OFF",
+            HdriLightPreset::Studio => "STUDIO",
+            HdriLightPreset::Daylight => "DAYLIGHT",
+            HdriLightPreset::Sunset => "SUNSET",
+            HdriLightPreset::Neon => "NEON",
+        }
+    }
+
+    pub fn as_f32(self) -> f32 {
+        match self {
+            HdriLightPreset::Off => 0.0,
+            HdriLightPreset::Studio => 1.0,
+            HdriLightPreset::Daylight => 2.0,
+            HdriLightPreset::Sunset => 3.0,
+            HdriLightPreset::Neon => 4.0,
+        }
+    }
+}
+
 pub struct Model3DViewOptions {
     pub shading: ShadingMode,
+    pub hdri_preset: HdriLightPreset,
+    pub hdri_intensity: f32,
     pub color_override: ColorOverrideMode,
     pub themed_color_mode: bool,
     pub custom_color: [u8; 3],
@@ -675,6 +708,8 @@ impl Default for Model3DViewOptions {
         let init_q = quat_from_yaw_pitch(0.55, 0.32);
         Self {
             shading: ShadingMode::Textured,
+            hdri_preset: HdriLightPreset::Studio,
+            hdri_intensity: 1.35,
             color_override: ColorOverrideMode::Default,
             themed_color_mode: false,
             custom_color: [235, 240, 246],
@@ -2033,6 +2068,8 @@ fn render_triangle_dispatch_band(
         solid_mode,
         high_quality,
         is_blend,
+        opts.hdri_preset,
+        opts.hdri_intensity,
     );
 }
 
@@ -2092,6 +2129,8 @@ fn rasterize_tri_pbr(
     solid_mode: bool,
     high_quality: bool,
     is_blend: bool,
+    hdri_preset: HdriLightPreset,
+    hdri_intensity: f32,
 ) {
     let inv_area = 1.0 / area;
     let x0 = p0.0.min(p1.0).min(p2.0).floor().max(0.0) as i32;
@@ -2266,15 +2305,76 @@ fn rasterize_tri_pbr(
                 let fg = f0_g + (1.0 - f0_g) * fres;
                 let fb_c = f0_b + (1.0 - f0_b) * fres;
 
-                // Procedural studio IBL reflection for metallic surfaces
+                // Procedural HDRI IBL environment (diffuse irradiance + glossy reflection)
                 let refl_y = (2.0 * dot3(n, view_dir) * n[1] - view_dir[1]).clamp(-1.0, 1.0);
-                let ibl_sky = 0.22 + 0.55 * (refl_y * 0.5 + 0.5);
-                let ibl_spec = ibl_sky * (1.0 - roughness * 0.72);
-
-                let diff_scale = (1.0 - metallic) * (0.28 * ao + 0.85 * ndotl + 0.28 * ndotf);
-                let mut lr = ar * diff_scale + fr * (spec_k + ibl_spec * (0.35 + 0.65 * metallic)) * ao;
-                let mut lg = ag * diff_scale + fg * (spec_k + ibl_spec * (0.35 + 0.65 * metallic)) * ao;
-                let mut lb = ab * diff_scale + fb_c * (spec_k + ibl_spec * (0.35 + 0.65 * metallic)) * ao;
+                let sky_t = refl_y * 0.5 + 0.5;
+                let n_sky_t = n[1] * 0.5 + 0.5;
+                let hi = hdri_intensity.clamp(0.0, 3.0);
+                let (env_diff, env_spec) = match hdri_preset {
+                    HdriLightPreset::Off => ([0.20, 0.21, 0.23], [0.10, 0.11, 0.12]),
+                    HdriLightPreset::Studio => {
+                        let d = [
+                            (0.28 + 0.32 * n_sky_t) * hi,
+                            (0.29 + 0.33 * n_sky_t) * hi,
+                            (0.32 + 0.35 * n_sky_t) * hi,
+                        ];
+                        let s = [
+                            (0.32 + 0.62 * sky_t) * hi,
+                            (0.33 + 0.63 * sky_t) * hi,
+                            (0.36 + 0.66 * sky_t) * hi,
+                        ];
+                        (d, s)
+                    }
+                    HdriLightPreset::Daylight => {
+                        let d = [
+                            (0.30 + 0.30 * n_sky_t) * hi,
+                            (0.34 + 0.36 * n_sky_t) * hi,
+                            (0.36 + 0.48 * n_sky_t) * hi,
+                        ];
+                        let s = [
+                            (0.38 + 0.58 * sky_t) * hi,
+                            (0.42 + 0.64 * sky_t) * hi,
+                            (0.46 + 0.74 * sky_t) * hi,
+                        ];
+                        (d, s)
+                    }
+                    HdriLightPreset::Sunset => {
+                        let horiz = (1.0 - refl_y.abs()).powf(2.0);
+                        let d = [
+                            (0.36 + 0.28 * horiz + 0.12 * n_sky_t) * hi,
+                            (0.24 + 0.22 * horiz + 0.14 * n_sky_t) * hi,
+                            (0.22 + 0.12 * horiz + 0.24 * n_sky_t) * hi,
+                        ];
+                        let s = [
+                            (0.48 + 0.55 * horiz) * hi,
+                            (0.30 + 0.38 * horiz) * hi,
+                            (0.26 + 0.32 * sky_t) * hi,
+                        ];
+                        (d, s)
+                    }
+                    HdriLightPreset::Neon => {
+                        let side = (n[0] * 0.5 + 0.5).clamp(0.0, 1.0);
+                        let d = [
+                            (0.16 + 0.34 * side) * hi,
+                            (0.28 + 0.24 * (1.0 - side)) * hi,
+                            (0.36 + 0.28 * n_sky_t) * hi,
+                        ];
+                        let s = [
+                            (0.24 + 0.56 * side) * hi,
+                            (0.42 + 0.48 * (1.0 - side)) * hi,
+                            (0.54 + 0.42 * sky_t) * hi,
+                        ];
+                        (d, s)
+                    }
+                };
+                let ibl_gloss = (1.0 - roughness * 0.72) * (0.40 + 0.60 * metallic);
+                let direct_diff = (1.0 - metallic) * (0.85 * ndotl + 0.28 * ndotf);
+                let mut lr = ar * (direct_diff + (1.0 - metallic) * env_diff[0] * ao)
+                    + fr * (spec_k + env_spec[0] * ibl_gloss) * ao;
+                let mut lg = ag * (direct_diff + (1.0 - metallic) * env_diff[1] * ao)
+                    + fg * (spec_k + env_spec[1] * ibl_gloss) * ao;
+                let mut lb = ab * (direct_diff + (1.0 - metallic) * env_diff[2] * ao)
+                    + fb_c * (spec_k + env_spec[2] * ibl_gloss) * ao;
 
                 // Emissive contribution
                 if !solid_mode

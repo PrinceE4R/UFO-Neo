@@ -77,15 +77,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let warped = centered * (1.0 + warp_k * r2);
     let uv = warped * 0.5 + vec2<f32>(0.5, 0.5);
 
-    // Out-of-bezel mask with subtle edge glow
+    // Out-of-bezel mask: transparent alpha so ANY canvas theme color blends seamlessly!
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         if (edge_glow > 0.5 && mode < 2.5) {
             let d = max(abs(warped.x) - 1.0, abs(warped.y) - 1.0);
-            let glow = exp(-d * 18.0) * 0.22;
-            let bg = u.canvas_col.rgb + u.accent_col.rgb * glow;
-            return vec4<f32>(clamp(bg, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+            let glow = clamp(exp(-d * 18.0) * 0.28, 0.0, 1.0);
+            return vec4<f32>(u.accent_col.rgb * glow, glow);
         }
-        return vec4<f32>(u.canvas_col.rgb, 1.0);
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
 
     // 2. Chromatic aberration sampling
@@ -144,12 +143,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     col = col * scan_mul * vig * flicker;
-    // Soft inner bezel shadow near edges
+    // Soft inner bezel fade to transparent alpha (premultiplied) for seamless canvas blending
     let edge_d = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
     let bezel_fade = smoothstep(0.0, 0.015, edge_d);
-    col = mix(u.canvas_col.rgb, col, bezel_fade);
+    let clamped = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
 
-    return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    return vec4<f32>(clamped * bezel_fade, bezel_fade);
 }
 "#;
 

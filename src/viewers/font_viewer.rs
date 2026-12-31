@@ -64,13 +64,41 @@ impl FontViewerState {
         let mut tables = Vec::new();
         let mut num_glyphs: u16 = 0;
 
-        // Decode WOFF1 into raw SFNT if needed, or extract first face from TTC, or use TTF/OTF directly
-        let sfnt_bytes = if raw.starts_with(b"wOFF") {
+        // Decode WOFF1 / WOFF2 into raw SFNT via pure-Rust `wuff` (WordCraft/FontCraft pattern)
+        // with strict pre-decode input cap (50 MB) and output cap (128 MB) + catch_unwind.
+        const MAX_FONT_FILE_BYTES: usize = 50 * 1024 * 1024;
+        const MAX_DECODED_FONT_BYTES: usize = 128 * 1024 * 1024;
+        let sfnt_bytes = if raw.len() > MAX_FONT_FILE_BYTES {
+            metadata_kv.push(("STATUS".into(), "FONT FILE EXCEEDS 50 MB SAFETY CAP".into()));
+            None
+        } else if raw.starts_with(b"wOF2") {
+            let raw_clone = raw.clone();
+            let unpacked = std::panic::catch_unwind(move || wuff::decompress_woff2(&raw_clone))
+                .ok()
+                .and_then(|r| r.ok())
+                .filter(|b| !b.is_empty() && b.len() <= MAX_DECODED_FONT_BYTES && is_sfnt(b));
+            if unpacked.is_some() {
+                metadata_kv.push((
+                    "CONTAINER".into(),
+                    "WOFF 2.0 (Pure-Rust Brotli Decompressed to SFNT)".into(),
+                ));
+            } else {
+                metadata_kv.push(("CONTAINER".into(), "WOFF 2.0 (Brotli Web Font)".into()));
+            }
+            unpacked
+        } else if raw.starts_with(b"wOFF") {
             metadata_kv.push((
                 "CONTAINER".into(),
                 "WOFF 1.0 (Zlib Decompressed to SFNT)".into(),
             ));
-            decode_woff1_to_sfnt(&raw)
+            let decoded = decode_woff1_to_sfnt(&raw).or_else(|| {
+                let raw_clone = raw.clone();
+                std::panic::catch_unwind(move || wuff::decompress_woff1(&raw_clone))
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .filter(|b| !b.is_empty() && b.len() <= MAX_DECODED_FONT_BYTES && is_sfnt(b))
+            });
+            decoded
         } else if is_sfnt(&raw) {
             Some(raw.clone())
         } else if raw.starts_with(b"ttcf") {
@@ -80,9 +108,6 @@ impl FontViewerState {
             ));
             None
         } else {
-            if raw.starts_with(b"wOF2") {
-                metadata_kv.push(("CONTAINER".into(), "WOFF 2.0 (Brotli Web Font)".into()));
-            }
             None
         };
 
@@ -1190,7 +1215,7 @@ pub fn render_font_viewer(
                             ui.add_space(12.0);
                             if !state.can_register_in_egui {
                                 ui.label(
-                                    RichText::new("Note: This container/outline format (e.g. WOFF2/TTC/CFF2) is shown via fallback font.")
+                                    RichText::new("Note: This container/outline format (e.g. TTC/CFF2) is shown via fallback font.")
                                         .monospace()
                                         .size(11.0)
                                         .color(p.status_warn),

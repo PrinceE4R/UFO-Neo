@@ -143,198 +143,422 @@ impl ImageViewOptions {
     }
 }
 
-#[derive(Clone)]
-struct CachedSvgViewport {
-    tex: TextureHandle,
-    img_rect: Rect,
-    vis_rect: Rect,
+// =========================================================================
+// Inkscape + FigCraft Hybrid SVG Tile Cache Engine
+//   - 256×256 px LRU tile cache (256 KB/tile, capped at 160 tiles ≈ 40 MB)
+//   - Half-stop LOD quantization (reuses tiles across small zooms & back/forth pans)
+//   - Multi-core worker pool with center-out priority queue & generation cancellation
+//   - FigCraft-style subtree bounding-box culling (via resvg::render_node)
+//   - Mipmap pyramid fallback so transparent SVGs never flicker or double-blend
+// =========================================================================
+const SVG_TILE_SIZE: u32 = 256;
+const SVG_MAX_CACHED_TILES: usize = 160;
+const SVG_MAX_UPLOADS_PER_FRAME: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SvgTileKey {
+    lod_q: i32,
     rotation: u8,
-    raster_zoom: f32,
-    is_draft: bool,
+    tx: i32,
+    ty: i32,
 }
 
-struct SvgRenderJob {
+#[derive(Clone)]
+struct CachedSvgTile {
+    tex: TextureHandle,
+    last_used: u64,
+    uv_max: Pos2,
+}
+
+#[derive(Clone)]
+struct SvgTileJob {
+    key: SvgTileKey,
     tree: std::sync::Arc<resvg::usvg::Tree>,
     vb_w: f32,
     vb_h: f32,
-    base_size: Vec2,
-    img_rect: Rect,
-    raster_rect: Rect,
-    rotation: u8,
-    zoom: f32,
+    lod_scale: f32,
+    wx0: f32,
+    wy0: f32,
+    wx1: f32,
+    wy1: f32,
     px_w: u32,
     px_h: u32,
-    is_draft: bool,
+    use_culling: bool,
+    generation: u64,
+    dist_sq: f32,
 }
 
-struct SvgRenderResult {
+struct SvgTileResult {
+    key: SvgTileKey,
     rgba_premul: Vec<u8>,
     px_w: u32,
     px_h: u32,
-    img_rect: Rect,
-    vis_rect: Rect,
-    rotation: u8,
-    raster_zoom: f32,
-    is_draft: bool,
+    uv_max: Pos2,
 }
 
-#[derive(Clone)]
-struct SvgAsyncState {
-    cached: Option<CachedSvgViewport>,
-    pending_job: std::sync::Arc<std::sync::Mutex<Option<SvgRenderJob>>>,
-    worker_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    result_slot: std::sync::Arc<std::sync::Mutex<Option<SvgRenderResult>>>,
-    settle_deadline: Option<std::time::Instant>,
-    last_req_img_rect: Rect,
-    last_req_vis_rect: Rect,
-    last_req_rotation: u8,
-    last_req_is_draft: bool,
-    has_requested: bool,
+struct SvgTileQueue {
+    jobs: Vec<SvgTileJob>,
+    in_flight: std::collections::HashSet<SvgTileKey>,
+    active_gen: u64,
+    done: Vec<SvgTileResult>,
 }
 
-impl Default for SvgAsyncState {
+impl Default for SvgTileQueue {
     fn default() -> Self {
         Self {
-            cached: None,
-            pending_job: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            worker_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            result_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            settle_deadline: None,
-            last_req_img_rect: Rect::NOTHING,
-            last_req_vis_rect: Rect::NOTHING,
-            last_req_rotation: 255,
-            last_req_is_draft: true,
-            has_requested: false,
+            jobs: Vec::new(),
+            in_flight: std::collections::HashSet::new(),
+            active_gen: 0,
+            done: Vec::new(),
         }
     }
 }
 
-fn tree_has_filters_or_masks(group: &resvg::usvg::Group) -> bool {
-    if !group.filters().is_empty() || group.mask().is_some() {
-        return true;
+#[derive(Clone)]
+struct SvgTileState {
+    tiles: std::collections::HashMap<SvgTileKey, CachedSvgTile>,
+    tick: u64,
+    generation: u64,
+    active_lod_q: Option<i32>,
+    lod_settle_deadline: Option<std::time::Instant>,
+    use_culling: bool,
+    queue: std::sync::Arc<(std::sync::Mutex<SvgTileQueue>, std::sync::Condvar)>,
+    workers_running: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl SvgTileState {
+    fn new(tree: &resvg::usvg::Group) -> Self {
+        Self {
+            tiles: std::collections::HashMap::new(),
+            tick: 0,
+            generation: 0,
+            active_lod_q: None,
+            lod_settle_deadline: None,
+            use_culling: !tree_has_unbounded_leaf(tree),
+            queue: std::sync::Arc::new((
+                std::sync::Mutex::new(SvgTileQueue::default()),
+                std::sync::Condvar::new(),
+            )),
+            workers_running: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
     }
+
+    fn evict_lru(&mut self) {
+        while self.tiles.len() > SVG_MAX_CACHED_TILES {
+            let oldest = self
+                .tiles
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| *k);
+            if let Some(k) = oldest {
+                self.tiles.remove(&k);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn tree_has_unbounded_leaf(group: &resvg::usvg::Group) -> bool {
     for child in group.children() {
-        if let resvg::usvg::Node::Group(g) = child {
-            if tree_has_filters_or_masks(g) {
-                return true;
+        match child {
+            resvg::usvg::Node::Group(g) => {
+                if !g.should_isolate() {
+                    if tree_has_unbounded_leaf(g) {
+                        return true;
+                    }
+                } else if g.abs_layer_bounding_box().width() <= 0.0
+                    || g.abs_layer_bounding_box().height() <= 0.0
+                {
+                    return true;
+                }
+            }
+            other => {
+                if other.abs_layer_bounding_box().is_none() {
+                    return true;
+                }
             }
         }
     }
     false
 }
 
-fn spawn_svg_worker_if_idle(state: &SvgAsyncState, ctx: &egui::Context) {
-    use std::sync::atomic::Ordering;
-    if state
-        .worker_busy
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
+fn svg_rot_transform(rotation: u8, vb_w: f32, vb_h: f32) -> (tiny_skia::Transform, f32, f32) {
+    let mut tf = tiny_skia::Transform::identity();
+    match rotation % 4 {
+        1 => {
+            tf = tf.post_rotate(90.0).post_translate(vb_h, 0.0);
+            (tf, vb_h, vb_w)
+        }
+        2 => {
+            tf = tf.post_rotate(180.0).post_translate(vb_w, vb_h);
+            (tf, vb_w, vb_h)
+        }
+        3 => {
+            tf = tf.post_rotate(270.0).post_translate(0.0, vb_w);
+            (tf, vb_h, vb_w)
+        }
+        _ => (tf, vb_w, vb_h),
     }
+}
 
-    let pending_job = std::sync::Arc::clone(&state.pending_job);
-    let worker_busy = std::sync::Arc::clone(&state.worker_busy);
-    let result_slot = std::sync::Arc::clone(&state.result_slot);
-    let ctx_clone = ctx.clone();
+fn rect_intersects_f32(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[2] >= b[0] && a[0] <= b[2] && a[3] >= b[1] && a[1] <= b[3]
+}
 
-    std::thread::spawn(move || {
-        let max_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 8);
+fn node_cull_rect(node: &resvg::usvg::Node) -> Option<[f32; 4]> {
+    let r = match node {
+        resvg::usvg::Node::Group(g) => {
+            let lb = g.abs_layer_bounding_box();
+            let sb = g.abs_stroke_bounding_box();
+            return Some([
+                lb.left().min(sb.left()),
+                lb.top().min(sb.top()),
+                lb.right().max(sb.right()),
+                lb.bottom().max(sb.bottom()),
+            ]);
+        }
+        resvg::usvg::Node::Path(p) => p.abs_stroke_bounding_box(),
+        resvg::usvg::Node::Image(im) => im.abs_bounding_box(),
+        resvg::usvg::Node::Text(t) => t.abs_stroke_bounding_box(),
+    };
+    Some([r.left(), r.top(), r.right(), r.bottom()])
+}
 
-        loop {
-            let job = pending_job.lock().ok().and_then(|mut g| g.take());
-            let Some(job) = job else {
-                worker_busy.store(false, Ordering::SeqCst);
-                // Re-check in case a job landed right before clearing worker_busy
-                let has_more = pending_job.lock().map(|g| g.is_some()).unwrap_or(false);
-                if has_more
-                    && worker_busy
-                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                {
-                    continue;
-                }
-                break;
-            };
-
-            let w = job.px_w as usize;
-            let h = job.px_h as usize;
-            let total_bytes = w.saturating_mul(h).saturating_mul(4);
-            if total_bytes == 0 || w == 0 || h == 0 {
+fn render_culled_nodes(
+    group: &resvg::usvg::Group,
+    parent_abs_tf: tiny_skia::Transform,
+    tile_tf: tiny_skia::Transform,
+    tile_orig_rect: [f32; 4],
+    pm: &mut tiny_skia::PixmapMut,
+) {
+    for child in group.children() {
+        if let Some(cr) = node_cull_rect(child) {
+            if !rect_intersects_f32(cr, tile_orig_rect) {
                 continue;
             }
-
-            let eff_ppp_x = job.px_w as f32 / job.raster_rect.width().max(1.0);
-            let eff_ppp_y = job.px_h as f32 / job.raster_rect.height().max(1.0);
-
-            let mut tf = tiny_skia::Transform::identity();
-            match job.rotation % 4 {
-                1 => {
-                    tf = tf.post_rotate(90.0).post_translate(job.vb_h, 0.0);
-                }
-                2 => {
-                    tf = tf.post_rotate(180.0).post_translate(job.vb_w, job.vb_h);
-                }
-                3 => {
-                    tf = tf.post_rotate(270.0).post_translate(0.0, job.vb_w);
-                }
-                _ => {}
+        }
+        match child {
+            resvg::usvg::Node::Group(g) if !g.should_isolate() => {
+                render_culled_nodes(g, g.abs_transform(), tile_tf, tile_orig_rect, pm);
             }
-            let sx = (job.img_rect.width() / job.base_size.x.max(1.0)) * eff_ppp_x;
-            let sy = (job.img_rect.height() / job.base_size.y.max(1.0)) * eff_ppp_y;
-            let tx = (job.img_rect.left() - job.raster_rect.left()) * eff_ppp_x;
-            let ty = (job.img_rect.top() - job.raster_rect.top()) * eff_ppp_y;
-            tf = tf.post_scale(sx, sy).post_translate(tx, ty);
+            _ => {
+                if let Some(lb) = child.abs_layer_bounding_box() {
+                    // render_node applies pre_translate(-lb.x(), -lb.y()); pre_translate(+lb) cancels it cleanly.
+                    let node_tf = tile_tf
+                        .pre_concat(parent_abs_tf)
+                        .pre_translate(lb.x(), lb.y());
+                    resvg::render_node(child, node_tf, pm);
+                }
+            }
+        }
+    }
+}
 
-            let mut rgba_premul = vec![0u8; total_bytes];
-            let use_bands = max_threads >= 2
-                && h >= 256
-                && !tree_has_filters_or_masks(job.tree.root());
+fn render_svg_tile(job: &SvgTileJob) -> Option<Vec<u8>> {
+    let w = job.px_w as usize;
+    let h = job.px_h as usize;
+    let total = w.saturating_mul(h).saturating_mul(4);
+    if total == 0 || w == 0 || h == 0 {
+        return None;
+    }
 
-            if use_bands {
-                let n_bands = max_threads.min(h / 64).max(1);
-                let band_h = (h + n_bands - 1) / n_bands;
-                let stride = w * 4;
-                let tree_ref = &job.tree;
-                std::thread::scope(|s| {
-                    for (bi, slice) in rgba_premul.chunks_mut(stride * band_h).enumerate() {
-                        let y0 = (bi * band_h) as f32;
-                        let this_h = (slice.len() / stride) as u32;
-                        if this_h == 0 {
-                            continue;
+    let (rot_tf, _, _) = svg_rot_transform(job.key.rotation, job.vb_w, job.vb_h);
+    let tile_tf = rot_tf
+        .post_translate(-job.wx0, -job.wy0)
+        .post_scale(job.lod_scale, job.lod_scale);
+
+    let mut rgba_premul = vec![0u8; total];
+    let mut pm = tiny_skia::PixmapMut::from_bytes(&mut rgba_premul, job.px_w, job.px_h)?;
+
+    if job.use_culling {
+        if let Some(inv) = rot_tf.invert() {
+            let corners = [
+                (job.wx0, job.wy0),
+                (job.wx1, job.wy0),
+                (job.wx0, job.wy1),
+                (job.wx1, job.wy1),
+            ];
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for (cx, cy) in corners {
+                let mut pt = tiny_skia::Point::from_xy(cx, cy);
+                inv.map_point(&mut pt);
+                min_x = min_x.min(pt.x);
+                min_y = min_y.min(pt.y);
+                max_x = max_x.max(pt.x);
+                max_y = max_y.max(pt.y);
+            }
+            let pad = (4.0 / job.lod_scale.max(0.01)).max(1.0);
+            let tile_orig = [min_x - pad, min_y - pad, max_x + pad, max_y + pad];
+            render_culled_nodes(
+                job.tree.root(),
+                tiny_skia::Transform::identity(),
+                tile_tf,
+                tile_orig,
+                &mut pm,
+            );
+            return Some(rgba_premul);
+        }
+    }
+
+    resvg::render(&job.tree, tile_tf, &mut pm);
+    Some(rgba_premul)
+}
+
+fn ensure_svg_tile_workers(state: &SvgTileState, ctx: &egui::Context) {
+    use std::sync::atomic::Ordering;
+    let target_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 6);
+
+    loop {
+        let cur = state.workers_running.load(Ordering::SeqCst);
+        if cur >= target_threads {
+            break;
+        }
+        if state
+            .workers_running
+            .compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            continue;
+        }
+
+        let queue_arc = std::sync::Arc::clone(&state.queue);
+        let running = std::sync::Arc::clone(&state.workers_running);
+        let ctx_clone = ctx.clone();
+
+        std::thread::spawn(move || {
+            let (lock, cvar) = &*queue_arc;
+            loop {
+                let job = {
+                    let mut q = match lock.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    loop {
+                        // Drop queued work superseded by a newer zoom/rotation generation
+                        if !q.jobs.is_empty() && q.jobs[0].generation != q.active_gen {
+                            let ag = q.active_gen;
+                            q.jobs.retain(|j| j.generation == ag);
                         }
-                        let band_tf = tf.post_translate(0.0, -y0);
-                        s.spawn(move || {
-                            if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(slice, job.px_w, this_h) {
-                                resvg::render(tree_ref, band_tf, &mut pm);
-                            }
+                        if let Some(j) = q.jobs.pop() {
+                            break Some(j);
+                        }
+                        let (next_q, wait_res) =
+                            match cvar.wait_timeout(q, std::time::Duration::from_millis(1500)) {
+                                Ok(r) => r,
+                                Err(_) => return,
+                            };
+                        q = next_q;
+                        if q.jobs.is_empty() && wait_res.timed_out() {
+                            break None;
+                        }
+                    }
+                };
+                let Some(job) = job else {
+                    break;
+                };
+
+                let rendered = render_svg_tile(&job);
+                if let Ok(mut q) = lock.lock() {
+                    q.in_flight.remove(&job.key);
+                    if let Some(rgba_premul) = rendered {
+                        q.done.push(SvgTileResult {
+                            key: job.key,
+                            rgba_premul,
+                            px_w: job.px_w,
+                            px_h: job.px_h,
+                            uv_max: Pos2::new(
+                                (((job.wx1 - job.wx0) * job.lod_scale) / job.px_w as f32)
+                                    .clamp(0.01, 1.0),
+                                (((job.wy1 - job.wy0) * job.lod_scale) / job.px_h as f32)
+                                    .clamp(0.01, 1.0),
+                            ),
                         });
                     }
-                });
-            } else if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(&mut rgba_premul, job.px_w, job.px_h) {
-                resvg::render(&job.tree, tf, &mut pm);
+                }
+                ctx_clone.request_repaint();
             }
+            running.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+}
 
-            // Always publish finished frames immediately so the user sees crisp progress right away;
-            // if a newer job arrived while rendering, the loop will immediately render it next.
-            if let Ok(mut slot) = result_slot.lock() {
-                *slot = Some(SvgRenderResult {
-                    rgba_premul,
-                    px_w: job.px_w,
-                    px_h: job.px_h,
-                    img_rect: job.img_rect,
-                    vis_rect: job.raster_rect,
-                    rotation: job.rotation,
-                    raster_zoom: job.zoom,
-                    is_draft: job.is_draft,
-                });
-            }
-            ctx_clone.request_repaint();
+fn paint_clipped_tex(painter: &egui::Painter, clip: Rect, tex_id: egui::TextureId, img_rect: Rect, uv: Rect) {
+    let c = clip.intersect(img_rect);
+    if c.width() > 0.25 && c.height() > 0.25 {
+        painter.with_clip_rect(c).image(tex_id, img_rect, uv, Color32::WHITE);
+    }
+}
+
+fn paint_tile_fallback(
+    painter: &egui::Painter,
+    tile_rect: Rect,
+    wx0: f32,
+    wy0: f32,
+    wx1: f32,
+    wy1: f32,
+    rotation: u8,
+    target_lod_q: i32,
+    rot_vb_w: f32,
+    rot_vb_h: f32,
+    img_rect: Rect,
+    base_tex_id: egui::TextureId,
+    state: &mut SvgTileState,
+) {
+    // Prefer closest cached mipmap tile covering this region (Inkscape / Google-Maps style)
+    let mut best: Option<(i32, SvgTileKey, Rect, Pos2, egui::TextureId)> = None;
+    for (&k, entry) in &state.tiles {
+        if k.rotation != rotation || k.lod_q == target_lod_q {
+            continue;
         }
-    });
+        let span = SVG_TILE_SIZE as f32 / 2.0f32.powf(k.lod_q as f32 * 0.5);
+        let kx0 = k.tx as f32 * span;
+        let ky0 = k.ty as f32 * span;
+        let kx1 = ((k.tx + 1) as f32 * span).min(rot_vb_w);
+        let ky1 = ((k.ty + 1) as f32 * span).min(rot_vb_h);
+        if kx0 <= wx0 + 0.01 && ky0 <= wy0 + 0.01 && kx1 >= wx1 - 0.01 && ky1 >= wy1 - 0.01 {
+            let dist = (k.lod_q - target_lod_q).abs();
+            // Slightly prefer coarser (sharper coverage) over extreme over-zoom when tied
+            if best.as_ref().map(|b| dist < b.0).unwrap_or(true) {
+                let kr = Rect::from_min_max(
+                    Pos2::new(
+                        img_rect.left() + (kx0 / rot_vb_w) * img_rect.width(),
+                        img_rect.top() + (ky0 / rot_vb_h) * img_rect.height(),
+                    ),
+                    Pos2::new(
+                        img_rect.left() + (kx1 / rot_vb_w) * img_rect.width(),
+                        img_rect.top() + (ky1 / rot_vb_h) * img_rect.height(),
+                    ),
+                );
+                best = Some((dist, k, kr, entry.uv_max, entry.tex.id()));
+            }
+        }
+    }
+    if let Some((_, best_key, kr, uv_max, tex_id)) = best {
+        if let Some(e) = state.tiles.get_mut(&best_key) {
+            e.last_used = state.tick;
+        }
+        painter.with_clip_rect(tile_rect).image(
+            tex_id,
+            kr,
+            Rect::from_min_max(Pos2::ZERO, uv_max),
+            Color32::WHITE,
+        );
+    } else {
+        paint_clipped_tex(
+            painter,
+            tile_rect,
+            base_tex_id,
+            img_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -734,204 +958,244 @@ fn render_2d_viewport(
         paint_checkerboard(ui.ctx(), painter, img_rect.intersect(canvas_rect), 12.0);
     }
 
-    // True Infinite-Resolution Async Vector SVG Rendering (120fps Interactive + Full Hi-DPI Background Refine):
-    // All resvg CPU rasterization runs off the UI thread in a single latest-wins worker so opening,
-    // panning, and zooming stay completely smooth and settle at full physical pixel sharpness (up to 3200px).
+    // Hybrid Inkscape + FigCraft SVG Rendering Pipeline:
+    //   256×256 multi-core LRU tile cache + half-stop LOD pyramid + subtree bbox culling.
     let mut drew_live_svg = false;
     if let (Some(ref tree), Some((vb_w, vb_h))) = (&img.svg_tree, img.svg_viewbox) {
         let vis_rect = img_rect.intersect(canvas_rect);
         if vis_rect.width() > 2.0 && vis_rect.height() > 2.0 {
             let cache_key = egui::Id::new((
-                "ufo_svg_async_vp",
+                "ufo_svg_tile_vp",
                 std::sync::Arc::as_ptr(tree) as usize,
                 ui.id(),
             ));
-            let mut state: SvgAsyncState = ui.ctx().data(|d| d.get_temp(cache_key)).unwrap_or_default();
+            let mut state: SvgTileState = ui
+                .ctx()
+                .data(|d| d.get_temp(cache_key))
+                .unwrap_or_else(|| SvgTileState::new(tree.root()));
+            state.tick = state.tick.wrapping_add(1);
 
-            // 1. Upload any freshly finished background render (reusing GPU TextureHandle to avoid churn!)
-            let completed = state.result_slot.lock().ok().and_then(|mut g| g.take());
-            if let Some(res) = completed {
+            // 1. Upload finished tiles (capped per frame so UI stays locked at 120 FPS)
+            let mut more_pending_upload = false;
+            let drained: Vec<SvgTileResult> = state
+                .queue
+                .0
+                .lock()
+                .ok()
+                .map(|mut q| {
+                    let take_n = q.done.len().min(SVG_MAX_UPLOADS_PER_FRAME);
+                    let batch: Vec<_> = q.done.drain(..take_n).collect();
+                    more_pending_upload = !q.done.is_empty();
+                    batch
+                })
+                .unwrap_or_default();
+            for res in drained {
                 let ci = ColorImage::from_rgba_premultiplied(
                     [res.px_w as usize, res.px_h as usize],
                     &res.rgba_premul,
                 );
-                let handle = if let Some(mut old) = state.cached.take() {
-                    old.tex.set(ci, TextureOptions::LINEAR);
-                    old.tex
-                } else {
-                    ui.ctx().load_texture(
-                        format!("ufo_svg_vp_{:?}", ui.id()),
-                        ci,
-                        TextureOptions::LINEAR,
-                    )
-                };
-                state.cached = Some(CachedSvgViewport {
-                    tex: handle,
-                    img_rect: res.img_rect,
-                    vis_rect: res.vis_rect,
-                    rotation: res.rotation,
-                    raster_zoom: res.raster_zoom,
-                    is_draft: res.is_draft,
-                });
+                let tex = ui.ctx().load_texture(
+                    format!(
+                        "ufo_svg_t_{:?}_{}_{}_{}_{}",
+                        ui.id(),
+                        res.key.lod_q,
+                        res.key.rotation,
+                        res.key.tx,
+                        res.key.ty
+                    ),
+                    ci,
+                    TextureOptions::LINEAR,
+                );
+                state.tiles.insert(
+                    res.key,
+                    CachedSvgTile {
+                        tex,
+                        last_used: state.tick,
+                        uv_max: res.uv_max,
+                    },
+                );
             }
+            if more_pending_upload {
+                ui.ctx().request_repaint();
+            }
+            state.evict_lru();
+
+            // 2. Compute half-stop quantized LOD scale for the rotated viewBox
+            let (_, rot_vb_w, rot_vb_h) = svg_rot_transform(opts.rotation_steps, vb_w, vb_h);
+            let rot_vb_w = rot_vb_w.max(1.0);
+            let rot_vb_h = rot_vb_h.max(1.0);
+            let ppp = ui.ctx().pixels_per_point().clamp(1.0, 2.25);
+            let raw_px_per_vb = ((img_rect.width() / rot_vb_w) * ppp).max(0.01);
+            let target_lod_q = (raw_px_per_vb.log2() * 2.0).round().clamp(-8.0, 16.0) as i32;
 
             let spring_nearly_done = (opts.zoom_spring.target - opts.zoom_spring.value).abs()
-                <= opts.zoom_spring.target.abs().max(0.001) * 0.015
-                && (opts.pan_spring.target() - opts.pan_spring.value()).length() <= 3.0;
-            let is_interacting = img_dragged || ((moving_z || moving_p) && !spring_nearly_done);
+                <= opts.zoom_spring.target.abs().max(0.001) * 0.04;
             let now = std::time::Instant::now();
-
-            // Tight overscan (6% around visible viewport, clamped to img_rect) for fast parallel refresh
-            let pad_x = (canvas_rect.width() * 0.06).max(16.0);
-            let pad_y = (canvas_rect.height() * 0.06).max(16.0);
-            let raster_rect = vis_rect.expand2(Vec2::new(pad_x, pad_y)).intersect(img_rect);
-
-            let geom_changed = match state.cached {
-                Some(ref c) => {
-                    c.rotation != opts.rotation_steps
-                        || (c.img_rect.width() - img_rect.width()).abs() > 2.5
-                        || (c.img_rect.height() - img_rect.height()).abs() > 2.5
-                        || (c.vis_rect.min - vis_rect.min).length() > 2.5
-                        || (c.vis_rect.max - vis_rect.max).length() > 2.5
+            let active_lod_q = match state.active_lod_q {
+                None => {
+                    state.active_lod_q = Some(target_lod_q);
+                    state.lod_settle_deadline = None;
+                    target_lod_q
                 }
-                None => true,
-            };
-
-            let req_changed = !state.has_requested
-                || state.last_req_rotation != opts.rotation_steps
-                || (state.last_req_img_rect.width() - img_rect.width()).abs() > 3.0
-                || (state.last_req_img_rect.height() - img_rect.height()).abs() > 3.0
-                || (state.last_req_vis_rect.min - raster_rect.min).length() > 3.0
-                || (state.last_req_vis_rect.max - raster_rect.max).length() > 3.0;
-
-            let uncovered = match state.cached {
-                Some(ref c)
-                    if c.rotation == opts.rotation_steps
-                        && c.img_rect.width() > 1.0
-                        && c.img_rect.height() > 1.0 =>
-                {
-                    let u0 = (c.vis_rect.left() - c.img_rect.left()) / c.img_rect.width();
-                    let v0 = (c.vis_rect.top() - c.img_rect.top()) / c.img_rect.height();
-                    let u1 = (c.vis_rect.right() - c.img_rect.left()) / c.img_rect.width();
-                    let v1 = (c.vis_rect.bottom() - c.img_rect.top()) / c.img_rect.height();
-                    let m_left = img_rect.left() + u0 * img_rect.width();
-                    let m_top = img_rect.top() + v0 * img_rect.height();
-                    let m_right = img_rect.left() + u1 * img_rect.width();
-                    let m_bottom = img_rect.top() + v1 * img_rect.height();
-                    vis_rect.left() < m_left - 20.0
-                        || vis_rect.top() < m_top - 20.0
-                        || vis_rect.right() > m_right + 20.0
-                        || vis_rect.bottom() > m_bottom + 20.0
+                Some(prev) if prev == target_lod_q => {
+                    state.lod_settle_deadline = None;
+                    prev
                 }
-                _ => true,
-            };
-
-            let zoom_ratio = match state.cached {
-                Some(ref c) => (opts.zoom / c.raster_zoom.max(0.0001)).max(0.0001),
-                None => 10.0,
-            };
-            let lod_jumped = zoom_ratio >= 1.8 || zoom_ratio <= 0.55;
-
-            // 2. Decide whether to enqueue an off-thread draft or crisp native Hi-DPI render
-            let mut enqueue_mode: Option<bool> = None; // Some(true) = draft, Some(false) = full crisp
-            if state.cached.is_none() {
-                if req_changed {
-                    enqueue_mode = Some(false);
-                }
-            } else if state.cached.as_ref().map(|c| c.rotation != opts.rotation_steps).unwrap_or(false) {
-                if req_changed || state.last_req_is_draft {
-                    enqueue_mode = Some(false);
-                }
-            } else if is_interacting {
-                // Keep UI 100% locked at 120 FPS; quick 25ms settle after active motion stops
-                state.settle_deadline = Some(now + std::time::Duration::from_millis(25));
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(35));
-                if (uncovered || lod_jumped) && req_changed {
-                    enqueue_mode = Some(true);
-                }
-            } else if geom_changed || state.cached.as_ref().map(|c| c.is_draft).unwrap_or(false) {
-                match state.settle_deadline {
-                    Some(deadline) if now < deadline => {
-                        ui.ctx().request_repaint_after(deadline.saturating_duration_since(now));
+                Some(prev) => {
+                    if !moving_z || spring_nearly_done {
+                        match state.lod_settle_deadline {
+                            Some(dl) if now < dl => {
+                                ui.ctx().request_repaint_after(dl.saturating_duration_since(now));
+                                prev
+                            }
+                            _ => {
+                                state.active_lod_q = Some(target_lod_q);
+                                state.lod_settle_deadline = None;
+                                state.generation = state.generation.wrapping_add(1);
+                                target_lod_q
+                            }
+                        }
+                    } else {
+                        // Brief settle debounce while actively wheel-zooming so we don't churn intermediate LODs
+                        state.lod_settle_deadline = Some(now + std::time::Duration::from_millis(28));
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(32));
+                        prev
                     }
-                    _ => {
-                        state.settle_deadline = None;
-                        if req_changed || state.last_req_is_draft {
-                            enqueue_mode = Some(false);
+                }
+            };
+            let lod_scale = 2.0f32.powf(active_lod_q as f32 * 0.5);
+            let tile_span = SVG_TILE_SIZE as f32 / lod_scale;
+
+            // 3. Enumerate visible tiles in rotated viewBox space
+            let u0 = ((vis_rect.left() - img_rect.left()) / img_rect.width().max(1.0)).clamp(0.0, 1.0);
+            let v0 = ((vis_rect.top() - img_rect.top()) / img_rect.height().max(1.0)).clamp(0.0, 1.0);
+            let u1 = ((vis_rect.right() - img_rect.left()) / img_rect.width().max(1.0)).clamp(0.0, 1.0);
+            let v1 = ((vis_rect.bottom() - img_rect.top()) / img_rect.height().max(1.0)).clamp(0.0, 1.0);
+
+            let vis_wx0 = u0 * rot_vb_w;
+            let vis_wy0 = v0 * rot_vb_h;
+            let vis_wx1 = u1 * rot_vb_w;
+            let vis_wy1 = v1 * rot_vb_h;
+
+            let max_tx = ((rot_vb_w / tile_span).ceil() as i32 - 1).max(0);
+            let max_ty = ((rot_vb_h / tile_span).ceil() as i32 - 1).max(0);
+            let tx0 = (vis_wx0 / tile_span).floor().max(0.0) as i32;
+            let ty0 = (vis_wy0 / tile_span).floor().max(0.0) as i32;
+            let tx1 = ((vis_wx1 / tile_span).ceil() as i32 - 1).clamp(0, max_tx);
+            let ty1 = ((vis_wy1 / tile_span).ceil() as i32 - 1).clamp(0, max_ty);
+
+            let center_wx = (vis_wx0 + vis_wx1) * 0.5;
+            let center_wy = (vis_wy0 + vis_wy1) * 0.5;
+            let mut new_jobs: Vec<SvgTileJob> = Vec::new();
+
+            // 4. Paint every visible tile (exact cached tile OR closest mipmap fallback / base strip)
+            let base_tex_id = tex.id();
+            for ty in ty0..=ty1 {
+                let wy0 = ty as f32 * tile_span;
+                let wy1 = ((ty + 1) as f32 * tile_span).min(rot_vb_h);
+                if wy1 <= wy0 + 0.001 {
+                    continue;
+                }
+                for tx in tx0..=tx1 {
+                    let wx0 = tx as f32 * tile_span;
+                    let wx1 = ((tx + 1) as f32 * tile_span).min(rot_vb_w);
+                    if wx1 <= wx0 + 0.001 {
+                        continue;
+                    }
+                    let tile_rect = Rect::from_min_max(
+                        Pos2::new(
+                            img_rect.left() + (wx0 / rot_vb_w) * img_rect.width(),
+                            img_rect.top() + (wy0 / rot_vb_h) * img_rect.height(),
+                        ),
+                        Pos2::new(
+                            img_rect.left() + (wx1 / rot_vb_w) * img_rect.width(),
+                            img_rect.top() + (wy1 / rot_vb_h) * img_rect.height(),
+                        ),
+                    );
+                    let key = SvgTileKey {
+                        lod_q: active_lod_q,
+                        rotation: opts.rotation_steps,
+                        tx,
+                        ty,
+                    };
+                    if let Some(entry) = state.tiles.get_mut(&key) {
+                        entry.last_used = state.tick;
+                        painter.image(
+                            entry.tex.id(),
+                            tile_rect,
+                            Rect::from_min_max(Pos2::ZERO, entry.uv_max),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        paint_tile_fallback(
+                            painter,
+                            tile_rect,
+                            wx0,
+                            wy0,
+                            wx1,
+                            wy1,
+                            opts.rotation_steps,
+                            active_lod_q,
+                            rot_vb_w,
+                            rot_vb_h,
+                            img_rect,
+                            base_tex_id,
+                            &mut state,
+                        );
+                        if new_jobs.len() < 96 {
+                            let px_w = ((wx1 - wx0) * lod_scale).ceil().clamp(1.0, SVG_TILE_SIZE as f32) as u32;
+                            let px_h = ((wy1 - wy0) * lod_scale).ceil().clamp(1.0, SVG_TILE_SIZE as f32) as u32;
+                            let dx = (wx0 + wx1) * 0.5 - center_wx;
+                            let dy = (wy0 + wy1) * 0.5 - center_wy;
+                            new_jobs.push(SvgTileJob {
+                                key,
+                                tree: std::sync::Arc::clone(tree),
+                                vb_w,
+                                vb_h,
+                                lod_scale,
+                                wx0,
+                                wy0,
+                                wx1,
+                                wy1,
+                                px_w,
+                                px_h,
+                                use_culling: state.use_culling,
+                                generation: state.generation,
+                                dist_sq: dx * dx + dy * dy,
+                            });
                         }
                     }
                 }
-            } else {
-                state.settle_deadline = None;
             }
 
-            if let Some(is_draft) = enqueue_mode {
-                let ppp = ui.ctx().pixels_per_point().clamp(1.0, 2.25);
-                // Native crispness up to 2048px rendered in parallel horizontal bands (fast + sharp!)
-                let max_side = if is_draft { 960.0f32 } else { 2048.0f32 };
-                let raw_w = (raster_rect.width() * ppp).max(2.0);
-                let raw_h = (raster_rect.height() * ppp).max(2.0);
-                let cap = (max_side / raw_w.max(raw_h)).min(1.0);
-                let px_w = (raw_w * cap).ceil().clamp(2.0, max_side) as u32;
-                let px_h = (raw_h * cap).ceil().clamp(2.0, max_side) as u32;
-
-                if let Ok(mut pending) = state.pending_job.lock() {
-                    *pending = Some(SvgRenderJob {
-                        tree: std::sync::Arc::clone(tree),
-                        vb_w,
-                        vb_h,
-                        base_size,
-                        img_rect,
-                        raster_rect,
-                        rotation: opts.rotation_steps,
-                        zoom: opts.zoom,
-                        px_w,
-                        px_h,
-                        is_draft,
-                    });
+            // 5. Enqueue missing tiles sorted center-out (pop() takes closest to center first!)
+            if !new_jobs.is_empty() {
+                let mut should_wake = false;
+                if let Ok(mut q) = state.queue.0.lock() {
+                    q.active_gen = state.generation;
+                    for job in new_jobs {
+                        if !q.in_flight.contains(&job.key) {
+                            q.in_flight.insert(job.key);
+                            q.jobs.push(job);
+                            should_wake = true;
+                        }
+                    }
+                    if should_wake {
+                        // Sort descending by distance so pop() delivers center tiles first
+                        q.jobs.sort_by(|a, b| {
+                            b.dist_sq
+                                .partial_cmp(&a.dist_sq)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                    }
                 }
-                state.has_requested = true;
-                state.last_req_img_rect = img_rect;
-                state.last_req_vis_rect = raster_rect;
-                state.last_req_rotation = opts.rotation_steps;
-                state.last_req_is_draft = is_draft;
-                spawn_svg_worker_if_idle(&state, ui.ctx());
-            }
-
-            // 3. Draw the latest cached crisp vector patch seamlessly (never blocks!)
-            if let Some(ref entry) = state.cached {
-                if entry.rotation == opts.rotation_steps
-                    && entry.img_rect.width() > 1.0
-                    && entry.img_rect.height() > 1.0
-                {
-                    let mapped = if !geom_changed {
-                        entry.vis_rect
-                    } else {
-                        let u0 = (entry.vis_rect.left() - entry.img_rect.left()) / entry.img_rect.width();
-                        let v0 = (entry.vis_rect.top() - entry.img_rect.top()) / entry.img_rect.height();
-                        let u1 = (entry.vis_rect.right() - entry.img_rect.left()) / entry.img_rect.width();
-                        let v1 = (entry.vis_rect.bottom() - entry.img_rect.top()) / entry.img_rect.height();
-                        Rect::from_min_max(
-                            Pos2::new(
-                                img_rect.left() + u0 * img_rect.width(),
-                                img_rect.top() + v0 * img_rect.height(),
-                            ),
-                            Pos2::new(
-                                img_rect.left() + u1 * img_rect.width(),
-                                img_rect.top() + v1 * img_rect.height(),
-                            ),
-                        )
-                    };
-                    painter.image(
-                        entry.tex.id(),
-                        mapped,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                    drew_live_svg = true;
+                if should_wake {
+                    state.queue.1.notify_all();
+                    ensure_svg_tile_workers(&state, ui.ctx());
                 }
             }
 
+            drew_live_svg = true;
             ui.ctx().data_mut(|d| d.insert_temp(cache_key, state));
         }
     }

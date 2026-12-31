@@ -184,10 +184,70 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
         }
     }
 
-    // Hemisphere studio ambient
+    // Procedural HDRI IBL environment (cam_pos.w = preset mode, bg_col.w = intensity)
+    let hdri_mode = u.cam_pos.w;
+    let hdri_int = max(u.bg_col.w, 0.0);
     let hemi = n.y * 0.5 + 0.5;
-    let amb_col = mix(vec3<f32>(0.10, 0.11, 0.13), vec3<f32>(0.24, 0.25, 0.28), hemi);
-    var color = amb_col * albedo * (1.0 - metal * 0.5) + lo;
+    var color = lo;
+    if (hdri_mode < 0.5) {
+        let amb_col = mix(vec3<f32>(0.10, 0.11, 0.13), vec3<f32>(0.24, 0.25, 0.28), hemi);
+        color = amb_col * albedo * (1.0 - metal * 0.5) + lo;
+    } else {
+        let r_dir = normalize(reflect(-v_dir, n));
+        let r_hemi = r_dir.y * 0.5 + 0.5;
+        let fres_env = f0 + (max(vec3<f32>(1.0 - rough), f0) - f0) * pow(1.0 - n_dot_v, 5.0);
+        let kd_env = (vec3<f32>(1.0) - fres_env) * (1.0 - metal);
+        let gloss = mix(1.0, 0.28, rough);
+
+        var env_diff = vec3<f32>(0.25);
+        var env_spec = vec3<f32>(0.40);
+
+        if (hdri_mode < 1.5) {
+            // 1. STUDIO — bright neutral softboxes + clean floor bounce
+            let top_box = pow(max(dot(r_dir, normalize(vec3<f32>(0.15, 0.96, 0.22))), 0.0), mix(24.0, 2.5, rough));
+            let key_box = pow(max(dot(r_dir, normalize(vec3<f32>(0.72, 0.52, 0.46))), 0.0), mix(18.0, 2.0, rough));
+            let rim_box = pow(max(dot(r_dir, normalize(vec3<f32>(-0.78, 0.35, -0.52))), 0.0), mix(16.0, 2.0, rough));
+            env_diff = mix(vec3<f32>(0.22, 0.23, 0.26), vec3<f32>(0.58, 0.60, 0.64), hemi);
+            env_spec = mix(vec3<f32>(0.18, 0.19, 0.22), vec3<f32>(0.52, 0.55, 0.60), r_hemi)
+                + vec3<f32>(1.05, 1.03, 1.00) * top_box * gloss
+                + vec3<f32>(0.95, 0.92, 0.86) * key_box * gloss
+                + vec3<f32>(0.68, 0.78, 0.95) * rim_box * gloss;
+        } else if (hdri_mode < 2.5) {
+            // 2. DAYLIGHT — crisp azure sky dome + bright solar disc + warm ground bounce
+            let sun_dir = normalize(vec3<f32>(0.55, 0.72, 0.42));
+            let sun_disc = pow(max(dot(r_dir, sun_dir), 0.0), mix(64.0, 4.0, rough));
+            let horiz = pow(1.0 - abs(r_dir.y), 3.0);
+            env_diff = mix(vec3<f32>(0.26, 0.25, 0.22), vec3<f32>(0.44, 0.62, 0.88), hemi);
+            env_spec = mix(vec3<f32>(0.24, 0.23, 0.20), vec3<f32>(0.36, 0.58, 0.92), r_hemi)
+                + vec3<f32>(0.45, 0.52, 0.62) * horiz
+                + vec3<f32>(1.85, 1.72, 1.48) * sun_disc * gloss;
+        } else if (hdri_mode < 3.5) {
+            // 3. SUNSET — golden amber horizon + violet zenith + warm sun rim
+            let sun_dir = normalize(vec3<f32>(0.78, 0.24, 0.58));
+            let sun_glow = pow(max(dot(r_dir, sun_dir), 0.0), mix(36.0, 3.0, rough));
+            let horiz = pow(1.0 - abs(r_dir.y), 2.2);
+            let n_horiz = pow(1.0 - abs(n.y), 1.6);
+            env_diff = mix(vec3<f32>(0.18, 0.14, 0.18), vec3<f32>(0.30, 0.26, 0.46), hemi)
+                + vec3<f32>(0.48, 0.26, 0.12) * n_horiz;
+            env_spec = mix(vec3<f32>(0.16, 0.12, 0.16), vec3<f32>(0.28, 0.24, 0.52), r_hemi)
+                + vec3<f32>(0.78, 0.36, 0.16) * horiz
+                + vec3<f32>(1.90, 1.15, 0.58) * sun_glow * gloss;
+        } else {
+            // 4. NEON — dark cyber studio with dual cyan / acid-lime / magenta rim strips
+            let strip_l = pow(max(dot(r_dir, normalize(vec3<f32>(-0.85, 0.28, 0.44))), 0.0), mix(22.0, 2.5, rough));
+            let strip_r = pow(max(dot(r_dir, normalize(vec3<f32>(0.85, 0.28, -0.44))), 0.0), mix(22.0, 2.5, rough));
+            let strip_t = pow(max(dot(r_dir, normalize(vec3<f32>(0.0, 0.98, 0.18))), 0.0), mix(18.0, 2.0, rough));
+            let side = n.x * 0.5 + 0.5;
+            env_diff = mix(vec3<f32>(0.12, 0.34, 0.42), vec3<f32>(0.42, 0.14, 0.38), side)
+                + vec3<f32>(0.16, 0.24, 0.06) * hemi;
+            env_spec = vec3<f32>(0.10, 0.12, 0.16)
+                + vec3<f32>(0.18, 1.25, 1.45) * strip_l * gloss
+                + vec3<f32>(1.38, 0.24, 1.15) * strip_r * gloss
+                + vec3<f32>(0.88, 1.28, 0.12) * strip_t * gloss;
+        }
+
+        color = (kd_env * albedo * env_diff + fres_env * env_spec * (0.45 + 0.55 * metal)) * hdri_int + lo;
+    }
 
     // ACES Filmic Tone Mapping + Gamma
     let a = 2.51;
@@ -497,12 +557,16 @@ impl Model3DWgpuRenderer {
             _ => 0.0,
         };
 
+        let hdri_mode = opts.hdri_preset.as_f32();
+        let hdri_int = opts.hdri_intensity.clamp(0.0, 3.0);
+        let bg_with_hdri = [bg_lin[0], bg_lin[1], bg_lin[2], hdri_int];
+
         // Write initial uniform state (used by grid, wireframe, points)
         let base_uniforms = GpuUniforms {
             view_proj: vp_mat,
-            cam_pos: [cam.eye[0], cam.eye[1], cam.eye[2], 1.0],
+            cam_pos: [cam.eye[0], cam.eye[1], cam.eye[2], hdri_mode],
             accent_col: acc,
-            bg_col: bg_lin,
+            bg_col: bg_with_hdri,
             params: [shading_num, 0.0, 0.5, 0.0],
         };
         rs.queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&base_uniforms));
@@ -587,9 +651,9 @@ impl Model3DWgpuRenderer {
                     let is_mask = if matches!(batch.alpha_mode, AlphaMode3D::Mask(_)) { 1.0 } else { 0.0 };
                     let u_batch = GpuUniforms {
                         view_proj: vp_mat,
-                        cam_pos: [cam.eye[0], cam.eye[1], cam.eye[2], 1.0],
+                        cam_pos: [cam.eye[0], cam.eye[1], cam.eye[2], hdri_mode],
                         accent_col: acc,
-                        bg_col: bg_lin,
+                        bg_col: bg_with_hdri,
                         params: [shading_num, has_tex, batch.alpha_cutoff, is_mask],
                     };
                     rs.queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u_batch));
@@ -641,9 +705,9 @@ impl Model3DWgpuRenderer {
             if let Some(ref cbuf) = self.cad_edge_vbuf {
                 let u_edge = GpuUniforms {
                     view_proj: vp_mat,
-                    cam_pos: [cam.eye[0], cam.eye[1], cam.eye[2], 1.0],
+                    cam_pos: [cam.eye[0], cam.eye[1], cam.eye[2], hdri_mode],
                     accent_col: acc,
-                    bg_col: bg_lin,
+                    bg_col: bg_with_hdri,
                     params: [shading_num, 0.0, 0.0, 0.0],
                 };
                 rs.queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u_edge));

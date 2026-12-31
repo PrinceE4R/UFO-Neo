@@ -149,6 +149,22 @@ impl LoadedImage {
             }
             return;
         }
+        if self.kind == ImageKind::Svg {
+            if let Some(ref svg_bytes) = self.raw_psd_bytes {
+                if let Some((new_tree, rgba)) = crate::viewers::vector_decode::recomposite_svg_with_layers(
+                    svg_bytes,
+                    &self.layers,
+                    self.width,
+                    self.height,
+                ) {
+                    self.svg_tree = Some(new_tree);
+                    if let Some(f0) = self.frames.first_mut() {
+                        f0.rgba = rgba;
+                    }
+                }
+            }
+            return;
+        }
         if let Some(ref psd_bytes) = self.raw_psd_bytes {
             if let Ok(psd) = psd::Psd::from_bytes(psd_bytes) {
                 let total = psd.layers().len();
@@ -256,6 +272,19 @@ fn blend_layer_over(
 
 /// Decode any Section 2 raster image format into a `LoadedImage`.
 pub fn decode_image_file(
+    path: &Path,
+    bytes: &[u8],
+    kind: ImageKind,
+) -> Result<LoadedImage, String> {
+    // ArtCraft defensive viewer pattern: isolate every decoder behind catch_unwind so
+    // malformed or hostile files never crash the host window.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        decode_image_file_inner(path, bytes, kind)
+    }))
+    .unwrap_or_else(|_| Err(format!("Decoder panicked on malformed {} file", kind.display_name())))
+}
+
+fn decode_image_file_inner(
     path: &Path,
     bytes: &[u8],
     kind: ImageKind,
@@ -754,7 +783,8 @@ fn decode_hdr_image(bytes: &[u8], kind: ImageKind) -> Result<LoadedImage, String
 }
 
 fn decode_psd(bytes: &[u8]) -> Result<LoadedImage, String> {
-    match psd::Psd::from_bytes(bytes) {
+    let psd_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| psd::Psd::from_bytes(bytes))).map_err(|_| "PSD parser panicked".to_string()).and_then(|r| r.map_err(|e| format!("{:?}", e)));
+    match psd_res {
         Ok(psd) => {
             let w = psd.width();
             let h = psd.height();
@@ -818,14 +848,14 @@ fn decode_psd(bytes: &[u8]) -> Result<LoadedImage, String> {
                         dyn_img,
                         ImageKind::Psd,
                         Some(format!(
-                            "Rendered embedded preview (PSD/PSB parser note: {:?})",
+                            "Rendered embedded preview (PSD/PSB parser note: {})",
                             e
                         )),
                         Vec::new(),
                     ));
                 }
             }
-            Err(format!("Could not decode PSD/PSB: {:?}", e))
+            Err(format!("Could not decode PSD/PSB: {}", e))
         }
     }
 }

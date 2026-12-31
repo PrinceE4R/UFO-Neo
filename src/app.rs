@@ -82,6 +82,8 @@ pub struct UfoApp {
     os_reg_status: Option<String>,
     os_thumbs_enabled: bool,
     os_thumb_warning_open: bool,
+    close_confirm_open: bool,
+    force_close_confirmed: bool,
     theme_cfg: ThemeConfig,
     color_slot: ColorSlot,
     color_picker_open: bool,
@@ -139,6 +141,8 @@ impl UfoApp {
             os_reg_status: None,
             os_thumbs_enabled: crate::os_integration::is_os_thumbnails_enabled(),
             os_thumb_warning_open: false,
+            close_confirm_open: false,
+            force_close_confirmed: false,
             hex_input: color_to_hex(theme_cfg.active_major()),
             theme_cfg,
             color_slot: ColorSlot::Major,
@@ -192,17 +196,54 @@ impl UfoApp {
 
     fn spawn_sidebar_thumb_worker(
         path: &Path,
+        force_os_refresh: bool,
     ) -> std::sync::mpsc::Receiver<Option<(u32, Vec<u8>)>> {
         let (tx, rx) = std::sync::mpsc::channel();
         let bg_path = path.to_path_buf();
+        let sync_os = force_os_refresh || crate::os_integration::is_os_thumbnails_enabled();
         std::thread::spawn(move || {
+            // RAM guardrail: skip full-file thumbnail decoding for oversized non-media files
+            let max_bytes = max_file_bytes();
+            let disk_len = std::fs::metadata(&bg_path).map(|m| m.len()).unwrap_or(0);
+            if max_bytes > 0 && disk_len > max_bytes && !crate::detector::is_media_extension(&bg_path) {
+                let _ = tx.send(None);
+                if force_os_refresh {
+                    crate::os_integration::refresh_os_thumbnail_for_path(&bg_path);
+                }
+                return;
+            }
             let dim = 256u32;
             let res = crate::thumbnailer::render_file_thumbnail_card(&bg_path, dim)
                 .ok()
-                .map(|rgba| (dim, rgba));
+                .map(|rgba| {
+                    // Persist exact METADATA & OPTIONS preview bitmap so OS Explorer mirrors it bit-for-bit.
+                    crate::thumbnailer::save_shared_preview_cache(&bg_path, dim, &rgba);
+                    (dim, rgba)
+                });
             let _ = tx.send(res);
+            // Notify OS Explorer ONLY after the fresh cache file has been atomically written.
+            if sync_os {
+                crate::os_integration::refresh_os_thumbnail_for_path(&bg_path);
+            }
         });
         rx
+    }
+
+    /// Throw / Open the active (or selected split-view) file with another external OS application.
+    pub fn throw_active_file_open_with(&mut self) {
+        let Some(idx) = self.active_tab else {
+            return;
+        };
+        let Some(path) = self.tabs.get(idx).map(|t| t.metadata.full_path.clone()) else {
+            return;
+        };
+        if !path.exists() {
+            self.error_banner = Some(format!("FILE NOT FOUND: {}", path.display()));
+            return;
+        }
+        if let Err(e) = open_with_external_app(&path) {
+            self.error_banner = Some(format!("OPEN WITH FAILED: {}", e));
+        }
     }
 
     pub fn reload_active_tab(&mut self) {
@@ -220,6 +261,9 @@ impl UfoApp {
             self.tabs[idx] = fresh_tab;
             self.error_banner = None;
         }
+        // Always refresh the in-app preview AND push to OS Explorer strictly after saving cache.
+        self.tabs[idx].sidebar_thumb_tex = None;
+        self.tabs[idx].sidebar_thumb_rx = Some(Self::spawn_sidebar_thumb_worker(&path, true));
     }
 
     pub fn open_file_with_state(&mut self, path: &Path, seek_secs: Option<f64>, start_paused: bool) {
@@ -273,6 +317,68 @@ impl UfoApp {
             .unwrap_or_default();
         let fast_header_only = crate::detector::is_media_extension(path)
             || crate::detector::detect_binary_extension(&ext_low).is_some();
+
+        // Global RAM guardrail: check file size on disk BEFORE reading into memory!
+        let disk_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let limit_bytes = max_file_bytes();
+        if !fast_header_only && limit_bytes > 0 && disk_size > limit_bytes {
+            let head = match read_header_bytes(path, 131_072) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.error_banner = Some(format!("FAILED TO OPEN {}: {}", path.display(), e));
+                    return None;
+                }
+            };
+            let report = build_large_file_guardrail_report(path, disk_size, limit_bytes, &head);
+            let lines: Vec<String> = report.lines().map(|l| l.to_string()).collect();
+            let metadata = FileMetadata::from_file(
+                path,
+                &head,
+                Some("RAM GUARDRAIL"),
+                Some("HEADER ONLY"),
+                Some(&report),
+            );
+            let size_label = if disk_size >= 1024 * 1024 * 1024 {
+                format!("{:.2} GB", disk_size as f64 / (1024.0 * 1024.0 * 1024.0))
+            } else {
+                format!("{:.1} MB", disk_size as f64 / (1024.0 * 1024.0))
+            };
+            let mut options = TextViewOptions::default();
+            options.wrap = true;
+            return Some(OpenTab {
+                metadata,
+                format: FileFormat::Text {
+                    kind: crate::detector::TextKind::PlainText,
+                    language: format!("LARGE FILE GUARD ({})", size_label),
+                },
+                text_content: Some(report),
+                lines,
+                options,
+                image_options: ImageViewOptions::default(),
+                image_data: None,
+                image_tex_2d: None,
+                image_tex_3d: None,
+                pdf_data: None,
+                pdf_options: PdfViewOptions::default(),
+                pdf_tex: None,
+                model3d_options: Model3DViewOptions::default(),
+                model3d_data: None,
+                model3d_loading: None,
+                model3d_tex: None,
+                audio_player: None,
+                video_player: None,
+                binary_state: None,
+                data_state: None,
+                system_state: None,
+                electronics_state: None,
+                archive_sec_state: None,
+                font_state: None,
+                office_state: None,
+                notebook_textures: std::collections::HashMap::new(),
+                sidebar_thumb_tex: None,
+                sidebar_thumb_rx: None,
+            });
+        }
 
         // For audio, video & binary executables/packages, read only the first 64 KB header so multi-GB files open in <5ms!
         let bytes = if fast_header_only {
@@ -460,7 +566,7 @@ impl UfoApp {
             options.wrap = !matches!(kind, crate::detector::TextKind::SourceCode | crate::detector::TextKind::Log | crate::detector::TextKind::Nfo);
         }
 
-        let sidebar_thumb_rx = Some(Self::spawn_sidebar_thumb_worker(path));
+        let sidebar_thumb_rx = Some(Self::spawn_sidebar_thumb_worker(path, false));
 
         Some(OpenTab {
             metadata,
@@ -1510,6 +1616,15 @@ impl eframe::App for UfoApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         begin_tooltip_frame(ctx);
 
+        // 00. Intercept main window close (X / Alt+F4 / taskbar) when files are open
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.tabs.is_empty()
+            && !self.force_close_confirmed
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_confirm_open = true;
+        }
+
         let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.033);
 
         if self.theme_dirty {
@@ -1636,6 +1751,9 @@ impl eframe::App for UfoApp {
                     };
                     if let Some(path) = sidebar_actions.open_recent {
                         self.open_file(&path);
+                    }
+                    if sidebar_actions.throw_open_with {
+                        self.throw_active_file_open_with();
                     }
                     if sidebar_actions.register_open_with {
                         self.os_reg_status = Some(match crate::os_integration::register_open_with() {
@@ -2558,15 +2676,17 @@ impl eframe::App for UfoApp {
         // 8. Frameless window edge/corner resizing (when not maximized/fullscreen)
         handle_frameless_resize(ctx);
 
-        // 9. Critical Warning modal for optional OS Explorer thumbnail hooks
+        // 9. Caution modal for optional OS Explorer thumbnail hooks
         if self.os_thumb_warning_open {
             let screen = ctx.screen_rect();
+            let caution_col = Color32::from_rgb(224, 168, 46);
+            let caution_btn_fg = Color32::from_rgb(18, 18, 20);
             egui::Area::new(egui::Id::new("os_thumb_warning_scrim"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(screen.min)
                 .show(ctx, |ui| {
                     let (r, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-                    ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(195));
+                    ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(180));
                 });
 
             let mut do_proceed = false;
@@ -2582,7 +2702,7 @@ impl eframe::App for UfoApp {
                 .frame(
                     egui::Frame::new()
                         .fill(p.bg_surface)
-                        .stroke(Stroke::new(2.0_f32, p.status_error))
+                        .stroke(Stroke::new(1.5_f32, caution_col))
                         .corner_radius(CornerRadius::same(14))
                         .inner_margin(Margin::same(22)),
                 )
@@ -2590,14 +2710,14 @@ impl eframe::App for UfoApp {
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(egui_phosphor::regular::WARNING)
-                                .size(24.0)
-                                .color(p.status_error),
+                                .size(22.0)
+                                .color(caution_col),
                         );
                         ui.add_space(6.0);
                         ui.label(
-                            egui::RichText::new("CRITICAL WARNING // OS THUMBNAIL HOOKS")
-                                .font(crate::theme::display_font(17.0))
-                                .color(p.status_error),
+                            egui::RichText::new("CAUTION // SYSTEM THUMBNAILS")
+                                .font(crate::theme::display_font(16.5))
+                                .color(caution_col),
                         );
                     });
                     ui.add_space(10.0);
@@ -2606,9 +2726,9 @@ impl eframe::App for UfoApp {
 
                     ui.label(
                         egui::RichText::new(
-                            "Enabling this switch registers an optional OS shell thumbnail extension \
-                             (Windows HKCU IThumbnailProvider running isolated in dllhost.exe, or a Linux \
-                             .thumbnailer entry) for file types opened with UFO Neo.",
+                            "Enabling this option registers isolated OS thumbnail extensions (separate per-category \
+                             Windows dllhost.exe handlers, or a Linux .thumbnailer entry) for formats your OS \
+                             does not preview natively.",
                         )
                         .size(12.5)
                         .color(p.text_primary),
@@ -2616,11 +2736,11 @@ impl eframe::App for UfoApp {
                     ui.add_space(8.0);
                     ui.label(
                         egui::RichText::new(
-                            "• In certain scenarios, custom shell thumbnail handlers may hang or crash \
-                             Windows Explorer / system UI, trigger black-screen shell restarts, slow down \
-                             large folders, or change how file icons and previews look across your system.\n\
-                             • This switch is strictly OFF by default. Leaving it OFF lets Open With -> Always \
-                             work normally while Windows, macOS, and Linux use their own default thumbnails.",
+                            "• Changing system thumbnail providers can alter how files look across your folders \
+                             and may occasionally cause slowdowns or thumbnail glitches in large directories.\n\
+                             • Standard formats that your OS already thumbnails natively (PNG, JPG, MP4, etc.) \
+                             automatically stay on your OS default.\n\
+                             • This switch is OFF by default and can be turned off at any time.",
                         )
                         .size(12.0)
                         .color(p.text_secondary),
@@ -2638,7 +2758,7 @@ impl eframe::App for UfoApp {
                                     .monospace()
                                     .size(10.5)
                                     .strong()
-                                    .color(p.accent),
+                                    .color(caution_col),
                             );
                             ui.add_space(6.0);
                             ui.label(
@@ -2646,8 +2766,7 @@ impl eframe::App for UfoApp {
                                     "1. Turn OFF: Flip 'EXPLORER THUMBNAILS' back to OFF on this landing panel, \
                                      click the trash icon next to 'REGISTER OPEN WITH', or run:\n\
                                      ufo-neo.exe --unregister-open-with\n\
-                                     2. Clear cache (Windows): Open Disk Cleanup -> check 'Thumbnails' -> OK \
-                                     (or restart Explorer after deleting %LocalAppData%\\Microsoft\\Windows\\Explorer\\thumbcache_*.db and iconcache_*.db).\n\
+                                     2. Clear cache (Windows): Open Disk Cleanup -> check 'Thumbnails' -> OK.\n\
                                      3. Clear cache (Linux): Delete ~/.cache/thumbnails/* and reopen your file manager.",
                                 )
                                 .monospace()
@@ -2661,7 +2780,7 @@ impl eframe::App for UfoApp {
                         let ret_btn = ui
                             .add(
                                 egui::Button::new(
-                                    egui::RichText::new("  RETURN (KEEP OFF)  ")
+                                    egui::RichText::new("  CANCEL (KEEP OFF)  ")
                                         .monospace()
                                         .size(11.5)
                                         .strong()
@@ -2681,13 +2800,13 @@ impl eframe::App for UfoApp {
                             let ok_btn = ui
                                 .add(
                                     egui::Button::new(
-                                        egui::RichText::new("  PROCEED & ENABLE  ")
+                                        egui::RichText::new("  ENABLE THUMBNAILS  ")
                                             .monospace()
                                             .size(11.5)
                                             .strong()
-                                            .color(Color32::WHITE),
+                                            .color(caution_btn_fg),
                                     )
-                                    .fill(p.status_error)
+                                    .fill(caution_col)
                                     .corner_radius(CornerRadius::same(14))
                                     .min_size(Vec2::new(170.0, 32.0)),
                                 )
@@ -2708,6 +2827,142 @@ impl eframe::App for UfoApp {
                     Err(e) => format!("ERR // {}", e),
                 });
                 self.os_thumbs_enabled = crate::os_integration::is_os_thumbnails_enabled();
+            }
+        }
+
+        // 9b. Main window close confirmation modal when files are open
+        if self.close_confirm_open {
+            let screen = ctx.screen_rect();
+            let danger_col = p.status_error;
+            let danger_btn_fg = if p.is_dark {
+                Color32::from_rgb(0x11, 0x11, 0x11)
+            } else {
+                Color32::WHITE
+            };
+            egui::Area::new(egui::Id::new("close_confirm_scrim"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let (r, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                    ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(180));
+                });
+
+            let mut do_close_app = false;
+            let mut do_cancel_close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            let open_count = self.tabs.len();
+            let file_word = if open_count == 1 { "file is" } else { "files are" };
+
+            egui::Area::new(egui::Id::new("close_confirm_modal"))
+                .order(egui::Order::Tooltip)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(p.bg_surface)
+                        .stroke(Stroke::new(1.8_f32, p.accent))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::same(22))
+                        .show(ui, |ui| {
+                            ui.set_width(376.0);
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.label(
+                                    egui::RichText::new(egui_phosphor::regular::WARNING)
+                                        .size(21.0)
+                                        .color(p.accent_text),
+                                );
+                                ui.label(
+                                    egui::RichText::new("CLOSE UFO - NEO?")
+                                        .font(crate::theme::display_font(16.5))
+                                        .color(p.accent_text),
+                                );
+                            });
+
+                            ui.add_space(12.0);
+                            let (rule_rect, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 1.5),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter()
+                                .rect_filled(rule_rect, CornerRadius::ZERO, p.accent);
+                            ui.add_space(14.0);
+
+                            let mut job = egui::text::LayoutJob::default();
+                            let body_font = egui::FontId::proportional(13.5);
+                            job.append(
+                                &format!("{} open", open_count),
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: body_font.clone(),
+                                    color: p.accent_text,
+                                    ..Default::default()
+                                },
+                            );
+                            job.append(
+                                &format!(
+                                    " {} currently loaded. Are you sure you want to close the application?",
+                                    file_word
+                                ),
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: body_font,
+                                    color: p.text_primary,
+                                    ..Default::default()
+                                },
+                            );
+                            ui.label(job);
+
+                            ui.add_space(20.0);
+                            let gap = 12.0;
+                            let btn_w = ((ui.available_width() - gap) * 0.5).max(120.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                let cancel_btn = ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("STAY OPEN")
+                                                .monospace()
+                                                .size(11.5)
+                                                .strong()
+                                                .color(p.on_accent),
+                                        )
+                                        .fill(p.accent)
+                                        .corner_radius(CornerRadius::same(16))
+                                        .min_size(Vec2::new(btn_w, 34.0)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if cancel_btn.clicked() {
+                                    do_cancel_close = true;
+                                }
+
+                                let close_btn = ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("CLOSE APP")
+                                                .monospace()
+                                                .size(11.5)
+                                                .strong()
+                                                .color(danger_btn_fg),
+                                        )
+                                        .fill(danger_col)
+                                        .corner_radius(CornerRadius::same(16))
+                                        .min_size(Vec2::new(btn_w, 34.0)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if close_btn.clicked() {
+                                    do_close_app = true;
+                                }
+                            });
+                        });
+                });
+
+            if do_cancel_close {
+                self.close_confirm_open = false;
+            } else if do_close_app {
+                self.close_confirm_open = false;
+                self.force_close_confirmed = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
 
@@ -2847,5 +3102,179 @@ fn sync_tab_media_path(tab: &mut OpenTab) {
         } else {
             tab.metadata = FileMetadata::from_file(&new_path, &b, None, Some("VIDEO"), None);
         }
+    }
+}
+
+
+static MAX_FILE_MB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(256);
+
+/// Configure the global RAM guardrail threshold in MiB (0 = unlimited).
+pub fn set_max_file_mb(mb: u64) {
+    MAX_FILE_MB.store(mb, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Active RAM guardrail limit in bytes (0 = unlimited).
+pub fn max_file_bytes() -> u64 {
+    let mb = MAX_FILE_MB.load(std::sync::atomic::Ordering::Relaxed);
+    mb.saturating_mul(1024 * 1024)
+}
+
+fn build_large_file_guardrail_report(
+    path: &Path,
+    disk_size: u64,
+    limit_bytes: u64,
+    head: &[u8],
+) -> String {
+    let size_gb = disk_size as f64 / (1024.0 * 1024.0 * 1024.0);
+    let size_mb = disk_size as f64 / (1024.0 * 1024.0);
+    let limit_mb = limit_bytes / (1024 * 1024);
+    let mut out = String::new();
+    out.push_str("========================================================================\n");
+    out.push_str("  UFO NEO — RAM GUARDRAIL ACTIVE (SAFE HEADER-ONLY INSPECTION)\n");
+    out.push_str("========================================================================\n\n");
+    out.push_str(&format!("File:           {}\n", path.display()));
+    out.push_str(&format!(
+        "Size on Disk:   {:.2} GB ({:.1} MB / {} bytes)\n",
+        size_gb, size_mb, disk_size
+    ));
+    out.push_str(&format!("Active Limit:   {} MB (--max-file-mb {})\n", limit_mb, limit_mb));
+    out.push_str(&format!("Bytes Read:     {} bytes (header slice only — 0 GB loaded into RAM)\n\n", head.len()));
+    out.push_str("To raise or disable this guardrail for a session, launch UFO-Neo with:\n");
+    out.push_str("  ufo-neo --max-file-mb 2048 <file>   (set 2 GB limit)\n");
+    out.push_str("  ufo-neo --max-file-mb 0 <file>      (disable limit)\n\n");
+
+    // Special GGUF LLM weights header inspector (reads version, tensor count, KV count in <1ms)
+    if head.len() >= 24 && &head[0..4] == b"GGUF" {
+        let ver = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+        let tensors = u64::from_le_bytes([
+            head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15],
+        ]);
+        let kv_count = u64::from_le_bytes([
+            head[16], head[17], head[18], head[19], head[20], head[21], head[22], head[23],
+        ]);
+        out.push_str("------------------------------------------------------------------------\n");
+        out.push_str("  GGUF MODEL HEADER DETECTED\n");
+        out.push_str("------------------------------------------------------------------------\n");
+        out.push_str(&format!("  Magic:            GGUF\n"));
+        out.push_str(&format!("  Format Version:   v{}\n", ver));
+        out.push_str(&format!("  Tensor Count:     {}\n", tensors));
+        out.push_str(&format!("  Metadata KV Keys: {}\n\n", kv_count));
+    }
+
+    // Hex + ASCII dump of first 512 bytes
+    out.push_str("------------------------------------------------------------------------\n");
+    out.push_str("  HEADER HEX PREVIEW (FIRST 512 BYTES)\n");
+    out.push_str("------------------------------------------------------------------------\n");
+    let preview = &head[..head.len().min(512)];
+    for (row_idx, chunk) in preview.chunks(16).enumerate() {
+        let off = row_idx * 16;
+        out.push_str(&format!("{:08X}  ", off));
+        for i in 0..16 {
+            if i < chunk.len() {
+                out.push_str(&format!("{:02X} ", chunk[i]));
+            } else {
+                out.push_str("   ");
+            }
+            if i == 7 {
+                out.push(' ');
+            }
+        }
+        out.push_str(" |");
+        for &b in chunk {
+            let ch = if (0x20..=0x7E).contains(&b) { b as char } else { '.' };
+            out.push(ch);
+        }
+        out.push_str("|\n");
+    }
+    out
+}
+
+/// Launch the OS native "Open With..." app chooser for the given file path.
+fn open_with_external_app(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[repr(C)]
+        struct OpenAsInfo {
+            pcsz_file: *const u16,
+            pcsz_class: *const u16,
+            oaif_in_flags: u32,
+        }
+        #[link(name = "shell32")]
+        extern "system" {
+            fn SHOpenWithDialog(
+                hwnd_parent: *mut std::ffi::c_void,
+                poainfo: *const OpenAsInfo,
+            ) -> i32;
+        }
+        #[link(name = "ole32")]
+        extern "system" {
+            fn CoInitializeEx(pv_reserved: *mut std::ffi::c_void, dw_co_init: u32) -> i32;
+            fn CoUninitialize();
+        }
+        const OAIF_ALLOW_REGISTRATION: u32 = 0x0000_0001;
+        const OAIF_EXEC: u32 = 0x0000_0004;
+        const COINIT_APARTMENTTHREADED: u32 = 0x2;
+
+        let raw_str = path.to_string_lossy();
+        let clean_str = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str);
+        let wide: Vec<u16> = std::ffi::OsStr::new(clean_str)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        std::thread::spawn(move || unsafe {
+            let hr_co = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+            let info = OpenAsInfo {
+                pcsz_file: wide.as_ptr(),
+                pcsz_class: std::ptr::null(),
+                oaif_in_flags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC,
+            };
+            let _ = SHOpenWithDialog(std::ptr::null_mut(), &info);
+            if hr_co >= 0 {
+                CoUninitialize();
+            }
+        });
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(app_path) = rfd::FileDialog::new()
+            .set_directory("/Applications")
+            .set_title("Open With Application")
+            .pick_file()
+        {
+            std::process::Command::new("open")
+                .arg("-a")
+                .arg(app_path)
+                .arg(path)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        } else {
+            std::process::Command::new("open")
+                .arg(path)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(app_bin) = rfd::FileDialog::new()
+            .set_directory("/usr/bin")
+            .set_title("Select Application to Open File With")
+            .pick_file()
+        {
+            std::process::Command::new(app_bin)
+                .arg(path)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        } else {
+            std::process::Command::new("xdg-open")
+                .arg(path)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        }
+        return Ok(());
     }
 }

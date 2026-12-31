@@ -1,5 +1,5 @@
 use crate::detector::ImageKind;
-use crate::viewers::image_decode::{ImageFrame, LoadedImage};
+use crate::viewers::image_decode::{ImageFrame, ImageLayer, LoadedImage};
 use resvg::{tiny_skia, usvg};
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
@@ -14,7 +14,7 @@ pub fn decode_vector_file(
 ) -> Result<LoadedImage, String> {
     match kind {
         ImageKind::Svg => decode_svg(path, bytes),
-        ImageKind::EpsPs | ImageKind::Illustrator => decode_eps_or_ps(bytes, kind),
+        ImageKind::EpsPs | ImageKind::Illustrator => decode_eps_or_ps(path, bytes, kind),
         ImageKind::Icns => decode_icns(bytes),
         ImageKind::Cur => decode_cur(bytes),
         ImageKind::Ani => decode_ani(bytes),
@@ -23,7 +23,7 @@ pub fn decode_vector_file(
         ImageKind::Fig => decode_fig(bytes),
         ImageKind::CorelDraw => decode_corel(bytes),
         ImageKind::Affinity => decode_affinity(bytes, path),
-        ImageKind::Metafile => decode_metafile(bytes),
+        ImageKind::Metafile => decode_metafile(path, bytes),
         _ => Err(format!(
             "Unsupported vector/design format: {}",
             kind.display_name()
@@ -42,58 +42,153 @@ fn cached_system_fontdb() -> std::sync::Arc<usvg::fontdb::Database> {
 }
 
 fn svg_may_use_fonts(bytes: &[u8]) -> bool {
-    let is_svgz = bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B;
-    if is_svgz {
-        return true;
-    }
     let lower = bytes.to_ascii_lowercase();
     lower.windows(5).any(|w| w == b"<text")
         || lower.windows(6).any(|w| w == b"<tspan")
         || lower.windows(11).any(|w| w == b"font-family")
 }
 
+fn empty_fontdb() -> std::sync::Arc<usvg::fontdb::Database> {
+    static EMPTY_DB: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> =
+        std::sync::OnceLock::new();
+    std::sync::Arc::clone(EMPTY_DB.get_or_init(|| std::sync::Arc::new(usvg::fontdb::Database::new())))
+}
+
+fn decompress_svg_bytes_raw(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B {
+        let mut dec = flate2::read::GzDecoder::new(Cursor::new(bytes));
+        let mut out = Vec::new();
+        if dec.read_to_end(&mut out).is_ok() {
+            return std::borrow::Cow::Owned(out);
+        }
+    }
+    std::borrow::Cow::Borrowed(bytes)
+}
+
+fn tree_has_svg_filters(group: &usvg::Group) -> bool {
+    if !group.filters().is_empty() {
+        return true;
+    }
+    for child in group.children() {
+        if let usvg::Node::Group(g) = child {
+            if tree_has_svg_filters(g) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn render_svg_tree_fast(tree: &usvg::Tree, w: u32, h: u32, base_w: f32, base_h: f32) -> Option<Vec<u8>> {
+    let stride = (w as usize).saturating_mul(4);
+    let total = stride.saturating_mul(h as usize);
+    if total == 0 || w == 0 || h == 0 {
+        return None;
+    }
+    let tf = tiny_skia::Transform::from_scale(w as f32 / base_w, h as f32 / base_h);
+    let mut premul = vec![0u8; total];
+    let max_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 6);
+    if max_threads >= 2 && h >= 256 && !tree_has_svg_filters(tree.root()) {
+        let n_bands = max_threads.min((h as usize) / 64).max(1);
+        let band_h = ((h as usize) + n_bands - 1) / n_bands;
+        std::thread::scope(|s| {
+            for (bi, slice) in premul.chunks_mut(stride * band_h).enumerate() {
+                let y0 = (bi * band_h) as f32;
+                let this_h = (slice.len() / stride) as u32;
+                if this_h == 0 {
+                    continue;
+                }
+                let band_tf = tf.post_translate(0.0, -y0);
+                s.spawn(move || {
+                    if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(slice, w, this_h) {
+                        resvg::render(tree, band_tf, &mut pm);
+                    }
+                });
+            }
+        });
+    } else if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(&mut premul, w, h) {
+        resvg::render(tree, tf, &mut pm);
+    } else {
+        return None;
+    }
+    Some(premul)
+}
+
+fn unpremultiply_rgba_with_alpha(premul: &[u8]) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(premul.len());
+    let mut has_alpha = false;
+    for px in premul.chunks_exact(4) {
+        let a = px[3];
+        if a < 255 {
+            has_alpha = true;
+        }
+        if a == 0 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        } else if a == 255 {
+            out.extend_from_slice(px);
+        } else {
+            let af = 255.0 / a as f32;
+            out.push((px[0] as f32 * af).min(255.0) as u8);
+            out.push((px[1] as f32 * af).min(255.0) as u8);
+            out.push((px[2] as f32 * af).min(255.0) as u8);
+            out.push(a);
+        }
+    }
+    (out, has_alpha)
+}
+
 // =========================================================================
 // 1. SVG / SVGZ (via resvg 0.47 + usvg + tiny-skia)
 // =========================================================================
 fn decode_svg(path: &Path, bytes: &[u8]) -> Result<LoadedImage, String> {
+    let is_svgz = bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B;
+    // Decompress SVGZ once and reuse across font scan, usvg parse, and layer extraction.
+    let xml_bytes = decompress_svg_bytes_raw(bytes);
     let mut opt = usvg::Options::default();
     if let Some(parent) = path.parent() {
         opt.resources_dir = Some(parent.to_path_buf());
     }
-    if svg_may_use_fonts(bytes) {
-        opt.fontdb = cached_system_fontdb();
-    }
+    opt.font_family = "Sans Serif".to_string();
+    // Skip expensive system font scan on SVGs without text elements (FigCraft-style fast open).
+    opt.fontdb = if svg_may_use_fonts(&xml_bytes) {
+        cached_system_fontdb()
+    } else {
+        empty_fontdb()
+    };
 
-    let tree = usvg::Tree::from_data(bytes, &opt)
+    let tree = usvg::Tree::from_data(&xml_bytes, &opt)
         .map_err(|e| format!("SVG/SVGZ parse error: {}", e))?;
     let sz = tree.size();
     let base_w = sz.width().max(1.0);
     let base_h = sz.height().max(1.0);
 
-    // Fast initial rasterization (up to 1200px); live async viewport renderer handles full Hi-DPI zoom sharpness.
-    let scale = (1200.0 / base_w.max(base_h)).clamp(1.0, 6.0);
-    let w = ((base_w * scale).ceil() as u32).clamp(1, 2400);
-    let h = ((base_h * scale).ceil() as u32).clamp(1, 2400);
+    // Fast parallel base fallback (<= 768px); multi-threaded 256x256 tile cache supplies Hi-DPI sharpness.
+    let scale = (768.0 / base_w.max(base_h)).clamp(1.0, 4.0);
+    let w = ((base_w * scale).ceil() as u32).clamp(1, 1536);
+    let h = ((base_h * scale).ceil() as u32).clamp(1, 1536);
 
-    let mut pixmap =
-        tiny_skia::Pixmap::new(w, h).ok_or_else(|| "Failed to allocate SVG pixmap".to_string())?;
-    resvg::render(
-        &tree,
-        tiny_skia::Transform::from_scale(w as f32 / base_w, h as f32 / base_h),
-        &mut pixmap.as_mut(),
-    );
+    let premul = render_svg_tree_fast(&tree, w, h, base_w, base_h)
+        .ok_or_else(|| "Failed to allocate SVG pixmap".to_string())?;
+    let (rgba, has_alpha) = unpremultiply_rgba_with_alpha(&premul);
 
-    let rgba = unpremultiply_rgba(pixmap.data());
-    let has_alpha = rgba.chunks_exact(4).any(|p| p[3] < 255);
-    let is_svgz = bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B;
+    // Extract toggleable top-level SVG `<g id="...">` layers only when `<g` is present.
+    let raw_svg_xml = String::from_utf8_lossy(&xml_bytes).into_owned();
+    let svg_layers = if xml_bytes.windows(2).any(|w| w == b"<g") {
+        extract_svg_layers(&raw_svg_xml, w, h)
+    } else {
+        Vec::new()
+    };
 
     Ok(LoadedImage {
         kind: ImageKind::Svg,
         width: w,
         height: h,
         frames: vec![ImageFrame { rgba, delay_ms: 0 }],
-        layers: Vec::new(),
-        raw_psd_bytes: None,
+        layers: svg_layers,
+        raw_psd_bytes: if raw_svg_xml.is_empty() { None } else { Some(raw_svg_xml.into_bytes()) },
         hdr_preview_rgb: None,
         svg_tree: Some(std::sync::Arc::new(tree)),
         svg_viewbox: Some((base_w, base_h)),
@@ -112,15 +207,394 @@ fn decode_svg(path: &Path, bytes: &[u8]) -> Result<LoadedImage, String> {
                 "VIEWBOX".into(),
                 format!("{:.1} × {:.1} PX", base_w, base_h),
             ),
-            ("RASTER SCALE".into(), format!("{:.2}× HI-DPI", scale)),
+            ("ENGINE".into(), "TILED RESVG + CULLING".into()),
         ],
     })
+}
+
+fn extract_svg_layers(xml: &str, w: u32, h: u32) -> Vec<ImageLayer> {
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut layers = Vec::new();
+    let mut g_depth: usize = 0;
+    let mut in_defs = false;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(quick_xml::events::Event::Start(e)) => {
+                let ln = e.local_name();
+                if ln.as_ref() == b"defs" || ln.as_ref() == b"clipPath" || ln.as_ref() == b"mask" {
+                    in_defs = true;
+                } else if !in_defs && ln.as_ref() == b"g" {
+                    if g_depth == 0 {
+                        let mut id_val = None;
+                        let mut label_val = None;
+                        let mut hidden = false;
+                        for attr in e.attributes().flatten() {
+                            let k = String::from_utf8_lossy(attr.key.as_ref());
+                            let v = String::from_utf8_lossy(&attr.value);
+                            if k == "id" && !v.trim().is_empty() {
+                                id_val = Some(v.trim().to_string());
+                            } else if k.ends_with("label") && !v.trim().is_empty() {
+                                label_val = Some(v.trim().to_string());
+                            } else if k == "display" && v.trim().eq_ignore_ascii_case("none") {
+                                hidden = true;
+                            } else if k == "style" && v.to_ascii_lowercase().contains("display:none") {
+                                hidden = true;
+                            }
+                        }
+                        if let Some(id) = id_val {
+                            let display_name = match label_val {
+                                Some(lbl) if lbl != id => format!("{} (#{})", lbl, id),
+                                _ => id,
+                            };
+                            layers.push(ImageLayer {
+                                name: display_name,
+                                visible: !hidden,
+                                opacity: 1.0,
+                                offset_x: 0,
+                                offset_y: 0,
+                                width: w,
+                                height: h,
+                                rgba: None,
+                                psd_index: None,
+                                toggleable: true,
+                            });
+                        }
+                    }
+                    g_depth += 1;
+                }
+            }
+            Ok(quick_xml::events::Event::End(e)) => {
+                let ln = e.local_name();
+                if ln.as_ref() == b"defs" || ln.as_ref() == b"clipPath" || ln.as_ref() == b"mask" {
+                    in_defs = false;
+                } else if !in_defs && ln.as_ref() == b"g" {
+                    g_depth = g_depth.saturating_sub(1);
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+        if layers.len() >= 64 {
+            break;
+        }
+    }
+    layers
+}
+
+/// Re-parse and re-rasterize an SVG with hidden layers masked via injected CSS `display:none!important`.
+pub fn recomposite_svg_with_layers(
+    raw_svg_bytes: &[u8],
+    layers: &[ImageLayer],
+    w: u32,
+    h: u32,
+) -> Option<(std::sync::Arc<usvg::Tree>, Vec<u8>)> {
+    let xml = String::from_utf8_lossy(raw_svg_bytes);
+    let mut css = String::new();
+    for layer in layers {
+        if !layer.visible {
+            let id = if let Some(idx) = layer.name.rfind("(#") {
+                layer.name[idx + 2..].trim_end_matches(')')
+            } else {
+                layer.name.as_str()
+            };
+            if !id.is_empty() {
+                let escaped = id.replace('\\', "\\\\").replace('"', "\\\"");
+                css.push_str(&format!("[id=\"{}\"] {{ display: none !important; visibility: hidden !important; }} ", escaped));
+            }
+        }
+    }
+    let modified = if css.is_empty() {
+        xml.into_owned()
+    } else if let Some(svg_start) = xml.find("<svg") {
+        if let Some(gt_rel) = xml[svg_start..].find('>') {
+            let insert_at = svg_start + gt_rel + 1;
+            format!("{}<style>{}</style>{}", &xml[..insert_at], css, &xml[insert_at..])
+        } else {
+            xml.into_owned()
+        }
+    } else {
+        xml.into_owned()
+    };
+
+    let mut opt = usvg::Options::default();
+    opt.font_family = "Sans Serif".to_string();
+    opt.fontdb = if svg_may_use_fonts(modified.as_bytes()) {
+        cached_system_fontdb()
+    } else {
+        empty_fontdb()
+    };
+    let tree = usvg::Tree::from_data(modified.as_bytes(), &opt).ok()?;
+    let sz = tree.size();
+    let base_w = sz.width().max(1.0);
+    let base_h = sz.height().max(1.0);
+    let premul = render_svg_tree_fast(&tree, w.max(1), h.max(1), base_w, base_h)?;
+    let (rgba, _) = unpremultiply_rgba_with_alpha(&premul);
+    Some((std::sync::Arc::new(tree), rgba))
 }
 
 // =========================================================================
 // 2. EPS / PS / Legacy PostScript AI
 // =========================================================================
-fn decode_eps_or_ps(bytes: &[u8], kind: ImageKind) -> Result<LoadedImage, String> {
+fn silent_vec_cmd(prog: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(prog);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+fn try_external_eps_render(path: &Path) -> Option<(u32, u32, Vec<u8>, String)> {
+    let tmp_png = std::env::temp_dir().join(format!(
+        "ufo_eps_{}_{}.png",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+
+    // 1. Ghostscript (industry-standard PostScript/EPS renderer, crisp 240 DPI RGBA)
+    let gs_bins: &[&str] = if cfg!(target_os = "windows") {
+        &["gswin64c", "gswin32c", "gs"]
+    } else {
+        &["gs"]
+    };
+    for bin in gs_bins {
+        if let Ok(st) = silent_vec_cmd(bin)
+            .args([
+                "-dSAFER",
+                "-dBATCH",
+                "-dNOPAUSE",
+                "-dEPSCrop",
+                "-sDEVICE=pngalpha",
+                "-r240",
+                "-dTextAlphaBits=4",
+                "-dGraphicsAlphaBits=4",
+            ])
+            .arg(format!("-sOutputFile={}", tmp_png.display()))
+            .arg(path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        {
+            if st.success() && tmp_png.exists() {
+                if let Ok(img) = image::open(&tmp_png) {
+                    let _ = std::fs::remove_file(&tmp_png);
+                    let rgba = img.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    return Some((w, h, rgba.into_raw(), "GHOSTSCRIPT".to_string()));
+                }
+            }
+        }
+    }
+
+    // 2. Inkscape CLI fallback
+    if let Ok(st) = silent_vec_cmd("inkscape")
+        .arg(path)
+        .args(["--export-type=png", "--export-dpi=240"])
+        .arg(format!("--export-filename={}", tmp_png.display()))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        if st.success() && tmp_png.exists() {
+            if let Ok(img) = image::open(&tmp_png) {
+                let _ = std::fs::remove_file(&tmp_png);
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                return Some((w, h, rgba.into_raw(), "INKSCAPE".to_string()));
+            }
+        }
+    }
+
+    // 3. ImageMagick fallback
+    for bin in ["magick", "convert"] {
+        if let Ok(st) = silent_vec_cmd(bin)
+            .args(["-density", "240"])
+            .arg(path)
+            .arg(&tmp_png)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        {
+            if st.success() && tmp_png.exists() {
+                if let Ok(img) = image::open(&tmp_png) {
+                    let _ = std::fs::remove_file(&tmp_png);
+                    let rgba = img.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    return Some((w, h, rgba.into_raw(), "IMAGEMAGICK".to_string()));
+                }
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&tmp_png);
+    None
+}
+
+/// Extract the PostScript payload from a DOS Binary EPS (`C5 D0 D3 C6`) container if present.
+fn extract_eps_postscript_stream(bytes: &[u8]) -> &[u8] {
+    if bytes.len() >= 30 && bytes[0..4] == [0xC5, 0xD0, 0xD3, 0xC6] {
+        let ps_off = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        let ps_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+        if ps_len > 8 && ps_off + ps_len <= bytes.len() {
+            return &bytes[ps_off..ps_off + ps_len];
+        }
+    }
+    bytes
+}
+
+/// Choose a crisp, memory-safe DPI for EPS/PS based on its `%%BoundingBox` / `%%HiResBoundingBox`.
+fn pick_eps_dpi(ps_bytes: &[u8]) -> f64 {
+    let head = String::from_utf8_lossy(&ps_bytes[..ps_bytes.len().min(8192)]);
+    for line in head.lines().take(120) {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("%%HiResBoundingBox:")
+            .or_else(|| trimmed.strip_prefix("%%BoundingBox:"))
+        {
+            let nums: Vec<f64> = rest
+                .split_whitespace()
+                .filter_map(|t| t.parse::<f64>().ok())
+                .collect();
+            if nums.len() >= 4 && nums[2] > nums[0] && nums[3] > nums[1] {
+                let max_pt = (nums[2] - nums[0]).max(nums[3] - nums[1]).max(1.0);
+                // Aim for ~1800px on the longest edge, clamped to [72, 300] DPI
+                return (1800.0 * 72.0 / max_pt).clamp(72.0, 300.0);
+            }
+        }
+    }
+    180.0
+}
+
+/// Pure-Rust PostScript Level 3 / EPS renderer powered by `stet` (35 embedded fonts, zero C deps).
+fn try_stet_eps_render(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let ps_stream = extract_eps_postscript_stream(bytes);
+    if ps_stream.is_empty() {
+        return None;
+    }
+    let dpi = pick_eps_dpi(ps_stream);
+    let ps_owned = ps_stream.to_vec();
+
+    std::panic::catch_unwind(move || {
+        let mut interp = stet::Interpreter::builder()
+            .safer()
+            .suppress_output()
+            .page_background(stet::PageBackground::Transparent)
+            .build();
+
+        let mut pages = match interp.render(&ps_owned, dpi) {
+            Ok(p) => p,
+            Err(_) => Vec::new(),
+        };
+
+        // Standard EPS files omit `showpage`; append one and re-render if no page was emitted.
+        if pages.is_empty() {
+            let mut with_showpage = Vec::with_capacity(ps_owned.len() + 12);
+            with_showpage.extend_from_slice(&ps_owned);
+            with_showpage.extend_from_slice(b"\nshowpage\n");
+            let mut interp2 = stet::Interpreter::builder()
+                .safer()
+                .suppress_output()
+                .page_background(stet::PageBackground::Transparent)
+                .build();
+            if let Ok(p) = interp2.render(&with_showpage, dpi) {
+                pages = p;
+            }
+        }
+
+        let page = pages.into_iter().next()?;
+        if page.width == 0
+            || page.height == 0
+            || page.rgba.len() < (page.width as usize) * (page.height as usize) * 4
+        {
+            return None;
+        }
+        Some((page.width, page.height, page.rgba))
+    })
+    .ok()
+    .flatten()
+}
+
+fn decode_eps_or_ps(path: &Path, bytes: &[u8], kind: ImageKind) -> Result<LoadedImage, String> {
+    // 0. If the EPS/AI file is actually PDF-compatible (%PDF- header), render cleanly with hayro!
+    if bytes.starts_with(b"%PDF-") || bytes[..bytes.len().min(1024)].windows(5).any(|w| w == b"%PDF-") {
+        if let Ok(mut doc) = crate::viewers::pdf_viewer::LoadedPdf::from_bytes(bytes.to_vec()) {
+            doc.rasterize_page(0, 2.5);
+            if doc.cached_width > 0 && doc.cached_height > 0 && !doc.raw_page_rgba.is_empty() {
+                return Ok(LoadedImage {
+                    kind,
+                    width: doc.cached_width,
+                    height: doc.cached_height,
+                    frames: vec![ImageFrame { rgba: doc.raw_page_rgba, delay_ms: 0 }],
+                    layers: Vec::new(),
+                    raw_psd_bytes: None,
+                    hdr_preview_rgb: None,
+                    svg_tree: None,
+                    svg_viewbox: None,
+                    figma_doc: None,
+                    hdr_rgb: None,
+                    color_info: format!("{} PDF-VECTOR", kind.short_badge()),
+                    bit_depth: "SCALABLE".to_string(),
+                    has_alpha: false,
+                    decode_notice: None,
+                    extra_notes: vec![("ENGINE".into(), "HAYRO PDF VECTOR".into())],
+                });
+            }
+        }
+    }
+
+    // 0a. Primary pure-Rust PostScript Level 3 / EPS engine (`stet`) — works out-of-the-box with zero external tools!
+    if let Some((w, h, rgba)) = try_stet_eps_render(bytes) {
+        let has_alpha = rgba.chunks_exact(4).any(|p| p[3] < 255);
+        return Ok(LoadedImage {
+            kind,
+            width: w,
+            height: h,
+            frames: vec![ImageFrame { rgba, delay_ms: 0 }],
+            layers: Vec::new(),
+            raw_psd_bytes: None,
+            hdr_preview_rgb: None,
+            svg_tree: None,
+            svg_viewbox: None,
+            figma_doc: None,
+            hdr_rgb: None,
+            color_info: format!("{} VECTOR (STET PS3)", kind.short_badge()),
+            bit_depth: "SCALABLE".to_string(),
+            has_alpha,
+            decode_notice: None,
+            extra_notes: vec![("ENGINE".into(), "STET PURE-RUST PS3".into())],
+        });
+    }
+
+    // 0b. Fallback: system Ghostscript / Inkscape / ImageMagick CLI if installed
+    if path.exists() {
+        if let Some((w, h, rgba, engine)) = try_external_eps_render(path) {
+            let has_alpha = rgba.chunks_exact(4).any(|p| p[3] < 255);
+            return Ok(LoadedImage {
+                kind,
+                width: w,
+                height: h,
+                frames: vec![ImageFrame { rgba, delay_ms: 0 }],
+                layers: Vec::new(),
+                raw_psd_bytes: None,
+                hdr_preview_rgb: None,
+                svg_tree: None,
+                svg_viewbox: None,
+                figma_doc: None,
+                hdr_rgb: None,
+                color_info: format!("{} VECTOR ({})", kind.short_badge(), engine),
+                bit_depth: "SCALABLE".to_string(),
+                has_alpha,
+                decode_notice: None,
+                extra_notes: vec![("ENGINE".into(), engine)],
+            });
+        }
+    }
     // A. DOS Binary EPS header (C5 D0 D3 C6) — often carries a crisp embedded TIFF preview
     if bytes.len() >= 30 && bytes[0..4] == [0xC5, 0xD0, 0xD3, 0xC6] {
         let tiff_off = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
@@ -216,129 +690,352 @@ fn render_postscript_paths(text: &str, kind: ImageKind) -> Result<LoadedImage, S
         .ok_or_else(|| "Failed to allocate PostScript pixmap".to_string())?;
     pixmap.fill(tiny_skia::Color::WHITE);
 
+    #[derive(Clone, Copy)]
+    struct PsState {
+        ctm: [f32; 6],
+        rgba: [f32; 4],
+        line_width: f32,
+    }
+    fn mul_ctm(m1: [f32; 6], m2: [f32; 6]) -> [f32; 6] {
+        [
+            m1[0] * m2[0] + m1[2] * m2[1],
+            m1[1] * m2[0] + m1[3] * m2[1],
+            m1[0] * m2[2] + m1[2] * m2[3],
+            m1[1] * m2[2] + m1[3] * m2[3],
+            m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+            m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
+        ]
+    }
+    let mut gs = PsState {
+        ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        rgba: [0.0, 0.0, 0.0, 1.0],
+        line_width: 1.5,
+    };
+    let mut gs_stack: Vec<PsState> = Vec::new();
     let mut stack: Vec<f32> = Vec::new();
     let mut pb = tiny_skia::PathBuilder::new();
-    let mut paint = tiny_skia::Paint::default();
-    paint.set_color(tiny_skia::Color::BLACK);
-    paint.anti_alias = true;
-    let mut line_width = 1.5f32;
     let mut cur = (0.0f32, 0.0f32);
     let mut ops_drawn = 0usize;
+    let mut in_binary_data = false;
 
-    let to_px = |x: f32, y: f32| -> (f32, f32) {
-        ((x - bbox.0) * scale, (bbox.3 - y) * scale)
+    let to_px = |x: f32, y: f32, ctm: [f32; 6]| -> (f32, f32) {
+        let wx = ctm[0] * x + ctm[2] * y + ctm[4];
+        let wy = ctm[1] * x + ctm[3] * y + ctm[5];
+        ((wx - bbox.0) * scale, (bbox.3 - wy) * scale)
     };
 
+    // Clean PostScript tokenizer that skips (...) literal strings, <...> hex data, and comments
+    let mut tokens: Vec<String> = Vec::new();
     for line in text.lines() {
-        let code = line.split('%').next().unwrap_or("").trim();
-        if code.is_empty() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("%%BeginBinary") || trimmed.starts_with("%%BeginData") {
+            in_binary_data = true;
             continue;
         }
-        for tok in code.split_whitespace() {
-            if let Ok(v) = tok.parse::<f32>() {
-                stack.push(v);
+        if trimmed.starts_with("%%EndBinary") || trimmed.starts_with("%%EndData") {
+            in_binary_data = false;
+            continue;
+        }
+        if in_binary_data || trimmed.starts_with('%') {
+            continue;
+        }
+        let bytes_l = trimmed.as_bytes();
+        let mut i = 0usize;
+        let mut paren_depth = 0usize;
+        let mut in_hex = false;
+        let mut cur_tok = String::new();
+        while i < bytes_l.len() {
+            let b = bytes_l[i];
+            if paren_depth > 0 {
+                if b == b'\\' && i + 1 < bytes_l.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == b'(' {
+                    paren_depth += 1;
+                } else if b == b')' {
+                    paren_depth -= 1;
+                }
+                i += 1;
                 continue;
             }
-            match tok {
-                "newpath" => {
-                    pb = tiny_skia::PathBuilder::new();
+            if in_hex {
+                if b == b'>' {
+                    in_hex = false;
                 }
-                "moveto" | "m" if stack.len() >= 2 => {
-                    let y = stack.pop().unwrap();
-                    let x = stack.pop().unwrap();
-                    cur = (x, y);
-                    let (px, py) = to_px(x, y);
-                    pb.move_to(px, py);
+                i += 1;
+                continue;
+            }
+            match b {
+                b'%' => break,
+                b'(' => {
+                    if !cur_tok.is_empty() {
+                        tokens.push(std::mem::take(&mut cur_tok));
+                    }
+                    paren_depth = 1;
                 }
-                "rmoveto" if stack.len() >= 2 => {
-                    let dy = stack.pop().unwrap();
-                    let dx = stack.pop().unwrap();
-                    cur = (cur.0 + dx, cur.1 + dy);
-                    let (px, py) = to_px(cur.0, cur.1);
-                    pb.move_to(px, py);
+                b'<' => {
+                    if !cur_tok.is_empty() {
+                        tokens.push(std::mem::take(&mut cur_tok));
+                    }
+                    in_hex = true;
                 }
-                "lineto" | "l" if stack.len() >= 2 => {
-                    let y = stack.pop().unwrap();
-                    let x = stack.pop().unwrap();
-                    cur = (x, y);
-                    let (px, py) = to_px(x, y);
-                    pb.line_to(px, py);
+                b' ' | b'\t' | b'\r' | b'\n' | b'[' | b']' | b'{' | b'}' => {
+                    if !cur_tok.is_empty() {
+                        tokens.push(std::mem::take(&mut cur_tok));
+                    }
                 }
-                "rlineto" if stack.len() >= 2 => {
-                    let dy = stack.pop().unwrap();
-                    let dx = stack.pop().unwrap();
-                    cur = (cur.0 + dx, cur.1 + dy);
-                    let (px, py) = to_px(cur.0, cur.1);
-                    pb.line_to(px, py);
+                _ => cur_tok.push(b as char),
+            }
+            i += 1;
+        }
+        if !cur_tok.is_empty() {
+            tokens.push(cur_tok);
+        }
+    }
+
+    for tok_str in &tokens {
+        let tok = tok_str.as_str();
+        if let Ok(v) = tok.parse::<f32>() {
+            if v.is_finite() {
+                stack.push(v);
+                if stack.len() > 256 {
+                    stack.drain(0..128);
                 }
-                "curveto" | "c" if stack.len() >= 6 => {
-                    let y3 = stack.pop().unwrap();
-                    let x3 = stack.pop().unwrap();
-                    let y2 = stack.pop().unwrap();
-                    let x2 = stack.pop().unwrap();
-                    let y1 = stack.pop().unwrap();
-                    let x1 = stack.pop().unwrap();
-                    cur = (x3, y3);
-                    let (p1x, p1y) = to_px(x1, y1);
-                    let (p2x, p2y) = to_px(x2, y2);
-                    let (p3x, p3y) = to_px(x3, y3);
-                    pb.cubic_to(p1x, p1y, p2x, p2y, p3x, p3y);
+            }
+            continue;
+        }
+        match tok {
+            "gsave" | "q" => {
+                if gs_stack.len() < 64 {
+                    gs_stack.push(gs);
                 }
-                "closepath" | "h" => {
+            }
+            "grestore" | "Q" => {
+                if let Some(prev) = gs_stack.pop() {
+                    gs = prev;
+                }
+            }
+            "translate" if stack.len() >= 2 => {
+                let ty = stack.pop().unwrap();
+                let tx = stack.pop().unwrap();
+                gs.ctm = mul_ctm(gs.ctm, [1.0, 0.0, 0.0, 1.0, tx, ty]);
+            }
+            "scale" if stack.len() >= 2 => {
+                let sy = stack.pop().unwrap();
+                let sx = stack.pop().unwrap();
+                gs.ctm = mul_ctm(gs.ctm, [sx, 0.0, 0.0, sy, 0.0, 0.0]);
+            }
+            "rotate" if !stack.is_empty() => {
+                let deg = stack.pop().unwrap().to_radians();
+                let (s, c) = deg.sin_cos();
+                gs.ctm = mul_ctm(gs.ctm, [c, s, -s, c, 0.0, 0.0]);
+            }
+            "concat" | "cm" if stack.len() >= 6 => {
+                let f = stack.pop().unwrap();
+                let e = stack.pop().unwrap();
+                let d = stack.pop().unwrap();
+                let c = stack.pop().unwrap();
+                let b = stack.pop().unwrap();
+                let a = stack.pop().unwrap();
+                gs.ctm = mul_ctm(gs.ctm, [a, b, c, d, e, f]);
+            }
+            "newpath" | "n" => {
+                pb = tiny_skia::PathBuilder::new();
+            }
+            "moveto" | "m" if stack.len() >= 2 => {
+                let y = stack.pop().unwrap();
+                let x = stack.pop().unwrap();
+                cur = (x, y);
+                let (px, py) = to_px(x, y, gs.ctm);
+                pb.move_to(px, py);
+            }
+            "rmoveto" if stack.len() >= 2 => {
+                let dy = stack.pop().unwrap();
+                let dx = stack.pop().unwrap();
+                cur = (cur.0 + dx, cur.1 + dy);
+                let (px, py) = to_px(cur.0, cur.1, gs.ctm);
+                pb.move_to(px, py);
+            }
+            "lineto" | "l" | "L" if stack.len() >= 2 => {
+                let y = stack.pop().unwrap();
+                let x = stack.pop().unwrap();
+                cur = (x, y);
+                let (px, py) = to_px(x, y, gs.ctm);
+                pb.line_to(px, py);
+            }
+            "rlineto" if stack.len() >= 2 => {
+                let dy = stack.pop().unwrap();
+                let dx = stack.pop().unwrap();
+                cur = (cur.0 + dx, cur.1 + dy);
+                let (px, py) = to_px(cur.0, cur.1, gs.ctm);
+                pb.line_to(px, py);
+            }
+            "curveto" | "c" | "C" if stack.len() >= 6 => {
+                let y3 = stack.pop().unwrap();
+                let x3 = stack.pop().unwrap();
+                let y2 = stack.pop().unwrap();
+                let x2 = stack.pop().unwrap();
+                let y1 = stack.pop().unwrap();
+                let x1 = stack.pop().unwrap();
+                cur = (x3, y3);
+                let (p1x, p1y) = to_px(x1, y1, gs.ctm);
+                let (p2x, p2y) = to_px(x2, y2, gs.ctm);
+                let (p3x, p3y) = to_px(x3, y3, gs.ctm);
+                pb.cubic_to(p1x, p1y, p2x, p2y, p3x, p3y);
+            }
+            "rcurveto" if stack.len() >= 6 => {
+                let dy3 = stack.pop().unwrap();
+                let dx3 = stack.pop().unwrap();
+                let dy2 = stack.pop().unwrap();
+                let dx2 = stack.pop().unwrap();
+                let dy1 = stack.pop().unwrap();
+                let dx1 = stack.pop().unwrap();
+                let (x0, y0) = cur;
+                cur = (x0 + dx3, y0 + dy3);
+                let (p1x, p1y) = to_px(x0 + dx1, y0 + dy1, gs.ctm);
+                let (p2x, p2y) = to_px(x0 + dx2, y0 + dy2, gs.ctm);
+                let (p3x, p3y) = to_px(cur.0, cur.1, gs.ctm);
+                pb.cubic_to(p1x, p1y, p2x, p2y, p3x, p3y);
+            }
+            "arc" | "arcn" if stack.len() >= 5 => {
+                let a2 = stack.pop().unwrap();
+                let a1 = stack.pop().unwrap();
+                let r = stack.pop().unwrap().abs();
+                let cy = stack.pop().unwrap();
+                let cx = stack.pop().unwrap();
+                let mut end_deg = a2;
+                if tok == "arc" {
+                    while end_deg < a1 {
+                        end_deg += 360.0;
+                    }
+                } else {
+                    while end_deg > a1 {
+                        end_deg -= 360.0;
+                    }
+                }
+                let steps = ((end_deg - a1).abs() / 10.0).ceil().clamp(4.0, 72.0) as usize;
+                for s_idx in 0..=steps {
+                    let t = s_idx as f32 / steps as f32;
+                    let ang = (a1 + (end_deg - a1) * t).to_radians();
+                    let ax = cx + r * ang.cos();
+                    let ay = cy + r * ang.sin();
+                    cur = (ax, ay);
+                    let (px, py) = to_px(ax, ay, gs.ctm);
+                    if s_idx == 0 {
+                        pb.move_to(px, py);
+                    } else {
+                        pb.line_to(px, py);
+                    }
+                }
+            }
+            "rectfill" | "rectstroke" if stack.len() >= 4 => {
+                let rh = stack.pop().unwrap();
+                let rw = stack.pop().unwrap();
+                let ry = stack.pop().unwrap();
+                let rx = stack.pop().unwrap();
+                let mut rpb = tiny_skia::PathBuilder::new();
+                let (p0x, p0y) = to_px(rx, ry, gs.ctm);
+                let (p1x, p1y) = to_px(rx + rw, ry, gs.ctm);
+                let (p2x, p2y) = to_px(rx + rw, ry + rh, gs.ctm);
+                let (p3x, p3y) = to_px(rx, ry + rh, gs.ctm);
+                rpb.move_to(p0x, p0y);
+                rpb.line_to(p1x, p1y);
+                rpb.line_to(p2x, p2y);
+                rpb.line_to(p3x, p3y);
+                rpb.close();
+                if let Some(path) = rpb.finish() {
+                    let mut paint = tiny_skia::Paint::default();
+                    paint.anti_alias = true;
+                    paint.set_color(tiny_skia::Color::from_rgba(gs.rgba[0], gs.rgba[1], gs.rgba[2], gs.rgba[3]).unwrap());
+                    if tok == "rectfill" {
+                        pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+                    } else {
+                        let mut st = tiny_skia::Stroke::default();
+                        st.width = (gs.line_width * scale).clamp(0.5, 64.0);
+                        pixmap.stroke_path(&path, &paint, &st, tiny_skia::Transform::identity(), None);
+                    }
+                    ops_drawn += 1;
+                }
+            }
+            "closepath" | "h" => {
+                pb.close();
+            }
+            "setrgbcolor" | "rg" | "RG" if stack.len() >= 3 => {
+                let b = stack.pop().unwrap().clamp(0.0, 1.0);
+                let g = stack.pop().unwrap().clamp(0.0, 1.0);
+                let r = stack.pop().unwrap().clamp(0.0, 1.0);
+                gs.rgba = [r, g, b, 1.0];
+            }
+            "setcmykcolor" | "k" | "K" if stack.len() >= 4 => {
+                let k = stack.pop().unwrap().clamp(0.0, 1.0);
+                let y = stack.pop().unwrap().clamp(0.0, 1.0);
+                let m = stack.pop().unwrap().clamp(0.0, 1.0);
+                let c = stack.pop().unwrap().clamp(0.0, 1.0);
+                gs.rgba = [(1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k), 1.0];
+            }
+            "setgray" | "g" | "G" if !stack.is_empty() => {
+                let g = stack.pop().unwrap().clamp(0.0, 1.0);
+                gs.rgba = [g, g, g, 1.0];
+            }
+            "setlinewidth" | "w" if !stack.is_empty() => {
+                gs.line_width = stack.pop().unwrap().abs().clamp(0.1, 64.0);
+            }
+            "fill" | "f" | "F" | "eofill" | "f*" => {
+                if let Some(path) = pb.finish() {
+                    let rule = if tok == "eofill" || tok == "f*" {
+                        tiny_skia::FillRule::EvenOdd
+                    } else {
+                        tiny_skia::FillRule::Winding
+                    };
+                    let mut paint = tiny_skia::Paint::default();
+                    paint.anti_alias = true;
+                    paint.set_color(tiny_skia::Color::from_rgba(gs.rgba[0], gs.rgba[1], gs.rgba[2], gs.rgba[3]).unwrap());
+                    pixmap.fill_path(&path, &paint, rule, tiny_skia::Transform::identity(), None);
+                    ops_drawn += 1;
+                }
+                pb = tiny_skia::PathBuilder::new();
+            }
+            "stroke" | "S" | "s" => {
+                if tok == "s" {
                     pb.close();
                 }
-                "setrgbcolor" if stack.len() >= 3 => {
-                    let b = stack.pop().unwrap().clamp(0.0, 1.0);
-                    let g = stack.pop().unwrap().clamp(0.0, 1.0);
-                    let r = stack.pop().unwrap().clamp(0.0, 1.0);
-                    paint.set_color(tiny_skia::Color::from_rgba(r, g, b, 1.0).unwrap());
+                if let Some(path) = pb.finish() {
+                    let mut paint = tiny_skia::Paint::default();
+                    paint.anti_alias = true;
+                    paint.set_color(tiny_skia::Color::from_rgba(gs.rgba[0], gs.rgba[1], gs.rgba[2], gs.rgba[3]).unwrap());
+                    let mut stroke = tiny_skia::Stroke::default();
+                    let ctm_scale = (gs.ctm[0].hypot(gs.ctm[1]) + gs.ctm[2].hypot(gs.ctm[3])) * 0.5;
+                    stroke.width = (gs.line_width * ctm_scale.max(0.2) * scale).clamp(0.5, 64.0);
+                    pixmap.stroke_path(
+                        &path,
+                        &paint,
+                        &stroke,
+                        tiny_skia::Transform::identity(),
+                        None,
+                    );
+                    ops_drawn += 1;
                 }
-                "setcmykcolor" if stack.len() >= 4 => {
-                    let k = stack.pop().unwrap().clamp(0.0, 1.0);
-                    let y = stack.pop().unwrap().clamp(0.0, 1.0);
-                    let m = stack.pop().unwrap().clamp(0.0, 1.0);
-                    let c = stack.pop().unwrap().clamp(0.0, 1.0);
-                    let r = (1.0 - c) * (1.0 - k);
-                    let g = (1.0 - m) * (1.0 - k);
-                    let b = (1.0 - y) * (1.0 - k);
-                    paint.set_color(tiny_skia::Color::from_rgba(r, g, b, 1.0).unwrap());
-                }
-                "setgray" if !stack.is_empty() => {
-                    let g = stack.pop().unwrap().clamp(0.0, 1.0);
-                    paint.set_color(tiny_skia::Color::from_rgba(g, g, g, 1.0).unwrap());
-                }
-                "setlinewidth" if !stack.is_empty() => {
-                    line_width = (stack.pop().unwrap().abs() * scale).clamp(0.5, 64.0);
-                }
-                "fill" | "f" | "eofill" => {
-                    if let Some(path) = pb.finish() {
-                        let rule = if tok == "eofill" {
-                            tiny_skia::FillRule::EvenOdd
-                        } else {
-                            tiny_skia::FillRule::Winding
-                        };
-                        pixmap.fill_path(&path, &paint, rule, tiny_skia::Transform::identity(), None);
-                        ops_drawn += 1;
-                    }
-                    pb = tiny_skia::PathBuilder::new();
-                }
-                "stroke" | "S" => {
-                    if let Some(path) = pb.finish() {
-                        let mut stroke = tiny_skia::Stroke::default();
-                        stroke.width = line_width;
-                        pixmap.stroke_path(
-                            &path,
-                            &paint,
-                            &stroke,
-                            tiny_skia::Transform::identity(),
-                            None,
-                        );
-                        ops_drawn += 1;
-                    }
-                    pb = tiny_skia::PathBuilder::new();
-                }
-                _ => {}
+                pb = tiny_skia::PathBuilder::new();
             }
+            "B" | "b" | "B*" | "b*" => {
+                if tok == "b" || tok == "b*" {
+                    pb.close();
+                }
+                if let Some(path) = pb.finish() {
+                    let mut paint = tiny_skia::Paint::default();
+                    paint.anti_alias = true;
+                    paint.set_color(tiny_skia::Color::from_rgba(gs.rgba[0], gs.rgba[1], gs.rgba[2], gs.rgba[3]).unwrap());
+                    let rule = if tok.ends_with('*') { tiny_skia::FillRule::EvenOdd } else { tiny_skia::FillRule::Winding };
+                    pixmap.fill_path(&path, &paint, rule, tiny_skia::Transform::identity(), None);
+                    let mut stroke = tiny_skia::Stroke::default();
+                    stroke.width = (gs.line_width * scale).clamp(0.5, 64.0);
+                    pixmap.stroke_path(&path, &paint, &stroke, tiny_skia::Transform::identity(), None);
+                    ops_drawn += 1;
+                }
+                pb = tiny_skia::PathBuilder::new();
+            }
+            _ => {}
         }
     }
 
@@ -1227,8 +1924,24 @@ fn decode_affinity(bytes: &[u8], path: &Path) -> Result<LoadedImage, String> {
 // =========================================================================
 // 11. WMF / EMF (Windows Metafile / Enhanced Metafile)
 // =========================================================================
-fn decode_metafile(bytes: &[u8]) -> Result<LoadedImage, String> {
-    // 1. Check for embedded PNG/JPEG/BMP raster records inside EMF/WMF
+fn decode_metafile(path: &Path, bytes: &[u8]) -> Result<LoadedImage, String> {
+    // 0. Pure-Rust EMF / EMF+ / WMF -> SVG conversion (`emf-core`, with automatic `wmf-core` fallback),
+    //    rendered through `resvg` for crisp vector fidelity and infinite Hi-DPI zoom!
+    let bytes_owned = bytes.to_vec();
+    if let Ok(Ok(svg_bytes)) = std::panic::catch_unwind(move || {
+        emf_core::converter::convert_to_svg(bytes_owned.as_slice())
+    }) {
+        if !svg_bytes.is_empty() {
+            if let Ok(mut img) = decode_svg(path, &svg_bytes) {
+                img.kind = ImageKind::Metafile;
+                img.color_info = "METAFILE VECTOR (EMF/WMF -> SVG)".to_string();
+                img.extra_notes.push(("ENGINE".into(), "EMF-CORE -> RESVG".into()));
+                return Ok(img);
+            }
+        }
+    }
+
+    // 1. Fallback: check for embedded PNG/JPEG/BMP raster records inside EMF/WMF
     if let Some((w, h, rgba, tag)) = scan_largest_embedded_raster(bytes) {
         return Ok(LoadedImage {
             kind: ImageKind::Metafile,

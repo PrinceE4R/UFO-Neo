@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Standalone, zero-process-spawning thumbnail renderer statically linked into `ufo_neo_thumb.dll`.
 //!
 //! Safety guarantees for Windows Explorer (`dllhost.exe` surrogate):
@@ -113,63 +114,11 @@ pub unsafe extern "C" fn ufo_render_video_frame_bgra(
             rgba_src.push(px[0]);
             rgba_src.push(255);
         }
-        let ext = if ext_utf8.is_null() {
-            "mp4".to_string()
-        } else {
-            std::ffi::CStr::from_ptr(ext_utf8)
-                .to_string_lossy()
-                .trim_start_matches('.')
-                .to_ascii_lowercase()
-        };
-        let badge = if ext.is_empty() {
-            "VIDEO".to_string()
-        } else {
-            let up = ext.to_ascii_uppercase();
-            if up.len() > 6 { up[..6].to_string() } else { up }
-        };
-
+        let _ = ext_utf8;
         let w = d as usize;
         let h = d as usize;
         let mut fb = vec![0u8; w * h * 4];
-        let df = d as f32;
-        let stroke_w = (df * 0.024).clamp(2.0, 5.5);
-        let style = ThumbStyle::VideoLandscape;
-        let mut inner_mask = vec![0u8; w * h];
-        for y in 0..h {
-            let ny = (y as f32 + 0.5) / df;
-            for x in 0..w {
-                let nx = (x as f32 + 0.5) / df;
-                let sd = eval_shape_sdf(style, nx, ny) * df;
-                let fill_a = clamp01(0.5 - sd);
-                if fill_a > 0.0 {
-                    inner_mask[y * w + x] = (clamp01(0.5 - (sd + stroke_w * 0.7)) * 255.0) as u8;
-                    let g = 1.0 - ny * 0.35;
-                    blend_px(&mut fb, w, x, y, [
-                        (BG_DARK[0] as f32 * g + BG_DEEP[0] as f32 * (1.0 - g)) as u8,
-                        (BG_DARK[1] as f32 * g + BG_DEEP[1] as f32 * (1.0 - g)) as u8,
-                        (BG_DARK[2] as f32 * g + BG_DEEP[2] as f32 * (1.0 - g)) as u8,
-                        (fill_a * 255.0) as u8,
-                    ]);
-                }
-            }
-        }
-        let (vx0, vy0, vx1, vy1) = content_bounds(style, w, h);
-        let vw = vx1.saturating_sub(vx0).max(16);
-        let vh = vy1.saturating_sub(vy0).max(16);
-        blit_masked(&mut fb, &inner_mask, w, h, vx0, vy0, vw, vh, &rgba_src, fw as usize, fh as usize, true);
-        draw_category_interior(&mut fb, &inner_mask, w, h, style, true, &[], vx0, vy0, vw, vh);
-        for y in 0..h {
-            let ny = (y as f32 + 0.5) / df;
-            for x in 0..w {
-                let nx = (x as f32 + 0.5) / df;
-                let sd = eval_shape_sdf(style, nx, ny) * df;
-                let edge_a = clamp01(stroke_w * 0.5 + 0.6 - (sd + stroke_w * 0.5).abs());
-                if edge_a > 0.0 {
-                    blend_px(&mut fb, w, x, y, [OUTLINE_WHITE[0], OUTLINE_WHITE[1], OUTLINE_WHITE[2], (edge_a * 255.0) as u8]);
-                }
-            }
-        }
-        draw_extension_badge(&mut fb, w, h, style, &badge, None);
+        render_frameless_image_with_play(&mut fb, w, h, &rgba_src, fw as usize, fh as usize, true);
 
         let out = std::slice::from_raw_parts_mut(out_bgra, needed);
         for (src, dst) in fb.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
@@ -188,6 +137,8 @@ pub unsafe extern "C" fn ufo_render_video_frame_bgra(
 enum Kind {
     Raster,
     VectorSvg,
+    VectorEps,
+    VectorMeta,
     WordDoc,
     OdtDoc,
     PowerPoint,
@@ -197,6 +148,8 @@ enum Kind {
     SpreadsheetOds,
     SpreadsheetCsv,
     Pdf,
+    Psd,
+    ZipImage,
     Model3D,
     Cad,
     Print3D,
@@ -267,11 +220,56 @@ fn classify(bytes: &[u8], ext: &str) -> (Kind, &'static str) {
     if bytes.starts_with(b"DDS ") {
         return (Kind::Raster, "DDS");
     }
+    if bytes.starts_with(b"8BPS") {
+        return (Kind::Psd, "PSD");
+    }
     if bytes.starts_with(b"%PDF-") {
         return (Kind::Pdf, "PDF");
     }
+    if bytes.starts_with(b"%!PS") || bytes.starts_with(&[0xC5, 0xD0, 0xD3, 0xC6]) {
+        return (Kind::VectorEps, "EPS");
+    }
+    if (bytes.len() >= 44 && bytes.starts_with(&[0x01, 0x00, 0x00, 0x00]) && &bytes[40..44] == b" EMF")
+        || bytes.starts_with(&[0xD7, 0xCD, 0xC6, 0x9A])
+    {
+        return (Kind::VectorMeta, "EMF");
+    }
     if bytes.starts_with(b"glTF") {
         return (Kind::Model3D, "GLB");
+    }
+    if bytes.starts_with(b"Kaydara FBX Binary") || bytes.starts_with(b"; FBX ") {
+        return (Kind::Model3D, "FBX");
+    }
+    if bytes.starts_with(b"wOFF")
+        || bytes.starts_with(b"OTTO")
+        || bytes.starts_with(b"ttcf")
+        || bytes.starts_with(b"true")
+        || (bytes.len() >= 12 && bytes.starts_with(&[0x00, 0x01, 0x00, 0x00]) && matches!(ext, "ttf" | "otf" | ""))
+    {
+        return (Kind::Font, "FONT");
+    }
+    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) || bytes.starts_with(b"FLV\x01")
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"AVI ")
+    {
+        return (Kind::Video, "VIDEO");
+    }
+    if bytes.starts_with(b"ID3")
+        || bytes.starts_with(b"fLaC")
+        || bytes.starts_with(b"OggS")
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE")
+        || (bytes.len() >= 12 && &bytes[0..4] == b"FORM" && &bytes[8..12] == b"AIFF")
+    {
+        return (Kind::Audio, "AUDIO");
+    }
+    if bytes.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C])
+        || bytes.starts_with(b"Rar!\x1A\x07")
+        || bytes.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0x00])
+        || bytes.starts_with(&[0x28, 0xB5, 0x2F, 0xFD])
+    {
+        return (Kind::Archive, "ZIP");
+    }
+    if bytes.starts_with(b"MZ") || bytes.starts_with(b"\x7FELF") || bytes.starts_with(b"\x00asm") {
+        return (Kind::Binary, "BIN");
     }
     if bytes.starts_with(&[0x50, 0x4B, 0x03, 0x04]) || bytes.starts_with(&[0x50, 0x4B, 0x05, 0x06]) {
         match ext {
@@ -283,6 +281,7 @@ fn classify(bytes: &[u8], ext: &str) -> (Kind, &'static str) {
             "xlsx" | "xlsm" | "xltx" | "xltm" => return (Kind::SpreadsheetXlsx, "XLSX"),
             "ods" | "ots" => return (Kind::SpreadsheetOds, "ODS"),
             "3mf" => return (Kind::Print3D, "3MF"),
+            "ora" | "kra" => return (Kind::ZipImage, "IMG"),
             "epub" => return (Kind::Pdf, "EPUB"),
             _ => {
                 if let Some(zip_kind) = sniff_zip_kind(bytes) {
@@ -298,7 +297,11 @@ fn classify(bytes: &[u8], ext: &str) -> (Kind, &'static str) {
         | "tiff" | "tga" | "ico" | "qoi" | "ppm" | "pgm" | "pbm" | "pnm" | "hdr" | "exr" | "dds" => {
             (Kind::Raster, "IMG")
         }
+        "psd" => (Kind::Psd, "PSD"),
+        "ora" | "kra" => (Kind::ZipImage, "IMG"),
         "svg" | "svgz" => (Kind::VectorSvg, "SVG"),
+        "eps" | "epsf" | "epsi" | "ps" | "ai" => (Kind::VectorEps, "EPS"),
+        "emf" | "wmf" => (Kind::VectorMeta, "EMF"),
         "docx" | "docm" | "dotx" | "dotm" | "doc" | "pages" | "wps" => (Kind::WordDoc, "DOCX"),
         "odt" | "fodt" => (Kind::OdtDoc, "ODT"),
         "pptx" | "pptm" | "ppsx" | "potx" | "ppt" | "pps" => (Kind::PowerPoint, "PPTX"),
@@ -329,16 +332,34 @@ fn classify(bytes: &[u8], ext: &str) -> (Kind, &'static str) {
         }
         _ => {
             let head = &bytes[..bytes.len().min(2048)];
-            if !head.is_empty() && !head.contains(&0) {
-                let s = std::str::from_utf8(head).unwrap_or("");
-                let sl = s.to_ascii_lowercase();
-                if sl.contains("<svg") {
-                    return (Kind::VectorSvg, "SVG");
+            if !head.is_empty() {
+                if let Ok(s) = std::str::from_utf8(head) {
+                    let sl = s.to_ascii_lowercase();
+                    if sl.contains("<svg") {
+                        return (Kind::VectorSvg, "SVG");
+                    }
+                    if sl.contains("iso-10303-21") {
+                        return (Kind::Cad, "STEP");
+                    }
+                    if sl.contains("<collada") {
+                        return (Kind::Model3D, "DAE");
+                    }
+                    if s.starts_with("ply\n") || s.starts_with("ply\r\n") {
+                        return (Kind::Model3D, "PLY");
+                    }
+                    if s.starts_with("OFF\n") || s.starts_with("OFF\r\n") {
+                        return (Kind::Model3D, "OFF");
+                    }
+                    if sl.starts_with("solid ") && bytes.len() > 80 {
+                        return (Kind::Print3D, "STL");
+                    }
+                    if sl.contains("<!doctype html") || sl.contains("<html") {
+                        return (Kind::Web, "HTML");
+                    }
                 }
-                if sl.contains("<!doctype html") || sl.contains("<html") {
-                    return (Kind::Web, "HTML");
+                if !head.contains(&0) {
+                    return (Kind::Text, "TXT");
                 }
-                return (Kind::Text, "TXT");
             }
             (Kind::Generic, "FILE")
         }
@@ -359,6 +380,9 @@ fn sniff_zip_kind(bytes: &[u8]) -> Option<(Kind, &'static str)> {
             }
             if n.starts_with("xl/worksheets/") {
                 return Some((Kind::SpreadsheetXlsx, "XLSX"));
+            }
+            if n == "mergedimage.png" || n == "Thumbnails/thumbnail.png" {
+                return Some((Kind::ZipImage, "IMG"));
             }
         }
     }
@@ -381,8 +405,8 @@ fn sniff_zip_kind(bytes: &[u8]) -> Option<(Kind, &'static str)> {
 
 fn style_for_kind(kind: Kind) -> ThumbStyle {
     match kind {
-        Kind::Raster => ThumbStyle::PhotoLandscape,
-        Kind::VectorSvg => ThumbStyle::VectorSquare,
+        Kind::Raster | Kind::Psd | Kind::ZipImage => ThumbStyle::PhotoLandscape,
+        Kind::VectorSvg | Kind::VectorEps | Kind::VectorMeta => ThumbStyle::VectorSquare,
         Kind::WordDoc | Kind::OdtDoc | Kind::PowerPoint | Kind::OdpPresentation | Kind::Keynote => {
             ThumbStyle::OfficeLandscape
         }
@@ -408,6 +432,7 @@ fn render_card(bytes: &[u8], ext: &str, dim: u32) -> Vec<u8> {
     let w = dim as usize;
     let h = dim as usize;
     let mut fb = vec![0u8; w * h * 4];
+    let full_mask = vec![255u8; w * h];
 
     let (kind, fallback_badge) = classify(bytes, ext);
     let badge = if ext.is_empty() {
@@ -416,144 +441,835 @@ fn render_card(bytes: &[u8], ext: &str, dim: u32) -> Vec<u8> {
         let up = ext.to_ascii_uppercase();
         if up.len() > 6 { up[..6].to_string() } else { up }
     };
-    let style = style_for_kind(kind);
-    let df = dim as f32;
-    let stroke_w = (df * 0.024).clamp(2.0, 5.5);
 
-    // Pre-decode raster/SVG safely so the rounded-card frame hugs the image aspect ratio.
-    let pre_image: Option<(usize, usize, Vec<u8>)> = match kind {
-        Kind::Raster => decode_raster_bounded(bytes, dim),
-        Kind::VectorSvg => decode_svg_bounded(bytes, dim),
-        _ => None,
-    };
-    let adaptive_card = pre_image
-        .as_ref()
-        .map(|(iw, ih, _)| compute_adaptive_image_card(*iw as u32, *ih as u32));
-
-    let eval_sdf = |nx: f32, ny: f32| -> f32 {
-        if let Some(card) = adaptive_card {
-            sd_rounded_box(nx - 0.5, ny - card.cy, card.bx, card.by, card.r)
-        } else {
-            eval_shape_sdf(style, nx, ny)
-        }
-    };
-
-    let mut inner_mask = vec![0u8; w * h];
-    for y in 0..h {
-        let ny = (y as f32 + 0.5) / df;
-        for x in 0..w {
-            let nx = (x as f32 + 0.5) / df;
-            let d = eval_sdf(nx, ny) * df;
-            let fill_a = clamp01(0.5 - d);
-            if fill_a > 0.0 {
-                let inner_a = clamp01(0.5 - (d + stroke_w * 0.7));
-                inner_mask[y * w + x] = (inner_a * 255.0) as u8;
-                let g = 1.0 - ny * 0.35;
-                let bg = [
-                    (BG_DARK[0] as f32 * g + BG_DEEP[0] as f32 * (1.0 - g)) as u8,
-                    (BG_DARK[1] as f32 * g + BG_DEEP[1] as f32 * (1.0 - g)) as u8,
-                    (BG_DARK[2] as f32 * g + BG_DEEP[2] as f32 * (1.0 - g)) as u8,
-                    (fill_a * 255.0) as u8,
-                ];
-                blend_px(&mut fb, w, x, y, bg);
-            }
-        }
-    }
-
-    let (vx0, vy0, vx1, vy1) = if let Some(card) = adaptive_card {
-        let inset = stroke_w * 0.65 / df;
-        let wf = w as f32;
-        let hf = h as f32;
-        (
-            ((0.5 - card.bx + inset).clamp(0.0, 1.0) * wf) as usize,
-            ((card.cy - card.by + inset).clamp(0.0, 1.0) * hf) as usize,
-            ((0.5 + card.bx - inset).clamp(0.0, 1.0) * wf) as usize,
-            ((card.cy + card.by - inset).clamp(0.0, 1.0) * hf) as usize,
-        )
-    } else {
-        content_bounds(style, w, h)
-    };
-    let vw = vx1.saturating_sub(vx0).max(16);
-    let vh = vy1.saturating_sub(vy0).max(16);
-
-    if style == ThumbStyle::VectorSquare {
-        let cell = (dim / 20).max(6) as usize;
-        for y in vy0..vy1.min(h) {
-            for x in vx0..vx1.min(w) {
-                if inner_mask[y * w + x] == 0 {
-                    continue;
-                }
-                let dark = ((x / cell) + (y / cell)) % 2 == 0;
-                let v = if dark { 0x18 } else { 0x24 };
-                let idx = (y * w + x) * 4;
-                fb[idx] = v;
-                fb[idx + 1] = v;
-                fb[idx + 2] = v + 2;
-                fb[idx + 3] = 255;
-            }
-        }
-    }
-
-    let mut rendered_live = false;
     match kind {
-        Kind::Raster | Kind::VectorSvg => {
-            if let Some((iw, ih, ref src)) = pre_image {
-                blit_masked(&mut fb, &inner_mask, w, h, vx0, vy0, vw, vh, src, iw, ih, false);
-                rendered_live = true;
+        Kind::Raster => {
+            if let Some((iw, ih, src)) = decode_raster_bounded_ext(bytes, ext, dim) {
+                render_frameless_image_with_play(&mut fb, w, h, &src, iw, ih, false);
+                return fb;
             }
+            draw_clean_generic_page(&mut fb, w, h, &badge);
         }
-        Kind::WordDoc | Kind::OdtDoc | Kind::PowerPoint | Kind::OdpPresentation | Kind::Keynote => {
-            rendered_live = try_render_office(bytes, kind, &mut fb, &inner_mask, w, h, vx0, vy0, vw, vh);
-        }
-        Kind::SpreadsheetXlsx | Kind::SpreadsheetOds | Kind::SpreadsheetCsv => {
-            rendered_live = try_render_spreadsheet(bytes, kind, ext, &mut fb, &inner_mask, w, h, vx0, vy0, vw, vh);
-        }
-        Kind::Text | Kind::Web => {
-            let text = decode_text_head(bytes, 4096);
-            if !text.trim().is_empty() {
-                draw_code_lines_masked(&mut fb, &inner_mask, w, h, vx0, vy0, vw, vh, &text);
-                rendered_live = true;
+        Kind::Psd => {
+            if let Some((iw, ih, src)) = decode_psd_thumbnail_bounded(bytes, dim) {
+                render_frameless_image_with_play(&mut fb, w, h, &src, iw, ih, false);
+                return fb;
             }
+            draw_clean_generic_page(&mut fb, w, h, &badge);
+        }
+        Kind::ZipImage => {
+            if let Some((iw, ih, src)) = decode_zip_image_preview(bytes, dim) {
+                render_frameless_image_with_play(&mut fb, w, h, &src, iw, ih, false);
+                return fb;
+            }
+            draw_clean_generic_page(&mut fb, w, h, &badge);
+        }
+        Kind::VectorSvg => {
+            if let Some((iw, ih, src)) = decode_svg_bounded(bytes, dim) {
+                // Frameless vector render directly on transparent background
+                let pad = (w / 32).max(2);
+                blit_masked(
+                    &mut fb,
+                    &full_mask,
+                    w,
+                    h,
+                    pad,
+                    pad,
+                    w.saturating_sub(pad * 2),
+                    h.saturating_sub(pad * 2),
+                    &src,
+                    iw,
+                    ih,
+                    false,
+                );
+                return fb;
+            }
+            draw_clean_generic_page(&mut fb, w, h, &badge);
+        }
+        Kind::VectorMeta => {
+            let bytes_owned = bytes.to_vec();
+            if let Ok(Ok(svg_bytes)) = std::panic::catch_unwind(move || {
+                emf_core::converter::convert_to_svg(bytes_owned.as_slice())
+            }) {
+                if let Some((iw, ih, src)) = decode_svg_bounded(&svg_bytes, dim) {
+                    let pad = (w / 32).max(2);
+                    blit_masked(
+                        &mut fb,
+                        &full_mask,
+                        w,
+                        h,
+                        pad,
+                        pad,
+                        w.saturating_sub(pad * 2),
+                        h.saturating_sub(pad * 2),
+                        &src,
+                        iw,
+                        ih,
+                        false,
+                    );
+                    return fb;
+                }
+            }
+            draw_clean_generic_page(&mut fb, w, h, &badge);
+        }
+        Kind::VectorEps => {
+            if let Some((iw, ih, src)) = decode_eps_thumbnail_bounded(bytes, dim) {
+                let pad = (w / 32).max(2);
+                blit_masked(
+                    &mut fb,
+                    &full_mask,
+                    w,
+                    h,
+                    pad,
+                    pad,
+                    w.saturating_sub(pad * 2),
+                    h.saturating_sub(pad * 2),
+                    &src,
+                    iw,
+                    ih,
+                    false,
+                );
+                return fb;
+            }
+            draw_clean_generic_page(&mut fb, w, h, &badge);
+        }
+        Kind::Model3D | Kind::Print3D => {
+            let pad = (w / 32).max(2);
+            let vw = w.saturating_sub(pad * 2).max(16);
+            let vh = h.saturating_sub(pad * 2).max(16);
+            if let Some(m_fb) = mesh::render_mesh_thumbnail(bytes, ext, vw, vh) {
+                blit_rgba_masked(&mut fb, &full_mask, w, h, pad, pad, &m_fb, vw, vh);
+                return fb;
+            }
+            draw_clean_generic_page(&mut fb, w, h, &badge);
+        }
+        Kind::Cad => {
+            let pad = (w / 32).max(2);
+            let vw = w.saturating_sub(pad * 2).max(16);
+            let vh = h.saturating_sub(pad * 2).max(16);
+            if let Some(c_fb) = cad::render_cad_thumbnail(bytes, ext, vw, vh) {
+                blit_rgba_masked(&mut fb, &full_mask, w, h, pad, pad, &c_fb, vw, vh);
+                return fb;
+            }
+            draw_clean_generic_page(&mut fb, w, h, &badge);
         }
         Kind::Pdf => {
             if let Some((pw, ph, rgba)) = render_pdf_page0(bytes, dim.max(256) as f32 * 1.25) {
-                blit_masked(&mut fb, &inner_mask, w, h, vx0, vy0, vw, vh, &rgba, pw, ph, false);
-                rendered_live = true;
+                draw_clean_white_media_page(&mut fb, w, h, &rgba, pw, ph);
+                return fb;
+            }
+            draw_clean_generic_page(&mut fb, w, h, &badge);
+        }
+        Kind::WordDoc | Kind::OdtDoc | Kind::PowerPoint | Kind::OdpPresentation | Kind::Keynote => {
+            let pad = (w / 28).max(3);
+            let vw = w.saturating_sub(pad * 2).max(16);
+            let vh = h.saturating_sub(pad * 2).max(16);
+            if try_render_office(bytes, kind, &mut fb, &full_mask, w, h, pad, pad, vw, vh) {
+                return fb;
+            }
+            draw_clean_generic_page(&mut fb, w, h, &badge);
+        }
+        Kind::SpreadsheetXlsx | Kind::SpreadsheetOds | Kind::SpreadsheetCsv => {
+            let pad = (w / 32).max(2);
+            let vw = w.saturating_sub(pad * 2).max(16);
+            let vh = h.saturating_sub(pad * 2).max(16);
+            if try_render_spreadsheet(bytes, kind, ext, &mut fb, &full_mask, w, h, pad, pad, vw, vh) {
+                return fb;
+            }
+            // Fallback clean A-C / 1-5 white spreadsheet grid
+            let empty_grid = vec![vec![ThumbCell::default(); SHEET_PREVIEW_COLS]; SHEET_PREVIEW_ROWS];
+            draw_spreadsheet_corner_masked(&mut fb, &full_mask, w, h, pad, pad, vw, vh, &empty_grid);
+        }
+        Kind::Text | Kind::Web => {
+            let text = decode_text_head(bytes, 4096);
+            draw_clean_text_page(&mut fb, w, h, &text, &badge);
+        }
+        Kind::Audio => {
+            draw_clean_cd_disc(&mut fb, w, h);
+        }
+        Kind::Video => {
+            draw_clean_video_fallback(&mut fb, w, h);
+        }
+        Kind::Font => {
+            if !draw_real_font_card(&mut fb, w, h, bytes, &badge) {
+                draw_clean_font_card(&mut fb, w, h);
             }
         }
-        Kind::Model3D | Kind::Print3D => {
-            if let Some(m_fb) = mesh::render_mesh_thumbnail(bytes, ext, vw, vh) {
-                blit_rgba_masked(&mut fb, &inner_mask, w, h, vx0, vy0, &m_fb, vw, vh);
-                rendered_live = true;
-            }
+        Kind::Archive => {
+            draw_clean_archive_folder(&mut fb, w, h, &badge);
         }
-        Kind::Cad => {
-            if let Some(c_fb) = cad::render_cad_thumbnail(bytes, ext, vw, vh) {
-                blit_rgba_masked(&mut fb, &inner_mask, w, h, vx0, vy0, &c_fb, vw, vh);
-                rendered_live = true;
-            }
+        Kind::Binary => {
+            draw_clean_binary_card(&mut fb, w, h, bytes, &badge);
         }
-        _ => {}
+        Kind::Generic => {
+            draw_clean_generic_page(&mut fb, w, h, &badge);
+        }
     }
 
-    draw_category_interior(&mut fb, &inner_mask, w, h, style, rendered_live, bytes, vx0, vy0, vw, vh);
-
-    // Anti-aliased white silhouette outline
-    for y in 0..h {
-        let ny = (y as f32 + 0.5) / df;
-        for x in 0..w {
-            let nx = (x as f32 + 0.5) / df;
-            let d = eval_sdf(nx, ny) * df;
-            let dist_to_edge = (d + stroke_w * 0.5).abs();
-            let edge_a = clamp01(stroke_w * 0.5 + 0.6 - dist_to_edge);
-            if edge_a > 0.0 {
-                blend_px(&mut fb, w, x, y, [OUTLINE_WHITE[0], OUTLINE_WHITE[1], OUTLINE_WHITE[2], (edge_a * 255.0) as u8]);
-            }
-        }
-    }
-
-    draw_extension_badge(&mut fb, w, h, style, &badge, adaptive_card);
     fb
+}
+
+/// Renders a clean frameless image (with subtle rounded corners) and optional centered play button.
+fn render_frameless_image_with_play(
+    fb: &mut [u8],
+    w: usize,
+    h: usize,
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    with_play: bool,
+) {
+    if sw == 0 || sh == 0 || src.len() < sw * sh * 4 {
+        return;
+    }
+    let pad = (w as f32 * 0.03).max(2.0);
+    let max_w = (w as f32 - pad * 2.0).max(8.0);
+    let max_h = (h as f32 - pad * 2.0).max(8.0);
+    let scale = (max_w / sw as f32).min(max_h / sh as f32);
+    let dw = ((sw as f32 * scale).round() as usize).clamp(4, w);
+    let dh = ((sh as f32 * scale).round() as usize).clamp(4, h);
+    let ox = (w - dw) / 2;
+    let oy = (h - dh) / 2;
+    let rad = (dw.min(dh) as f32 * 0.045).clamp(2.0, 10.0);
+
+    let mut mask = vec![0u8; w * h];
+    let cx = ox as f32 + dw as f32 * 0.5;
+    let cy = oy as f32 + dh as f32 * 0.5;
+    let bx = dw as f32 * 0.5;
+    let by = dh as f32 * 0.5;
+    for y in oy..(oy + dh).min(h) {
+        let py = y as f32 + 0.5 - cy;
+        for x in ox..(ox + dw).min(w) {
+            let px = x as f32 + 0.5 - cx;
+            let a = clamp01(0.5 - sd_rounded_box(px, py, bx, by, rad));
+            mask[y * w + x] = (a * 255.0) as u8;
+        }
+    }
+
+    blit_scaled(fb, &mask, w, h, ox, oy, dw, dh, ox as isize, oy as isize, dw, dh, src, sw, sh);
+
+    if with_play {
+        let r = (dw.min(dh) as f32 * 0.19).clamp(12.0, 42.0);
+        draw_circle_masked(fb, &mask, w, h, cx, cy, r, [0x0F, 0x17, 0x2A, 165]);
+        draw_circle_ring_masked(fb, &mask, w, h, cx, cy, r, 1.8, [0xFF, 0xFF, 0xFF, 220]);
+        let tr = r * 0.45;
+        draw_play_triangle_masked(fb, &mask, w, h, cx + tr * 0.16, cy, tr, [0xFF, 0xFF, 0xFF, 245]);
+    }
+}
+
+fn draw_clean_white_media_page(fb: &mut [u8], w: usize, h: usize, src: &[u8], sw: usize, sh: usize) {
+    if sw == 0 || sh == 0 {
+        return;
+    }
+    let pad = (w as f32 * 0.04).max(3.0);
+    let max_w = (w as f32 - pad * 2.0).max(12.0);
+    let max_h = (h as f32 - pad * 2.0).max(12.0);
+    let scale = (max_w / sw as f32).min(max_h / sh as f32);
+    let dw = ((sw as f32 * scale).round() as usize).clamp(12, w);
+    let dh = ((sh as f32 * scale).round() as usize).clamp(12, h);
+    let ox = (w - dw) / 2;
+    let oy = (h - dh) / 2;
+    let rad = (dw.min(dh) as f32 * 0.03).clamp(2.0, 7.0);
+    let mask = fill_clean_card_rect(fb, w, h, ox, oy, dw, dh, rad, [0xFF, 0xFF, 0xFF, 255], [0xD4, 0xDA, 0xE3, 255]);
+    blit_scaled(fb, &mask, w, h, ox, oy, dw, dh, ox as isize, oy as isize, dw, dh, src, sw, sh);
+}
+
+fn fill_clean_card_rect(
+    fb: &mut [u8],
+    w: usize,
+    h: usize,
+    ox: usize,
+    oy: usize,
+    dw: usize,
+    dh: usize,
+    rad: f32,
+    fill: [u8; 4],
+    border: [u8; 4],
+) -> Vec<u8> {
+    let mut mask = vec![0u8; w * h];
+    let cx = ox as f32 + dw as f32 * 0.5;
+    let cy = oy as f32 + dh as f32 * 0.5;
+    let bx = dw as f32 * 0.5;
+    let by = dh as f32 * 0.5;
+    let y0 = oy.saturating_sub(2);
+    let y1 = (oy + dh + 2).min(h);
+    let x0 = ox.saturating_sub(2);
+    let x1 = (ox + dw + 2).min(w);
+    for y in y0..y1 {
+        let py = y as f32 + 0.5 - cy;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5 - cx;
+            let d = sd_rounded_box(px, py, bx, by, rad);
+            let fill_a = clamp01(0.5 - d);
+            if fill_a > 0.0 {
+                mask[y * w + x] = (clamp01(0.5 - (d + 1.0)) * 255.0) as u8;
+                blend_px(fb, w, x, y, [fill[0], fill[1], fill[2], ((fill[3] as f32) * fill_a) as u8]);
+            }
+            let edge_a = clamp01(1.1 - (d + 0.5).abs());
+            if edge_a > 0.0 {
+                blend_px(fb, w, x, y, [border[0], border[1], border[2], ((border[3] as f32) * edge_a) as u8]);
+            }
+        }
+    }
+    mask
+}
+
+fn draw_clean_text_page(fb: &mut [u8], w: usize, h: usize, text: &str, badge: &str) {
+    let ph = ((h as f32) * 0.90).round() as usize;
+    let pw = ((ph as f32) * 0.78).round().min((w as f32) * 0.88) as usize;
+    let ox = (w - pw) / 2;
+    let oy = (h - ph) / 2;
+    let rad = (pw as f32 * 0.035).clamp(2.0, 8.0);
+    let mask = fill_clean_card_rect(fb, w, h, ox, oy, pw, ph, rad, [0xFF, 0xFF, 0xFF, 255], [0xD4, 0xDA, 0xE3, 255]);
+
+    if text.trim().is_empty() {
+        draw_centered_muted_label(fb, &mask, w, h, ox, oy, pw, ph, badge);
+        return;
+    }
+
+    let pad_x = (pw / 12).max(8);
+    let pad_y = (ph / 14).max(8);
+    let mut y = oy + pad_y;
+    let max_y = oy + ph.saturating_sub(pad_y);
+    let max_c = (pw.saturating_sub(pad_x * 2) / 6).max(6);
+
+    for (li, raw_line) in text.lines().take(26).enumerate() {
+        if y + 8 > max_y {
+            break;
+        }
+        let trimmed = raw_line.trim_start();
+        let col = if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("--") {
+            [0x64, 0x74, 0x8B, 255]
+        } else if li == 0 || trimmed.starts_with("fn ") || trimmed.starts_with("def ") || trimmed.starts_with("class ") || trimmed.starts_with("import ") {
+            [0x0F, 0x17, 0x2A, 255]
+        } else {
+            [0x33, 0x41, 0x55, 255]
+        };
+        let snip: String = raw_line.replace('\t', "  ").chars().take(max_c).collect();
+        draw_text_5x7_clipped(fb, &mask, w, h, ox + pad_x, y, ox + pw - pad_x, max_y, &snip, col, 1);
+        y += 10;
+    }
+}
+
+fn draw_clean_cd_disc(fb: &mut [u8], w: usize, h: usize) {
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let max_r = (w.min(h) as f32) * 0.44;
+    let hole_r = max_r * 0.16;
+    let hub_r = max_r * 0.34;
+
+    for y in 0..h {
+        let dy = y as f32 + 0.5 - cy;
+        for x in 0..w {
+            let dx = x as f32 + 0.5 - cx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let outer_a = clamp01(0.5 - (dist - max_r));
+            let hole_a = clamp01(0.5 - (hole_r - dist));
+            let a = outer_a * hole_a;
+            if a <= 0.0 {
+                continue;
+            }
+            let angle = dy.atan2(dx);
+            // Metallic silver base + soft diagonal prismatic CD reflection
+            let sheen = ((angle * 2.0 - 0.8).cos() * 0.5 + 0.5).powf(2.2);
+            let spec_r = (angle * 2.0 - 0.4).cos().max(0.0).powf(3.0);
+            let spec_g = (angle * 2.0 - 0.9).cos().max(0.0).powf(3.0);
+            let spec_b = (angle * 2.0 - 1.4).cos().max(0.0).powf(3.0);
+
+            let (r, g, b, alpha) = if dist < hub_r {
+                // Translucent polycarbonate clamping hub ring
+                let hub_edge = (1.0 - ((dist - hub_r).abs() / 2.2).clamp(0.0, 1.0)) * 0.25;
+                let base = 212.0 - hub_edge * 60.0;
+                (base, base + 4.0, base + 10.0, a * 0.78)
+            } else {
+                let rad_t = ((dist - hub_r) / (max_r - hub_r)).clamp(0.0, 1.0);
+                let groove = (rad_t * 14.0).sin() * 3.5;
+                let base = 204.0 + sheen * 36.0 + groove;
+                (
+                    (base + spec_r * 24.0 - spec_b * 10.0).clamp(0.0, 255.0),
+                    (base + spec_g * 22.0 + 3.0).clamp(0.0, 255.0),
+                    (base + spec_b * 30.0 + 8.0).clamp(0.0, 255.0),
+                    a,
+                )
+            };
+            blend_px(fb, w, x, y, [r as u8, g as u8, b as u8, (alpha * 255.0) as u8]);
+
+            // Subtle crisp outer rim & spindle hole rim
+            let rim_out = clamp01(1.1 - (dist - max_r + 0.6).abs());
+            if rim_out > 0.0 {
+                blend_px(fb, w, x, y, [0x94, 0xA3, 0xB8, (rim_out * 210.0) as u8]);
+            }
+            let rim_in = clamp01(1.0 - (dist - hole_r - 0.5).abs());
+            if rim_in > 0.0 {
+                blend_px(fb, w, x, y, [0x94, 0xA3, 0xB8, (rim_in * 190.0) as u8]);
+            }
+        }
+    }
+}
+
+fn draw_clean_video_fallback(fb: &mut [u8], w: usize, h: usize) {
+    let dw = ((w as f32) * 0.90).round() as usize;
+    let dh = ((dw as f32) * 9.0 / 16.0).round() as usize;
+    let ox = (w - dw) / 2;
+    let oy = (h - dh) / 2;
+    let rad = (dh as f32 * 0.08).clamp(3.0, 10.0);
+    let mask = fill_clean_card_rect(fb, w, h, ox, oy, dw, dh, rad, [0x1E, 0x24, 0x30, 255], [0x33, 0x41, 0x55, 255]);
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let r = (dh as f32 * 0.24).clamp(12.0, 38.0);
+    draw_circle_masked(fb, &mask, w, h, cx, cy, r, [0x0F, 0x17, 0x2A, 175]);
+    draw_circle_ring_masked(fb, &mask, w, h, cx, cy, r, 1.8, [0xFF, 0xFF, 0xFF, 225]);
+    let tr = r * 0.45;
+    draw_play_triangle_masked(fb, &mask, w, h, cx + tr * 0.16, cy, tr, [0xFF, 0xFF, 0xFF, 245]);
+}
+
+fn draw_real_font_card(fb: &mut [u8], w: usize, h: usize, raw: &[u8], badge: &str) -> bool {
+    use skrifa::outline::{DrawSettings, OutlinePen};
+    use skrifa::prelude::{LocationRef, Size};
+    use skrifa::string::StringId;
+    use skrifa::{FontRef, MetadataProvider};
+
+    let sfnt_owned: Vec<u8>;
+    let sfnt: &[u8] = if raw.starts_with(b"wOFF") {
+        let Some(dec) = decode_woff1_to_sfnt(raw) else {
+            return false;
+        };
+        sfnt_owned = dec;
+        &sfnt_owned
+    } else if raw.len() >= 4
+        && (raw.starts_with(&[0x00, 0x01, 0x00, 0x00])
+            || raw.starts_with(b"OTTO")
+            || raw.starts_with(b"true")
+            || raw.starts_with(b"ttcf"))
+    {
+        raw
+    } else {
+        return false;
+    };
+
+    let font = match FontRef::from_index(sfnt, 0) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+
+    struct SkiaPen<'a> {
+        pb: &'a mut resvg::tiny_skia::PathBuilder,
+        ox: f32,
+        oy: f32,
+    }
+    impl OutlinePen for SkiaPen<'_> {
+        fn move_to(&mut self, x: f32, y: f32) {
+            self.pb.move_to(self.ox + x, self.oy - y);
+        }
+        fn line_to(&mut self, x: f32, y: f32) {
+            self.pb.line_to(self.ox + x, self.oy - y);
+        }
+        fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+            self.pb.quad_to(self.ox + cx0, self.oy - cy0, self.ox + x, self.oy - y);
+        }
+        fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+            self.pb.cubic_to(
+                self.ox + cx0,
+                self.oy - cy0,
+                self.ox + cx1,
+                self.oy - cy1,
+                self.ox + x,
+                self.oy - y,
+            );
+        }
+        fn close(&mut self) {
+            self.pb.close();
+        }
+    }
+
+    let side = ((w.min(h) as f32) * 0.88).round() as usize;
+    let ox = (w - side) / 2;
+    let oy = (h - side) / 2;
+    let rad = (side as f32 * 0.055).clamp(3.0, 10.0);
+    let card_mask = fill_clean_card_rect(
+        fb, w, h, ox, oy, side, side, rad,
+        [0xFF, 0xFF, 0xFF, 255], [0xD4, 0xDA, 0xE3, 255],
+    );
+
+    let charmap = font.charmap();
+    let outlines = font.outline_glyphs();
+    let draw_text_line = |pm: &mut resvg::tiny_skia::PixmapMut,
+                          text: &str,
+                          px_size: f32,
+                          center_x: f32,
+                          baseline_y: f32,
+                          color: resvg::tiny_skia::Color|
+     -> bool {
+        let size = Size::new(px_size);
+        let loc = LocationRef::default();
+        let gmetrics = font.glyph_metrics(size, loc);
+        let mut total_w = 0.0f32;
+        let mut gids = Vec::with_capacity(text.len());
+        for ch in text.chars() {
+            if let Some(gid) = charmap.map(ch) {
+                let adv = gmetrics.advance_width(gid).unwrap_or(px_size * 0.5);
+                total_w += adv;
+                gids.push((gid, adv));
+            }
+        }
+        if gids.is_empty() || total_w <= 0.1 {
+            return false;
+        }
+        let max_w = side as f32 * 0.84;
+        let eff_size = if total_w > max_w {
+            px_size * (max_w / total_w)
+        } else {
+            px_size
+        };
+        let eff_scale = Size::new(eff_size);
+        let eff_gm = font.glyph_metrics(eff_scale, loc);
+        let eff_w: f32 = gids
+            .iter()
+            .map(|(g, _)| eff_gm.advance_width(*g).unwrap_or(eff_size * 0.5))
+            .sum();
+        let mut pen_x = center_x - eff_w * 0.5;
+        let mut pb = resvg::tiny_skia::PathBuilder::new();
+        let mut any_outline = false;
+        for (gid, _) in gids {
+            if let Some(og) = outlines.get(gid) {
+                let mut pen = SkiaPen {
+                    pb: &mut pb,
+                    ox: pen_x,
+                    oy: baseline_y,
+                };
+                if og.draw(DrawSettings::unhinted(eff_scale, loc), &mut pen).is_ok() {
+                    any_outline = true;
+                }
+            }
+            pen_x += eff_gm.advance_width(gid).unwrap_or(eff_size * 0.5);
+        }
+        if !any_outline {
+            return false;
+        }
+        if let Some(path) = pb.finish() {
+            let mut paint = resvg::tiny_skia::Paint::default();
+            paint.set_color(color);
+            paint.anti_alias = true;
+            pm.fill_path(
+                &path,
+                &paint,
+                resvg::tiny_skia::FillRule::Winding,
+                resvg::tiny_skia::Transform::identity(),
+                None,
+            );
+            return true;
+        }
+        false
+    };
+
+    let mut overlay = match resvg::tiny_skia::Pixmap::new(w as u32, h as u32) {
+        Some(p) => p,
+        None => return false,
+    };
+    let cx = w as f32 * 0.5;
+    let big_px = side as f32 * 0.48;
+    let big_base = oy as f32 + side as f32 * 0.55;
+    let mut pm = overlay.as_mut();
+    let drew_hero = draw_text_line(
+        &mut pm,
+        "Aa",
+        big_px,
+        cx,
+        big_base,
+        resvg::tiny_skia::Color::from_rgba8(0x0F, 0x17, 0x2A, 255),
+    );
+    if !drew_hero {
+        return false;
+    }
+
+    let sub_px = (side as f32 * 0.115).max(11.0);
+    let _ = draw_text_line(
+        &mut pm,
+        "ABC 123",
+        sub_px,
+        cx,
+        oy as f32 + side as f32 * 0.76,
+        resvg::tiny_skia::Color::from_rgba8(0x47, 0x55, 0x69, 255),
+    );
+
+    // Unpremultiply tiny-skia overlay and composite onto card inside rounded mask
+    for i in 0..(w * h) {
+        let m = card_mask[i] as u32;
+        if m == 0 {
+            continue;
+        }
+        let pi = i * 4;
+        let sa = overlay.data()[pi + 3] as u32;
+        if sa == 0 {
+            continue;
+        }
+        let eff_a = (sa * m + 127) / 255;
+        let inv_a = 255 - eff_a;
+        let sr = ((overlay.data()[pi] as u32 * 255 + sa / 2) / sa).min(255);
+        let sg = ((overlay.data()[pi + 1] as u32 * 255 + sa / 2) / sa).min(255);
+        let sb = ((overlay.data()[pi + 2] as u32 * 255 + sa / 2) / sa).min(255);
+        fb[pi] = ((sr * eff_a + fb[pi] as u32 * inv_a + 127) / 255) as u8;
+        fb[pi + 1] = ((sg * eff_a + fb[pi + 1] as u32 * inv_a + 127) / 255) as u8;
+        fb[pi + 2] = ((sb * eff_a + fb[pi + 2] as u32 * inv_a + 127) / 255) as u8;
+    }
+
+    // Subtle divider + real font family name (or extension fallback) at bottom of card
+    let div_y = oy + (side * 82) / 100;
+    fill_rect_masked(fb, &card_mask, w, h, ox + side / 12, div_y, (side * 10) / 12, 1, [0xE2, 0xE8, 0xF0, 255]);
+    let fam: String = font
+        .localized_strings(StringId::FAMILY_NAME)
+        .english_or_first()
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| badge.to_string());
+    let fs = 1usize;
+    let max_chars = ((side * 10) / 12) / (6 * fs).max(1);
+    let label: String = fam.to_ascii_uppercase().chars().take(max_chars.max(4)).collect();
+    let lw = label.len() * 6 * fs;
+    draw_text_5x7_masked(
+        fb,
+        &card_mask,
+        w,
+        h,
+        w.saturating_sub(lw) / 2,
+        div_y + ((side.saturating_sub((side * 82) / 100)).saturating_sub(7)) / 2,
+        &label,
+        [0x64, 0x74, 0x8B, 255],
+        fs,
+    );
+    true
+}
+
+fn decode_woff1_to_sfnt(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() < 44 || !raw.starts_with(b"wOFF") {
+        return None;
+    }
+    let flavor = &raw[4..8];
+    let num_tables = u16::from_be_bytes([raw[12], raw[13]]) as usize;
+    if num_tables == 0 || num_tables > 64 || 44 + num_tables * 20 > raw.len() {
+        return None;
+    }
+    struct Entry {
+        tag: [u8; 4],
+        offset: usize,
+        comp_len: usize,
+        orig_len: usize,
+        checksum: u32,
+    }
+    let mut entries = Vec::with_capacity(num_tables);
+    let mut total_out = 12usize.saturating_add(num_tables * 16);
+    for i in 0..num_tables {
+        let p = 44 + i * 20;
+        let tag = [raw[p], raw[p + 1], raw[p + 2], raw[p + 3]];
+        let offset = u32::from_be_bytes([raw[p + 4], raw[p + 5], raw[p + 6], raw[p + 7]]) as usize;
+        let comp_len = u32::from_be_bytes([raw[p + 8], raw[p + 9], raw[p + 10], raw[p + 11]]) as usize;
+        let orig_len = u32::from_be_bytes([raw[p + 12], raw[p + 13], raw[p + 14], raw[p + 15]]) as usize;
+        let checksum = u32::from_be_bytes([raw[p + 16], raw[p + 17], raw[p + 18], raw[p + 19]]);
+        if offset.checked_add(comp_len)? > raw.len() || orig_len > 32 * 1024 * 1024 {
+            return None;
+        }
+        total_out = total_out.saturating_add((orig_len + 3) & !3);
+        if total_out > 32 * 1024 * 1024 {
+            return None;
+        }
+        entries.push(Entry { tag, offset, comp_len, orig_len, checksum });
+    }
+    let mut sfnt = vec![0u8; 12 + num_tables * 16];
+    sfnt[0..4].copy_from_slice(flavor);
+    sfnt[4..6].copy_from_slice(&(num_tables as u16).to_be_bytes());
+    let mut entry_sel = 0u16;
+    let mut max_p2 = 1u16;
+    while (max_p2 as usize) * 2 <= num_tables {
+        max_p2 *= 2;
+        entry_sel += 1;
+    }
+    let search_range = max_p2 * 16;
+    let range_shift = (num_tables as u16) * 16 - search_range;
+    sfnt[6..8].copy_from_slice(&search_range.to_be_bytes());
+    sfnt[8..10].copy_from_slice(&entry_sel.to_be_bytes());
+    sfnt[10..12].copy_from_slice(&range_shift.to_be_bytes());
+
+    for (i, e) in entries.iter().enumerate() {
+        let data = &raw[e.offset..e.offset + e.comp_len];
+        let table_bytes = if e.comp_len < e.orig_len {
+            let mut dec = flate2::read::ZlibDecoder::new(data).take(e.orig_len as u64 + 1);
+            let mut buf = Vec::with_capacity(e.orig_len);
+            dec.read_to_end(&mut buf).ok()?;
+            if buf.len() != e.orig_len {
+                return None;
+            }
+            buf
+        } else {
+            data.to_vec()
+        };
+        let dst_off = sfnt.len();
+        sfnt.extend_from_slice(&table_bytes);
+        while sfnt.len() % 4 != 0 {
+            sfnt.push(0);
+        }
+        let dir = 12 + i * 16;
+        sfnt[dir..dir + 4].copy_from_slice(&e.tag);
+        sfnt[dir + 4..dir + 8].copy_from_slice(&e.checksum.to_be_bytes());
+        sfnt[dir + 8..dir + 12].copy_from_slice(&(dst_off as u32).to_be_bytes());
+        sfnt[dir + 12..dir + 16].copy_from_slice(&(e.orig_len as u32).to_be_bytes());
+    }
+    Some(sfnt)
+}
+
+fn draw_clean_font_card(fb: &mut [u8], w: usize, h: usize) {
+    let side = ((w.min(h) as f32) * 0.86).round() as usize;
+    let ox = (w - side) / 2;
+    let oy = (h - side) / 2;
+    let rad = (side as f32 * 0.055).clamp(3.0, 10.0);
+    let mask = fill_clean_card_rect(fb, w, h, ox, oy, side, side, rad, [0xFF, 0xFF, 0xFF, 255], [0xD4, 0xDA, 0xE3, 255]);
+
+    let big_scale = (side / 28).clamp(3, 8);
+    let tw = 11 * big_scale; // 'A' (5) + gap (1) + 'a' (5)
+    let th = 7 * big_scale;
+    let tx = w.saturating_sub(tw) / 2;
+    let ty = oy + (side.saturating_sub(th)) * 42 / 100;
+    draw_text_5x7_case_masked(fb, &mask, w, h, tx, ty, "Aa", [0x0F, 0x17, 0x2A, 255], big_scale);
+
+    let sub = "ABC 123";
+    let ss = if side >= 160 { 2 } else { 1 };
+    let sw = sub.len() * 6 * ss;
+    let sub_y = ty + th + (side / 12).max(8);
+    draw_text_5x7_masked(fb, &mask, w, h, w.saturating_sub(sw) / 2, sub_y, sub, [0x64, 0x74, 0x8B, 255], ss);
+}
+
+fn draw_clean_archive_folder(fb: &mut [u8], w: usize, h: usize, badge: &str) {
+    let dw = ((w as f32) * 0.86).round() as usize;
+    let dh = ((h as f32) * 0.68).round() as usize;
+    let ox = (w - dw) / 2;
+    let oy = (h - dh) / 2 + (h / 20);
+    let rad = (dw as f32 * 0.05).clamp(3.0, 9.0);
+
+    // Top-left folder tab
+    let tab_w = (dw as f32 * 0.40).round() as usize;
+    let tab_h = (dh as f32 * 0.22).round() as usize;
+    let _ = fill_clean_card_rect(fb, w, h, ox, oy.saturating_sub(tab_h / 2), tab_w, tab_h, rad * 0.8, [0xE8, 0xC2, 0x6A, 255], [0xC9, 0xA0, 0x45, 255]);
+
+    // Main folder body
+    let mask = fill_clean_card_rect(fb, w, h, ox, oy, dw, dh, rad, [0xF6, 0xDA, 0x8E, 255], [0xD1, 0xAA, 0x4E, 255]);
+
+    // Clean vertical zipper strip down center
+    let zip_w = (dw / 14).max(6);
+    let zx = ox + (dw - zip_w) / 2;
+    fill_rect_masked(fb, &mask, w, h, zx, oy, zip_w, dh, [0xDF, 0xBD, 0x68, 255]);
+    let tooth_h = (dh / 18).max(3);
+    let mut ty = oy + 4;
+    let mut left = true;
+    while ty + tooth_h < oy + dh - 4 {
+        let tx = if left { zx + 1 } else { zx + zip_w / 2 };
+        fill_rect_masked(fb, &mask, w, h, tx, ty, (zip_w / 2).max(2), tooth_h / 2 + 1, [0x6B, 0x56, 0x24, 255]);
+        ty += tooth_h;
+        left = !left;
+    }
+
+    // Subtle extension label at bottom-left
+    let fs = if w >= 180 { 2 } else { 1 };
+    draw_text_5x7_masked(fb, &mask, w, h, ox + (dw / 12).max(8), oy + dh.saturating_sub(7 * fs + 10), badge, [0x5C, 0x48, 0x1B, 255], fs);
+}
+
+fn draw_clean_binary_card(fb: &mut [u8], w: usize, h: usize, bytes: &[u8], badge: &str) {
+    let dw = ((w as f32) * 0.86).round() as usize;
+    let dh = ((h as f32) * 0.78).round() as usize;
+    let ox = (w - dw) / 2;
+    let oy = (h - dh) / 2;
+    let rad = (dw as f32 * 0.05).clamp(3.0, 9.0);
+    let mask = fill_clean_card_rect(fb, w, h, ox, oy, dw, dh, rad, [0xF8, 0xFA, 0xFC, 255], [0xCB, 0xD5, 0xE1, 255]);
+
+    // Subtle light header bar
+    let bar_h = (dh / 6).max(12);
+    fill_rect_masked(fb, &mask, w, h, ox, oy, dw, bar_h, [0xE2, 0xE8, 0xF0, 255]);
+    draw_hline_masked(fb, &mask, w, h, ox, ox + dw, oy + bar_h, [0xCB, 0xD5, 0xE1, 255]);
+    draw_text_5x7_masked(fb, &mask, w, h, ox + 10, oy + bar_h.saturating_sub(7) / 2, badge, [0x33, 0x41, 0x55, 255], 1);
+
+    // Clean monospace hex preview
+    let mut y = oy + bar_h + 8;
+    let step = ((dh - bar_h) / 8).max(10);
+    for row in 0..7 {
+        if y + 8 >= oy + dh - 4 {
+            break;
+        }
+        let mut line = format!("{:04X}:", row * 4);
+        for bi in 0..4 {
+            if let Some(&b) = bytes.get(row * 4 + bi) {
+                line.push_str(&format!(" {:02X}", b));
+            } else {
+                line.push_str(" --");
+            }
+        }
+        let col = if row == 0 { [0x0F, 0x17, 0x2A, 255] } else { [0x64, 0x74, 0x8B, 255] };
+        draw_text_5x7_clipped(fb, &mask, w, h, ox + 10, y, ox + dw - 6, oy + dh - 4, &line, col, 1);
+        y += step;
+    }
+}
+
+fn draw_clean_generic_page(fb: &mut [u8], w: usize, h: usize, badge: &str) {
+    let ph = ((h as f32) * 0.88).round() as usize;
+    let pw = ((ph as f32) * 0.78).round().min((w as f32) * 0.84) as usize;
+    let ox = (w - pw) / 2;
+    let oy = (h - ph) / 2;
+    let rad = (pw as f32 * 0.04).clamp(2.0, 8.0);
+    let mask = fill_clean_card_rect(fb, w, h, ox, oy, pw, ph, rad, [0xFF, 0xFF, 0xFF, 255], [0xD4, 0xDA, 0xE3, 255]);
+    draw_centered_muted_label(fb, &mask, w, h, ox, oy, pw, ph, badge);
+}
+
+fn draw_centered_muted_label(
+    fb: &mut [u8],
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    ox: usize,
+    oy: usize,
+    pw: usize,
+    ph: usize,
+    label: &str,
+) {
+    let fs = if pw >= 140 && label.len() <= 4 { 3 } else if pw >= 90 { 2 } else { 1 };
+    let tw = label.len() * 6 * fs;
+    let th = 7 * fs;
+    let tx = ox + pw.saturating_sub(tw) / 2;
+    let ty = oy + ph.saturating_sub(th) / 2;
+    draw_text_5x7_masked(fb, mask, w, h, tx, ty, label, [0x47, 0x55, 0x69, 255], fs);
+}
+
+fn draw_text_5x7_case_masked(
+    fb: &mut [u8],
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    x0: usize,
+    y0: usize,
+    text: &str,
+    col: [u8; 4],
+    scale: usize,
+) {
+    let mut cx = x0;
+    for ch in text.chars() {
+        let g = if ch == 'a' {
+            [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F]
+        } else {
+            glyph_5x7(ch.to_ascii_uppercase())
+        };
+        for (row, &bits) in g.iter().enumerate() {
+            for ci in 0..5 {
+                if (bits & (1 << (4 - ci))) != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let tx = cx + ci * scale + sx;
+                            let ty = y0 + row * scale + sy;
+                            if tx < w && ty < h && mask[ty * w + tx] > 128 {
+                                blend_px(fb, w, tx, ty, col);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx += 6 * scale;
+    }
 }
 
 fn render_pdf_page0(bytes: &[u8], max_side: f32) -> Option<(usize, usize, Vec<u8>)> {
@@ -647,9 +1363,18 @@ fn tonemap_linear_to_srgb_u8(v: f32) -> u8 {
 }
 
 fn decode_raster_bounded(bytes: &[u8], dim: u32) -> Option<(usize, usize, Vec<u8>)> {
+    decode_raster_bounded_ext(bytes, "", dim)
+}
+
+fn decode_raster_bounded_ext(bytes: &[u8], ext: &str, dim: u32) -> Option<(usize, usize, Vec<u8>)> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
-        .ok()?;
+        .ok()
+        .filter(|r| r.format().is_some())
+        .or_else(|| {
+            let fmt = image::ImageFormat::from_extension(ext)?;
+            Some(image::ImageReader::with_format(Cursor::new(bytes), fmt))
+        })?;
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_RASTER_DIM);
     limits.max_image_height = Some(MAX_RASTER_DIM);
@@ -701,6 +1426,95 @@ fn decode_raster_bounded(bytes: &[u8], dim: u32) -> Option<(usize, usize, Vec<u8
             Some((iw as usize, ih as usize, rgba.into_raw()))
         }
     }
+}
+
+fn decode_psd_thumbnail_bounded(bytes: &[u8], dim: u32) -> Option<(usize, usize, Vec<u8>)> {
+    if bytes.len() < 34 || !bytes.starts_with(b"8BPS") {
+        return None;
+    }
+    let color_mode_len = u32::from_be_bytes([bytes[26], bytes[27], bytes[28], bytes[29]]) as usize;
+    let ir_start = 30usize.checked_add(color_mode_len)?;
+    if ir_start + 4 > bytes.len() {
+        return None;
+    }
+    let ir_len = u32::from_be_bytes([
+        bytes[ir_start], bytes[ir_start + 1], bytes[ir_start + 2], bytes[ir_start + 3],
+    ]) as usize;
+    let mut cur = ir_start + 4;
+    let ir_end = cur.saturating_add(ir_len).min(bytes.len());
+    while cur + 12 <= ir_end {
+        if &bytes[cur..cur + 4] != b"8BIM" {
+            break;
+        }
+        let res_id = u16::from_be_bytes([bytes[cur + 4], bytes[cur + 5]]);
+        cur += 6;
+        let name_len = bytes[cur] as usize;
+        cur += 1 + name_len;
+        if (1 + name_len) % 2 != 0 {
+            cur += 1;
+        }
+        if cur + 4 > ir_end {
+            break;
+        }
+        let data_len = u32::from_be_bytes([bytes[cur], bytes[cur + 1], bytes[cur + 2], bytes[cur + 3]]) as usize;
+        cur += 4;
+        if cur + data_len > ir_end {
+            break;
+        }
+        // Resource 0x040C (PS 5.0+ JPEG) or 0x0409 (PS 4.0 thumbnail) — 28-byte header precedes JPEG stream.
+        if (res_id == 0x040C || res_id == 0x0409) && data_len > 28 {
+            let jpeg = &bytes[cur + 28..cur + data_len];
+            if jpeg.starts_with(&[0xFF, 0xD8]) {
+                if let Some(res) = decode_raster_bounded(jpeg, dim) {
+                    return Some(res);
+                }
+            }
+        }
+        cur += data_len + (data_len % 2);
+    }
+    None
+}
+
+fn decode_zip_image_preview(bytes: &[u8], dim: u32) -> Option<(usize, usize, Vec<u8>)> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
+    for name in [
+        "mergedimage.png",
+        "Thumbnails/thumbnail.png",
+        "preview.png",
+        "preview.jpg",
+    ] {
+        if let Ok(entry) = zip.by_name(name) {
+            if entry.size() > 16 && entry.size() <= 16 * 1024 * 1024 {
+                let mut buf = Vec::with_capacity(entry.size() as usize);
+                if entry.take(16 * 1024 * 1024).read_to_end(&mut buf).is_ok() {
+                    if let Some(res) = decode_raster_bounded(&buf, dim) {
+                        return Some(res);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn decode_eps_thumbnail_bounded(bytes: &[u8], dim: u32) -> Option<(usize, usize, Vec<u8>)> {
+    // 1. PDF-compatible .ai / .eps -> render page 0 via hayro
+    if bytes.starts_with(b"%PDF-") || bytes[..bytes.len().min(1024)].windows(5).any(|w| w == b"%PDF-") {
+        if let Some((pw, ph, rgba)) = render_pdf_page0(bytes, dim.max(256) as f32 * 1.25) {
+            return Some((pw, ph, rgba));
+        }
+    }
+    // 2. DOS Binary EPS (C5 D0 D3 C6) embedded TIFF preview
+    if bytes.len() >= 30 && bytes[0..4] == [0xC5, 0xD0, 0xD3, 0xC6] {
+        let tiff_off = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
+        let tiff_len = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]) as usize;
+        if tiff_len > 16 && tiff_off + tiff_len <= bytes.len() {
+            if let Some(res) = decode_raster_bounded(&bytes[tiff_off..tiff_off + tiff_len], dim) {
+                return Some(res);
+            }
+        }
+    }
+    None
 }
 
 fn decode_svg_bounded(bytes: &[u8], dim: u32) -> Option<(usize, usize, Vec<u8>)> {

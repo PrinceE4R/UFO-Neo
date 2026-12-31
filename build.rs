@@ -206,7 +206,7 @@ fn try_build_windows_thumbnail_dll() {
         return;
     };
 
-    let Some(mut cmd) = cc::windows_registry::find(&target, "cl.exe") else {
+    let Some(_cmd) = cc::windows_registry::find(&target, "cl.exe") else {
         println!("cargo:warning=cl.exe not found; skipping ufo_neo_thumb.dll build");
         return;
     };
@@ -255,45 +255,60 @@ fn try_build_windows_thumbnail_dll() {
         return;
     }
 
-    let out_dll = profile_dir.join("ufo_neo_thumb.dll");
-    let out_obj = out_dir.join("ufo_thumb_provider.obj");
-    let out_lib = out_dir.join("ufo_neo_thumb.lib");
-    let out_exp = out_dir.join("ufo_neo_thumb.exp");
+    let modules: &[(&str, &str)] = &[
+        ("ufo_thumb_3d", "UFO_THUMB_MODULE_3D"),
+        ("ufo_thumb_media", "UFO_THUMB_MODULE_MEDIA"),
+        ("ufo_thumb_docs", "UFO_THUMB_MODULE_DOCS"),
+    ];
 
-    cmd.arg("/nologo")
-        .arg("/LD")
-        .arg("/O2")
-        .arg("/MT")
-        .arg("/EHsc")
-        .arg("/std:c++17")
-        .arg(format!("/Fo{}", out_obj.display()))
-        .arg(format!("/Fe{}", out_dll.display()))
-        .arg(src)
-        .arg(&core_lib)
-        .arg("/link")
-        .arg("/EXPORT:DllGetClassObject,PRIVATE")
-        .arg("/EXPORT:DllCanUnloadNow,PRIVATE")
-        .arg("synchronization.lib")
-        .arg(format!("/IMPLIB:{}", out_lib.display()))
-        .arg(format!("/OUT:{}", out_dll.display()));
+    let _ = _cmd; // rebuilt per-module via cc::windows_registry below
+    for &(dll_stem, define_flag) in modules {
+        let Some(mut mcmd) = cc::windows_registry::find(&target, "cl.exe") else {
+            println!("cargo:warning=MSVC cl.exe not found; skipping {}.dll", dll_stem);
+            return;
+        };
+        let out_dll = profile_dir.join(format!("{}.dll", dll_stem));
+        let out_obj = out_dir.join(format!("{}.obj", dll_stem));
+        let out_lib = out_dir.join(format!("{}.lib", dll_stem));
+        let out_exp = out_dir.join(format!("{}.exp", dll_stem));
 
-    match cmd.output() {
-        Ok(out) if out.status.success() => {
-            let _ = std::fs::remove_file(&out_exp);
-            println!("cargo:warning=Built Windows Explorer thumbnail provider: {}", out_dll.display());
-        }
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).replace('\n', " | ");
-            let stderr = String::from_utf8_lossy(&out.stderr).replace('\n', " | ");
-            println!(
-                "cargo:warning=Failed to build ufo_neo_thumb.dll (exit {:?}): {} {}",
-                out.status.code(),
-                stdout.trim(),
-                stderr.trim()
-            );
-        }
-        Err(e) => {
-            println!("cargo:warning=Failed to spawn cl.exe for ufo_neo_thumb.dll: {}", e);
+        mcmd.arg("/nologo")
+            .arg("/LD")
+            .arg("/O2")
+            .arg("/MT")
+            .arg("/EHsc")
+            .arg("/std:c++17")
+            .arg(format!("/D{}", define_flag))
+            .arg(format!("/Fo{}", out_obj.display()))
+            .arg(format!("/Fe{}", out_dll.display()))
+            .arg(src)
+            .arg(&core_lib)
+            .arg("/link")
+            .arg("/EXPORT:DllGetClassObject,PRIVATE")
+            .arg("/EXPORT:DllCanUnloadNow,PRIVATE")
+            .arg("synchronization.lib")
+            .arg(format!("/IMPLIB:{}", out_lib.display()))
+            .arg(format!("/OUT:{}", out_dll.display()));
+
+        match mcmd.output() {
+            Ok(out) if out.status.success() => {
+                let _ = std::fs::remove_file(&out_exp);
+                println!("cargo:warning=Built isolated Windows thumbnail provider: {}", out_dll.display());
+            }
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout).replace('\n', " | ");
+                let stderr = String::from_utf8_lossy(&out.stderr).replace('\n', " | ");
+                println!(
+                    "cargo:warning=Failed to build {}.dll (exit {:?}): {} {}",
+                    dll_stem,
+                    out.status.code(),
+                    stdout.trim(),
+                    stderr.trim()
+                );
+            }
+            Err(e) => {
+                println!("cargo:warning=Failed to spawn cl.exe for {}.dll: {}", dll_stem, e);
+            }
         }
     }
 }

@@ -130,6 +130,11 @@ struct FfprobeFormat {
 }
 
 #[derive(Deserialize)]
+struct FfprobeSideData {
+    rotation: Option<f64>,
+}
+
+#[derive(Deserialize)]
 struct FfprobeStream {
     index: Option<usize>,
     codec_type: Option<String>,
@@ -144,6 +149,8 @@ struct FfprobeStream {
     duration: Option<String>,
     #[serde(default)]
     tags: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    side_data_list: Vec<FfprobeSideData>,
 }
 
 fn parse_fps_str(s: &str) -> Option<f32> {
@@ -249,8 +256,18 @@ pub fn probe_media(path: &Path) -> Option<MediaProbeInfo> {
                 let is_cover = matches!(cname.as_str(), "mjpeg" | "png" | "bmp")
                     && info.width > 0;
                 if !is_cover && info.width == 0 {
-                    info.width = st.width.unwrap_or(0);
-                    info.height = st.height.unwrap_or(0);
+                    let mut vw = st.width.unwrap_or(0);
+                    let mut vh = st.height.unwrap_or(0);
+                    let rot_deg = get_tag_ci(&st.tags, "rotate")
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .or_else(|| st.side_data_list.iter().find_map(|sd| sd.rotation))
+                        .unwrap_or(0.0);
+                    let rot_norm = ((rot_deg.round() as i32).rem_euclid(360)).abs();
+                    if rot_norm == 90 || rot_norm == 270 {
+                        std::mem::swap(&mut vw, &mut vh);
+                    }
+                    info.width = vw;
+                    info.height = vh;
                     info.video_codec = Some(cname.to_uppercase());
                     info.pix_fmt = st.pix_fmt.clone();
                     info.fps = st
@@ -723,6 +740,61 @@ impl Source for FfmpegPcmSource {
     fn total_duration(&self) -> Option<Duration> {
         None
     }
+}
+
+/// Parse an external `.srt`, `.vtt`, `.ass`, or `.ssa` subtitle file into timed cues.
+pub fn parse_subtitle_file(path: &Path) -> Vec<SubtitleCue> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "ass" || ext == "ssa" {
+        let mut cues = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("Dialogue:") {
+                let parts: Vec<&str> = rest.splitn(10, ',').collect();
+                if parts.len() >= 10 {
+                    if let (Some(start), Some(end)) = (
+                        parse_sub_timestamp(parts[1].trim()),
+                        parse_sub_timestamp(parts[2].trim()),
+                    ) {
+                        let text = strip_ass_tags(parts[9]);
+                        if !text.is_empty() && end > start {
+                            cues.push(SubtitleCue {
+                                start,
+                                end,
+                                text,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        cues.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
+        cues
+    } else {
+        parse_srt_or_vtt(&raw)
+    }
+}
+
+fn strip_ass_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_brace = false;
+    for ch in s.chars() {
+        if ch == '{' {
+            in_brace = true;
+        } else if ch == '}' {
+            in_brace = false;
+        } else if !in_brace {
+            out.push(ch);
+        }
+    }
+    out.replace("\\N", "\n").replace("\\n", "\n").trim().to_string()
 }
 
 /// Format seconds as `MM:SS` or `H:MM:SS`.

@@ -1,4 +1,4 @@
-use crate::image_cache::{render_embedded_image, resolve_local_path, ImageCache};
+use crate::image_cache::{measure_github_image, render_github_image, resolve_local_path, ImageCache};
 use crate::theme::Palette;
 use crate::viewers::html::extract_attr;
 use crate::viewers::text_common::{build_highlighted_line, TextViewOptions};
@@ -75,11 +75,16 @@ pub fn render_markdown(
                     let mut local_links_in_block: Vec<String> = Vec::new();
                     let mut current_job = LayoutJob::default();
                     let mut pending_task: Option<bool> = None;
+                    let mut align_center_depth: usize = 0;
+                    let mut html_link_href: Option<String> = None;
+                    let mut in_kbd = false;
+                    let mut pending_img_row: Vec<HtmlImgItem> = Vec::new();
 
                     let flush_job = |ui: &mut Ui,
                                      job: &mut LayoutJob,
                                      blockquote: bool,
                                      heading: Option<HeadingLevel>,
+                                     centered: bool,
                                      task: &mut Option<bool>,
                                      local_links: &mut Vec<String>,
                                      action: &mut ViewerAction| {
@@ -93,7 +98,24 @@ pub fn render_markdown(
                         } else {
                             taken.wrap.max_width = f32::INFINITY;
                         }
+                        if centered && !blockquote && task.is_none() {
+                            taken.halign = egui::Align::Center;
+                        }
                         if blockquote {
+                            let trim_t = taken.text.trim_start();
+                            let alert_bar = if trim_t.starts_with("[!NOTE]") {
+                                egui::Color32::from_rgb(47, 129, 247)
+                            } else if trim_t.starts_with("[!TIP]") {
+                                egui::Color32::from_rgb(63, 185, 80)
+                            } else if trim_t.starts_with("[!IMPORTANT]") {
+                                egui::Color32::from_rgb(163, 113, 247)
+                            } else if trim_t.starts_with("[!WARNING]") {
+                                egui::Color32::from_rgb(210, 153, 34)
+                            } else if trim_t.starts_with("[!CAUTION]") {
+                                egui::Color32::from_rgb(248, 81, 73)
+                            } else {
+                                p.accent
+                            };
                             egui::Frame::new()
                                 .fill(p.bg_surface)
                                 .stroke(Stroke::new(1.0_f32, p.border_subtle))
@@ -102,10 +124,10 @@ pub fn render_markdown(
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         let (bar, _) = ui.allocate_exact_size(
-                                            egui::vec2(3.0, 20.0),
+                                            egui::vec2(3.5, 22.0),
                                             Sense::hover(),
                                         );
-                                        ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
+                                        ui.painter().rect_filled(bar, CornerRadius::same(2), alert_bar);
                                         ui.add_space(6.0);
                                         ui.label(taken);
                                     });
@@ -120,17 +142,19 @@ pub fn render_markdown(
                             });
                             ui.add_space(3.0);
                         } else {
-                            ui.label(taken);
+                            if centered {
+                                ui.vertical_centered(|ui| {
+                                    ui.label(taken);
+                                });
+                            } else {
+                                ui.label(taken);
+                            }
                             if matches!(heading, Some(HeadingLevel::H1) | Some(HeadingLevel::H2)) {
                                 let (rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(ui.available_width(), 2.0),
+                                    egui::vec2(ui.available_width(), 1.5),
                                     Sense::hover(),
                                 );
-                                let color = if matches!(heading, Some(HeadingLevel::H1)) {
-                                    p.accent
-                                } else {
-                                    p.border_strong
-                                };
+                                let color = p.border_subtle;
                                 ui.painter().rect_filled(rect, CornerRadius::same(1), color);
                                 ui.add_space(8.0);
                             } else {
@@ -172,11 +196,15 @@ pub fn render_markdown(
                         match event {
                             Event::Start(tag) => match tag {
                                 Tag::Heading { level, .. } => {
+                                    if !pending_img_row.is_empty() {
+                                        render_html_img_row(ui, &mut pending_img_row, align_center_depth > 0, base_dir, image_cache, &mut action, p);
+                                    }
                                     flush_job(
                                         ui,
                                         &mut current_job,
                                         in_blockquote,
                                         in_heading,
+                                        align_center_depth > 0,
                                         &mut pending_task,
                                         &mut local_links_in_block,
                                         &mut action,
@@ -191,6 +219,7 @@ pub fn render_markdown(
                                         &mut current_job,
                                         in_blockquote,
                                         in_heading,
+                                        align_center_depth > 0,
                                         &mut pending_task,
                                         &mut local_links_in_block,
                                         &mut action,
@@ -203,6 +232,7 @@ pub fn render_markdown(
                                         &mut current_job,
                                         in_blockquote,
                                         in_heading,
+                                        align_center_depth > 0,
                                         &mut pending_task,
                                         &mut local_links_in_block,
                                         &mut action,
@@ -220,6 +250,7 @@ pub fn render_markdown(
                                         &mut current_job,
                                         in_blockquote,
                                         in_heading,
+                                        align_center_depth > 0,
                                         &mut pending_task,
                                         &mut local_links_in_block,
                                         &mut action,
@@ -232,6 +263,7 @@ pub fn render_markdown(
                                         &mut current_job,
                                         in_blockquote,
                                         in_heading,
+                                        align_center_depth > 0,
                                         &mut pending_task,
                                         &mut local_links_in_block,
                                         &mut action,
@@ -264,6 +296,7 @@ pub fn render_markdown(
                                         &mut current_job,
                                         in_blockquote,
                                         in_heading,
+                                        align_center_depth > 0,
                                         &mut pending_task,
                                         &mut local_links_in_block,
                                         &mut action,
@@ -291,6 +324,7 @@ pub fn render_markdown(
                                         &mut current_job,
                                         in_blockquote,
                                         in_heading,
+                                        align_center_depth > 0,
                                         &mut pending_task,
                                         &mut local_links_in_block,
                                         &mut action,
@@ -314,6 +348,7 @@ pub fn render_markdown(
                                         &mut current_job,
                                         in_blockquote,
                                         in_heading,
+                                        align_center_depth > 0,
                                         &mut pending_task,
                                         &mut local_links_in_block,
                                         &mut action,
@@ -326,6 +361,7 @@ pub fn render_markdown(
                                         &mut current_job,
                                         in_blockquote,
                                         in_heading,
+                                        align_center_depth > 0,
                                         &mut pending_task,
                                         &mut local_links_in_block,
                                         &mut action,
@@ -337,6 +373,7 @@ pub fn render_markdown(
                                         &mut current_job,
                                         in_blockquote,
                                         in_heading,
+                                        align_center_depth > 0,
                                         &mut pending_task,
                                         &mut local_links_in_block,
                                         &mut action,
@@ -353,6 +390,7 @@ pub fn render_markdown(
                                         &mut current_job,
                                         in_blockquote,
                                         in_heading,
+                                        align_center_depth > 0,
                                         &mut pending_task,
                                         &mut local_links_in_block,
                                         &mut action,
@@ -366,6 +404,7 @@ pub fn render_markdown(
                                         &mut current_job,
                                         in_blockquote,
                                         in_heading,
+                                        align_center_depth > 0,
                                         &mut pending_task,
                                         &mut local_links_in_block,
                                         &mut action,
@@ -373,14 +412,40 @@ pub fn render_markdown(
                                 }
                                 TagEnd::Image => {
                                     if let Some(src) = in_image_src.take() {
-                                        render_embedded_image(
+                                        let href = current_link.as_deref();
+                                        let max_w = ui.available_width().min(820.0);
+                                        if align_center_depth > 0 {
+                                            ui.vertical_centered(|ui| {
+                                                if let Some(path) = render_github_image(
+                                                    ui,
+                                                    image_cache,
+                                                    base_dir,
+                                                    &src,
+                                                    &image_alt,
+                                                    None,
+                                                    None,
+                                                    href,
+                                                    max_w,
+                                                    p,
+                                                ) {
+                                                    action.open_file = Some(path);
+                                                }
+                                            });
+                                        } else if let Some(path) = render_github_image(
                                             ui,
                                             image_cache,
                                             base_dir,
                                             &src,
                                             &image_alt,
+                                            None,
+                                            None,
+                                            href,
+                                            max_w,
                                             p,
-                                        );
+                                        ) {
+                                            action.open_file = Some(path);
+                                        }
+                                        ui.add_space(6.0);
                                     }
                                     image_alt.clear();
                                 }
@@ -432,6 +497,7 @@ pub fn render_markdown(
                                         &mut current_job,
                                         in_blockquote,
                                         in_heading,
+                                        align_center_depth > 0,
                                         &mut pending_task,
                                         &mut local_links_in_block,
                                         &mut action,
@@ -446,11 +512,20 @@ pub fn render_markdown(
                                     } else {
                                         p.text_primary
                                     };
-                                    let mut fmt = TextFormat {
-                                        font_id: FontId::proportional(size),
-                                        color,
-                                        italics: italic,
-                                        ..Default::default()
+                                    let mut fmt = if in_kbd {
+                                        TextFormat {
+                                            font_id: FontId::monospace(opts.font_size * 0.88),
+                                            color: p.text_primary,
+                                            background: p.bg_surface_alt,
+                                            ..Default::default()
+                                        }
+                                    } else {
+                                        TextFormat {
+                                            font_id: FontId::proportional(size),
+                                            color,
+                                            italics: italic,
+                                            ..Default::default()
+                                        }
                                     };
                                     if strike {
                                         fmt.strikethrough = Stroke::new(1.2_f32, p.text_muted);
@@ -486,51 +561,117 @@ pub fn render_markdown(
                             }
                             Event::Html(html) | Event::InlineHtml(html) => {
                                 let trimmed = html.trim();
-                                // Support inline HTML `<img src="..." alt="...">` inside Markdown/MDX!
-                                if trimmed.to_ascii_lowercase().contains("<img") {
-                                    if let Some(src) = extract_attr(trimmed, "src") {
-                                        flush_job(
-                                            ui,
-                                            &mut current_job,
-                                            in_blockquote,
-                                            in_heading,
-                                            &mut pending_task,
-                                            &mut local_links_in_block,
-                                            &mut action,
-                                        );
-                                        let alt = extract_attr(trimmed, "alt").unwrap_or_default();
-                                        render_embedded_image(
-                                            ui,
-                                            image_cache,
-                                            base_dir,
-                                            &src,
-                                            &alt,
-                                            p,
-                                        );
-                                        continue;
-                                    }
+                                if trimmed.is_empty() || trimmed.starts_with("<!--") {
+                                    continue;
                                 }
-                                if is_mdx {
+                                let lower = trimmed.to_ascii_lowercase();
+
+                                // Multi-tag HTML block (e.g. GitHub `<div align="center"> ... <a href><img ...></a> ... </div>`)
+                                let is_block_html = lower.contains("<div")
+                                    || lower.contains("</div>")
+                                    || lower.contains("<p ")
+                                    || lower.contains("<p>")
+                                    || lower.contains("</p>")
+                                    || lower.contains("<center")
+                                    || lower.contains("</center>")
+                                    || lower.contains("<img")
+                                    || lower.contains("<hr");
+
+                                if is_block_html {
                                     flush_job(
                                         ui,
                                         &mut current_job,
                                         in_blockquote,
                                         in_heading,
+                                        align_center_depth > 0,
+                                        &mut pending_task,
+                                        &mut local_links_in_block,
+                                        &mut action,
+                                    );
+                                    process_github_html_chunk(
+                                        ui,
+                                        trimmed,
+                                        base_dir,
+                                        image_cache,
+                                        &mut align_center_depth,
+                                        &mut html_link_href,
+                                        &mut pending_img_row,
+                                        &mut action,
+                                        opts,
+                                        p,
+                                    );
+                                    continue;
+                                }
+
+                                // Inline HTML tags commonly used in GitHub READMEs
+                                if lower.starts_with("<br") {
+                                    if !pending_img_row.is_empty() {
+                                        render_html_img_row(
+                                            ui,
+                                            &mut pending_img_row,
+                                            align_center_depth > 0,
+                                            base_dir,
+                                            image_cache,
+                                            &mut action,
+                                            p,
+                                        );
+                                    } else {
+                                        current_job.append(
+                                            "
+",
+                                            0.0,
+                                            TextFormat {
+                                                font_id: FontId::proportional(opts.font_size),
+                                                color: p.text_primary,
+                                                ..Default::default()
+                                            },
+                                        );
+                                    }
+                                } else if lower.starts_with("<a ") {
+                                    html_link_href = extract_attr(trimmed, "href");
+                                    current_link = html_link_href.clone();
+                                } else if lower == "</a>" {
+                                    html_link_href = None;
+                                    current_link = None;
+                                } else if lower == "<b>" || lower == "<strong>" {
+                                    bold = true;
+                                } else if lower == "</b>" || lower == "</strong>" {
+                                    bold = false;
+                                } else if lower == "<i>" || lower == "<em>" {
+                                    italic = true;
+                                } else if lower == "</i>" || lower == "</em>" {
+                                    italic = false;
+                                } else if lower == "<kbd>" {
+                                    in_kbd = true;
+                                } else if lower == "</kbd>" {
+                                    in_kbd = false;
+                                } else if lower.starts_with("<details")
+                                    || lower == "</details>"
+                                    || lower.starts_with("<summary")
+                                    || lower == "</summary>"
+                                    || lower.starts_with("<picture")
+                                    || lower == "</picture>"
+                                    || lower.starts_with("<source")
+                                    || lower.starts_with("<span")
+                                    || lower == "</span>"
+                                    || lower == "<sub>"
+                                    || lower == "</sub>"
+                                    || lower == "<sup>"
+                                    || lower == "</sup>"
+                                {
+                                    // Silently honor semantic wrapper tags without printing raw HTML
+                                } else if is_mdx {
+                                    flush_job(
+                                        ui,
+                                        &mut current_job,
+                                        in_blockquote,
+                                        in_heading,
+                                        align_center_depth > 0,
                                         &mut pending_task,
                                         &mut local_links_in_block,
                                         &mut action,
                                     );
                                     render_mdx_directive(ui, trimmed, opts, p);
-                                } else if !in_table {
-                                    current_job.append(
-                                        trimmed,
-                                        0.0,
-                                        TextFormat {
-                                            font_id: FontId::monospace(opts.font_size * 0.88),
-                                            color: p.syntax_type,
-                                            ..Default::default()
-                                        },
-                                    );
                                 }
                             }
                             Event::SoftBreak => {
@@ -560,11 +701,15 @@ pub fn render_markdown(
                                 }
                             }
                             Event::Rule => {
+                                if !pending_img_row.is_empty() {
+                                    render_html_img_row(ui, &mut pending_img_row, align_center_depth > 0, base_dir, image_cache, &mut action, p);
+                                }
                                 flush_job(
                                     ui,
                                     &mut current_job,
                                     in_blockquote,
                                     in_heading,
+                                    align_center_depth > 0,
                                     &mut pending_task,
                                     &mut local_links_in_block,
                                     &mut action,
@@ -580,11 +725,23 @@ pub fn render_markdown(
                             _ => {}
                         }
                     }
+                    if !pending_img_row.is_empty() {
+                        render_html_img_row(
+                            ui,
+                            &mut pending_img_row,
+                            align_center_depth > 0,
+                            base_dir,
+                            image_cache,
+                            &mut action,
+                            p,
+                        );
+                    }
                     flush_job(
                         ui,
                         &mut current_job,
                         in_blockquote,
                         in_heading,
+                        align_center_depth > 0,
                         &mut pending_task,
                         &mut local_links_in_block,
                         &mut action,
@@ -750,4 +907,272 @@ pub fn render_table(ui: &mut Ui, rows: &[Vec<String>], opts: &TextViewOptions, p
             }
         });
     ui.add_space(10.0);
+}
+
+
+#[derive(Clone)]
+struct HtmlImgItem {
+    src: String,
+    alt: String,
+    width: Option<f32>,
+    height: Option<f32>,
+    href: Option<String>,
+}
+
+fn parse_html_px_attr(tag: &str, name: &str) -> Option<f32> {
+    let raw = extract_attr(tag, name)?;
+    let cleaned = raw.trim().trim_end_matches("px").trim();
+    if cleaned.ends_with('%') {
+        return None;
+    }
+    cleaned.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn render_html_img_row(
+    ui: &mut Ui,
+    row: &mut Vec<HtmlImgItem>,
+    centered: bool,
+    base_dir: &Path,
+    image_cache: &mut ImageCache,
+    action: &mut ViewerAction,
+    p: &Palette,
+) {
+    if row.is_empty() {
+        return;
+    }
+    let items = std::mem::take(row);
+    let avail_w = ui.available_width().max(120.0);
+    let gap = 10.0f32;
+    let ctx = ui.ctx().clone();
+
+    // Measure each item so we can wrap cleanly into centered sub-rows just like GitHub!
+    let mut measured: Vec<(HtmlImgItem, f32)> = Vec::with_capacity(items.len());
+    for item in items {
+        let w = measure_github_image(
+            &ctx,
+            image_cache,
+            base_dir,
+            &item.src,
+            item.width,
+            item.height,
+            avail_w,
+        )
+        .map(|s| s.x)
+        .unwrap_or(item.width.unwrap_or(140.0));
+        measured.push((item, w));
+    }
+
+    // Partition into visual lines that fit within avail_w
+    let mut lines: Vec<Vec<(HtmlImgItem, f32)>> = Vec::new();
+    let mut cur_line: Vec<(HtmlImgItem, f32)> = Vec::new();
+    let mut cur_w = 0.0f32;
+    for (item, w) in measured {
+        let add_w = if cur_line.is_empty() { w } else { gap + w };
+        if !cur_line.is_empty() && cur_w + add_w > avail_w {
+            lines.push(std::mem::take(&mut cur_line));
+            cur_w = w;
+            cur_line.push((item, w));
+        } else {
+            cur_w += add_w;
+            cur_line.push((item, w));
+        }
+    }
+    if !cur_line.is_empty() {
+        lines.push(cur_line);
+    }
+
+    for line in lines {
+        let total_w: f32 = line.iter().map(|(_, w)| *w).sum::<f32>()
+            + gap * (line.len().saturating_sub(1) as f32);
+        let pad_left = if centered && total_w < avail_w {
+            (avail_w - total_w) * 0.5
+        } else {
+            0.0
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            if pad_left > 1.0 {
+                ui.add_space(pad_left);
+            }
+            for (item, _) in &line {
+                if let Some(path) = render_github_image(
+                    ui,
+                    image_cache,
+                    base_dir,
+                    &item.src,
+                    &item.alt,
+                    item.width,
+                    item.height,
+                    item.href.as_deref(),
+                    avail_w,
+                    p,
+                ) {
+                    action.open_file = Some(path);
+                }
+            }
+        });
+        ui.add_space(8.0);
+    }
+}
+
+/// Parse and render a GitHub-flavored HTML block (supporting `<div align="center">`, `<p align="center">`,
+/// inline `<a href><img src width height alt></a>` rows, `<br>`, `<hr>`, and centered text).
+#[allow(clippy::too_many_arguments)]
+fn process_github_html_chunk(
+    ui: &mut Ui,
+    chunk: &str,
+    base_dir: &Path,
+    image_cache: &mut ImageCache,
+    align_center_depth: &mut usize,
+    html_link_href: &mut Option<String>,
+    pending_img_row: &mut Vec<HtmlImgItem>,
+    action: &mut ViewerAction,
+    opts: &TextViewOptions,
+    p: &Palette,
+) {
+    let mut rest = chunk;
+    while !rest.is_empty() {
+        if let Some(lt) = rest.find('<') {
+            let text_before = &rest[..lt];
+            let trimmed_text = text_before.trim();
+            if !trimmed_text.is_empty() {
+                render_html_img_row(
+                    ui,
+                    pending_img_row,
+                    *align_center_depth > 0,
+                    base_dir,
+                    image_cache,
+                    action,
+                    p,
+                );
+                let rt = egui::RichText::new(trimmed_text)
+                    .size(opts.font_size)
+                    .color(p.text_primary);
+                if *align_center_depth > 0 {
+                    ui.vertical_centered(|ui| {
+                        ui.label(rt);
+                    });
+                } else {
+                    ui.label(rt);
+                }
+                ui.add_space(4.0);
+            }
+            let after_lt = &rest[lt..];
+            let Some(gt) = after_lt.find('>') else {
+                break;
+            };
+            let tag = &after_lt[..=gt];
+            let tag_low = tag.to_ascii_lowercase();
+            rest = &after_lt[gt + 1..];
+
+            if tag_low.starts_with("<!--") {
+                continue;
+            } else if tag_low.starts_with("<div") || tag_low.starts_with("<p ") || tag_low == "<p>" || tag_low.starts_with("<center") {
+                render_html_img_row(
+                    ui,
+                    pending_img_row,
+                    *align_center_depth > 0,
+                    base_dir,
+                    image_cache,
+                    action,
+                    p,
+                );
+                let is_center = tag_low.starts_with("<center")
+                    || extract_attr(tag, "align")
+                        .map(|a| a.eq_ignore_ascii_case("center"))
+                        .unwrap_or(false);
+                if is_center {
+                    *align_center_depth += 1;
+                }
+            } else if tag_low.starts_with("</div") || tag_low.starts_with("</p") || tag_low.starts_with("</center") {
+                render_html_img_row(
+                    ui,
+                    pending_img_row,
+                    *align_center_depth > 0,
+                    base_dir,
+                    image_cache,
+                    action,
+                    p,
+                );
+                *align_center_depth = align_center_depth.saturating_sub(1);
+            } else if tag_low.starts_with("<br") {
+                render_html_img_row(
+                    ui,
+                    pending_img_row,
+                    *align_center_depth > 0,
+                    base_dir,
+                    image_cache,
+                    action,
+                    p,
+                );
+            } else if tag_low.starts_with("<hr") {
+                render_html_img_row(
+                    ui,
+                    pending_img_row,
+                    *align_center_depth > 0,
+                    base_dir,
+                    image_cache,
+                    action,
+                    p,
+                );
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+            } else if tag_low.starts_with("<a ") {
+                *html_link_href = extract_attr(tag, "href");
+            } else if tag_low.starts_with("</a") {
+                *html_link_href = None;
+            } else if tag_low.starts_with("<img") {
+                if let Some(src) = extract_attr(tag, "src") {
+                    let alt = extract_attr(tag, "alt").unwrap_or_default();
+                    let width = parse_html_px_attr(tag, "width");
+                    let height = parse_html_px_attr(tag, "height");
+                    pending_img_row.push(HtmlImgItem {
+                        src,
+                        alt,
+                        width,
+                        height,
+                        href: html_link_href.clone(),
+                    });
+                }
+            }
+        } else {
+            let trimmed_text = rest.trim();
+            if !trimmed_text.is_empty() {
+                render_html_img_row(
+                    ui,
+                    pending_img_row,
+                    *align_center_depth > 0,
+                    base_dir,
+                    image_cache,
+                    action,
+                    p,
+                );
+                let rt = egui::RichText::new(trimmed_text)
+                    .size(opts.font_size)
+                    .color(p.text_primary);
+                if *align_center_depth > 0 {
+                    ui.vertical_centered(|ui| {
+                        ui.label(rt);
+                    });
+                } else {
+                    ui.label(rt);
+                }
+                ui.add_space(4.0);
+            }
+            break;
+        }
+    }
+    // Keep pending_img_row open while inside a centered block so adjacent `<a href><img ...></a>` lines sit side-by-side!
+    if *align_center_depth == 0 {
+        render_html_img_row(
+            ui,
+            pending_img_row,
+            false,
+            base_dir,
+            image_cache,
+            action,
+            p,
+        );
+    }
 }

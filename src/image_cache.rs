@@ -13,13 +13,56 @@ pub enum CachedImage {
     Failed(String),
 }
 
-/// Caches decoded local and inline base64 images as GPU textures for Markdown, HTML, RST, AsciiDoc, Org, and FB2.
+/// Caches decoded local and inline base64 images as GPU textures with a WordCraft-style
+/// bounded LRU memory budget (128 MB / 128 textures) so huge docs never leak VRAM.
+const MAX_IMAGE_CACHE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_IMAGE_CACHE_ENTRIES: usize = 128;
+
 #[derive(Default)]
 pub struct ImageCache {
     entries: HashMap<String, CachedImage>,
+    last_used: HashMap<String, u64>,
+    entry_bytes: HashMap<String, usize>,
+    total_bytes: usize,
+    tick: u64,
 }
 
 impl ImageCache {
+    fn touch(&mut self, key: &str) {
+        self.tick = self.tick.wrapping_add(1);
+        self.last_used.insert(key.to_string(), self.tick);
+    }
+
+    fn insert_bounded(&mut self, key: String, item: CachedImage) {
+        let est_bytes = match &item {
+            CachedImage::Loaded { size, .. } => size[0].saturating_mul(size[1]).saturating_mul(4),
+            CachedImage::Failed(_) => 256,
+        };
+        if let Some(prev_b) = self.entry_bytes.insert(key.clone(), est_bytes) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev_b);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(est_bytes);
+        self.entries.insert(key.clone(), item);
+        self.touch(&key);
+
+        while (self.total_bytes > MAX_IMAGE_CACHE_BYTES || self.entries.len() > MAX_IMAGE_CACHE_ENTRIES)
+            && self.entries.len() > 1
+        {
+            let victim = self
+                .last_used
+                .iter()
+                .filter(|(k, _)| k.as_str() != key.as_str())
+                .min_by_key(|(_, &t)| t)
+                .map(|(k, _)| k.clone());
+            let Some(vkey) = victim else { break };
+            self.entries.remove(&vkey);
+            self.last_used.remove(&vkey);
+            if let Some(b) = self.entry_bytes.remove(&vkey) {
+                self.total_bytes = self.total_bytes.saturating_sub(b);
+            }
+        }
+    }
+
     pub fn get_or_load(
         &mut self,
         ctx: &egui::Context,
@@ -29,7 +72,9 @@ impl ImageCache {
         let key = format!("{}::{}", base_dir.display(), src);
         if !self.entries.contains_key(&key) {
             let loaded = load_image_entry(ctx, base_dir, src, &key);
-            self.entries.insert(key.clone(), loaded);
+            self.insert_bounded(key.clone(), loaded);
+        } else {
+            self.touch(&key);
         }
         self.entries.get(&key).unwrap()
     }
@@ -46,10 +91,125 @@ impl ImageCache {
                 Ok(bytes) => decode_bytes_to_texture(ctx, key, &bytes),
                 Err(e) => CachedImage::Failed(format!("Invalid base64 image: {}", e)),
             };
-            self.entries.insert(key.to_string(), entry);
+            self.insert_bounded(key.to_string(), entry);
+        } else {
+            self.touch(key);
         }
         self.entries.get(key).unwrap()
     }
+}
+
+/// Compute display size for an embedded GitHub-style image honoring optional HTML `width`/`height` attributes.
+pub fn compute_github_image_size(
+    nat_w: f32,
+    nat_h: f32,
+    req_w: Option<f32>,
+    req_h: Option<f32>,
+    max_w: f32,
+) -> Vec2 {
+    let nw = nat_w.max(1.0);
+    let nh = nat_h.max(1.0);
+    let (mut w, mut h) = match (req_w, req_h) {
+        (Some(rw), Some(rh)) => (rw.max(1.0), rh.max(1.0)),
+        (Some(rw), None) => (rw.max(1.0), nh * (rw.max(1.0) / nw)),
+        (None, Some(rh)) => (nw * (rh.max(1.0) / nh), rh.max(1.0)),
+        (None, None) => (nw, nh),
+    };
+    let cap_w = max_w.max(40.0);
+    if w > cap_w {
+        let sc = cap_w / w;
+        w *= sc;
+        h *= sc;
+    }
+    if h > 640.0 && req_h.is_none() {
+        let sc = 640.0 / h;
+        w *= sc;
+        h *= sc;
+    }
+    Vec2::new(w.max(8.0), h.max(8.0))
+}
+
+/// Measure a GitHub-style inline image (loading it into cache if needed) without drawing it yet.
+pub fn measure_github_image(
+    ctx: &egui::Context,
+    cache: &mut ImageCache,
+    base_dir: &Path,
+    src: &str,
+    req_w: Option<f32>,
+    req_h: Option<f32>,
+    max_w: f32,
+) -> Option<Vec2> {
+    match cache.get_or_load(ctx, base_dir, src) {
+        CachedImage::Loaded { size, .. } => Some(compute_github_image_size(
+            size[0] as f32,
+            size[1] as f32,
+            req_w,
+            req_h,
+            max_w,
+        )),
+        CachedImage::Failed(_) => None,
+    }
+}
+
+/// Render a clean borderless GitHub-style image (honoring `width`/`height` and optional clickable `href`).
+/// Returns `Some(PathBuf)` if the user clicked a local file link.
+#[allow(clippy::too_many_arguments)]
+pub fn render_github_image(
+    ui: &mut Ui,
+    cache: &mut ImageCache,
+    base_dir: &Path,
+    src: &str,
+    alt: &str,
+    req_w: Option<f32>,
+    req_h: Option<f32>,
+    href: Option<&str>,
+    max_w: f32,
+    p: &Palette,
+) -> Option<PathBuf> {
+    let ctx = ui.ctx().clone();
+    let mut open_local = None;
+    match cache.get_or_load(&ctx, base_dir, src) {
+        CachedImage::Loaded { texture, size } => {
+            let sz = compute_github_image_size(size[0] as f32, size[1] as f32, req_w, req_h, max_w);
+            let mut img = egui::Image::new(texture).fit_to_exact_size(sz);
+            if href.is_some() {
+                img = img.sense(egui::Sense::click());
+            }
+            let mut resp = ui.add(img);
+            if let Some(link) = href {
+                resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                let tip = if !alt.is_empty() {
+                    format!("{} — {}", alt, link)
+                } else {
+                    link.to_string()
+                };
+                resp = resp.on_hover_text(tip);
+                if resp.clicked() {
+                    if link.starts_with("http://") || link.starts_with("https://") || link.starts_with("mailto:") {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(link));
+                    } else if !link.starts_with('#') {
+                        let resolved = resolve_local_path(base_dir, link);
+                        if resolved.exists() {
+                            open_local = Some(resolved);
+                        }
+                    }
+                }
+            } else if !alt.is_empty() {
+                resp.on_hover_text(alt);
+            }
+        }
+        CachedImage::Failed(err) => {
+            let label = if !alt.is_empty() { alt } else { src };
+            ui.label(
+                egui::RichText::new(format!("[image: {}]", label))
+                    .monospace()
+                    .size(11.0)
+                    .color(p.text_muted),
+            )
+            .on_hover_text(err);
+        }
+    }
+    open_local
 }
 
 /// Render an image inside a document view, resolving relative paths against `base_dir`.

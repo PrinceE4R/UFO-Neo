@@ -19,7 +19,7 @@ If you are human, please proceed to the website — thanks.
 This section contains the concise architectural specification, invariants, file map, build commands, and known gotchas an AI agent needs to understand, modify, fork, extend, or debug **UFO - Neo** (`ufo-neo`).
 
 ## 1. Project Identity & Design Constraints
-- **Name / Crate**: `ufo-neo` (`Cargo.toml` v`27.1.0`, display tag `v27.1`).
+- **Name / Crate**: `ufo-neo` (`Cargo.toml` v`27.2.0`, display tag `v27.2`).
 - **Stack**: Native Rust desktop app built on `eframe 0.31` / `egui 0.31` with `wgpu` GPU rendering. Zero webviews, zero Electron.
 - **Scope**: Strictly **read-only universal file viewer** (no file-editing features planned). Full clean build directory stays **< 4 GB**.
 - **Windowing**: Frameless OS window (`.with_decorations(false)`) with custom drag/resize edges, tear-off multi-window tabs (`ipc.rs`), fullscreen (`F11`), and `#![windows_subsystem = "windows"]` in `src/main.rs` (no background console window on Windows).
@@ -31,7 +31,7 @@ This section contains the concise architectural specification, invariants, file 
 
 ```text
 .
-├── Cargo.toml                        # Dependencies & crate metadata (v27.1.0)
+├── Cargo.toml                        # Dependencies & crate metadata (v27.2.0)
 ├── build.rs                          # Windows icon embedding + optional OCCT C++ bridge build
 ├── native/occt_bridge.cpp            # Optional OpenCASCADE C++ helper bridge
 ├── .github/workflows/                # Independent Windows, Linux & macOS CI release workflows
